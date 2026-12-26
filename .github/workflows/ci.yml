@@ -1,0 +1,68 @@
+name: CI
+
+'on':
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan Git history with TruffleHog
+        uses: trufflesecurity/trufflehog@main
+        with:
+          extra_args: --no-verification --fail-on-scan-errors --no-ignore-tag
+
+  repo-hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check required files and relative Markdown links
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          from urllib.parse import unquote, urlsplit
+
+          required = [
+              Path(name)
+              for name in (
+                  "README.md", "LICENSE", "CONTRIBUTING.md", "SECURITY.md",
+                  "CODE_OF_CONDUCT.md", "docs/MIGRATION.md", "docs/ARCHITECTURE.md",
+                  ".gitignore", ".github/workflows/ci.yml", ".github/PULL_REQUEST_TEMPLATE.md",
+              )
+          ]
+          errors = [f"Required file missing: {path}" for path in required if not path.is_file()]
+          markdown = {path for path in required if path.suffix == ".md" and path.is_file()}
+          markdown.update(Path("docs").rglob("*.md"))
+          destinations = re.compile(
+              r"(?:\[[^\]\n]*\]\([ \t]*|^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*)"
+              r"(?:<([^>\n]+)>|([^\s)]+))",
+              re.MULTILINE,
+          )
+
+          for document in sorted(markdown):
+              for match in destinations.finditer(document.read_text(encoding="utf-8")):
+                  target = match.group(1) or match.group(2)
+                  parts = urlsplit(target)
+                  if parts.scheme or parts.netloc or not parts.path or parts.path.startswith("/"):
+                      continue
+                  if not (document.parent / unquote(parts.path)).exists():
+                      errors.append(f"{document}: broken relative link {target}")
+
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print(f"Checked {len(required)} required files and relative links in {len(markdown)} Markdown files.")
+          PY
