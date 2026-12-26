@@ -1,6 +1,6 @@
 # Contributing to Bloodwright
 
-Bloodwright is in its documentation and design phase. Compatibility reports, reproducible benchmarks, and corrections to the migration guide are welcome. Read the [architecture and roadmap](docs/ARCHITECTURE.md) and follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+Bloodwright is pre-alpha. Compatibility reports, reproducible benchmarks, and corrections to the migration guide are welcome. Read the [architecture and roadmap](docs/ARCHITECTURE.md) and follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Submit a change
 

@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { chromium, devices } from 'bloodwright';
+import { connectDirect, launchDirect } from 'bloodwright/direct';
+import { discoverBrowser, launchArgs, launchBrowser } from '../launcher.js';
+
+const executablePath = process.env.BLOODWRIGHT_TEST_CHROME;
+const chromeTest = { skip: !executablePath && 'Set BLOODWRIGHT_TEST_CHROME for live Chrome tests', timeout: 30_000 };
+const chromeOptions = { executablePath, engine: 'chromium', timeout: 10_000 };
+
+async function procProfile(pid) {
+  if (process.platform !== 'linux') return;
+  const cmdline = await readFile('/proc/' + pid + '/cmdline', 'utf8');
+  return cmdline.split('\0').find(arg => arg.startsWith('--user-data-dir='));
+}
+
+async function assertExited(pid, profile) {
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  if (!profile) return;
+  const pids = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
+  const cmdlines = await Promise.all(pids.map(name => readFile('/proc/' + name + '/cmdline', 'utf8').catch(() => '')));
+  assert.equal(cmdlines.some(cmdline => cmdline.split('\0').includes(profile)), false, 'no browser worker still uses the profile');
+}
+
+test('discovers Blood first, supports Chromium and explicit overrides, rejects missing paths', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bloodwright-unit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const blood = join(dir, 'blood-browser');
+  const chrome = join(dir, 'google-chrome');
+  for (const path of [blood, chrome]) {
+    await writeFile(path, '');
+    await chmod(path, 0o700);
+  }
+  const env = { PATH: dir, BLOODWRIGHT_BROWSER_PATH: undefined };
+  assert.deepEqual(await discoverBrowser({ env }), { executablePath: blood, engine: 'blood' });
+  assert.deepEqual(await discoverBrowser({ engine: 'chromium', env }), { executablePath: chrome, engine: 'chromium' });
+  assert.deepEqual(await discoverBrowser({ env: { ...env, BLOODWRIGHT_BROWSER_PATH: chrome } }),
+    { executablePath: chrome, engine: 'chromium' });
+  assert.deepEqual(await discoverBrowser({ executablePath: blood, env: { ...env, BLOODWRIGHT_BROWSER_PATH: chrome } }),
+    { executablePath: blood, engine: 'blood' });
+  await assert.rejects(discoverBrowser({ executablePath: join(dir, 'missing'), env }), /not executable/);
+  await assert.rejects(discoverBrowser({ env: { ...env, PATH: '' } }), /No supported browser/);
+  await assert.rejects(discoverBrowser({ engine: 'unknown', env }), /Unknown browser engine/);
+});
+
+test('builds isolated launch flags with opt-out memory flags and rejects conflicts', () => {
+  const chrome = launchArgs('chromium', '/tmp/profile', { args: ['--window-size=800,600'] });
+  assert.ok(chrome.includes('--remote-debugging-port=0'));
+  assert.ok(chrome.includes('--remote-debugging-address=127.0.0.1'));
+  assert.ok(chrome.includes('--headless=new'));
+  assert.ok(chrome.includes('--disable-background-networking'));
+  assert.ok(chrome.includes('--window-size=800,600'));
+  assert.ok(!launchArgs('chromium', '/tmp/profile', { lowMemory: false, headless: false }).includes('--disable-background-networking'));
+  assert.ok(!launchArgs('blood', '/tmp/profile').includes('--disable-background-networking'));
+  assert.throws(() => launchArgs('blood', '/tmp/profile', { headless: false }), /only supports headless/);
+  assert.throws(() => launchArgs('chromium', '/tmp/profile', { args: ['--remote-debugging-port=9222'] }), /override/);
+});
+
+test('reports invalid and unavailable direct endpoints', async (t) => {
+  await assert.rejects(connectDirect('file:///tmp/browser'), /CDP URL/);
+  const server = createServer((_, response) => response.writeHead(404).end());
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  await assert.rejects(connectDirect('http://127.0.0.1:' + server.address().port), /HTTP 404/);
+});
+
+test('cleans startup failures if executable exits before advertising CDP', async () => {
+  await assert.rejects(launchDirect({ executablePath: process.execPath, timeout: 3000 }), /exited before/);
+});
+
+test('rejects unsupported Playwright launch options instead of silently dropping them', async () => {
+  await assert.rejects(chromium.launch({ proxy: { server: 'http://127.0.0.1:8000' } }),
+    /Unsupported Bloodwright launch option: proxy/);
+});
+
+test('launches Chrome, evaluates over direct CDP, and closes the owned process', chromeTest, async (t) => {
+  const client = await launchDirect(chromeOptions);
+  t.after(() => client.close());
+  const { pid } = client;
+  const profile = await procProfile(pid);
+  const { targetId } = await client.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await client.send('Target.attachToTarget', { targetId, flatten: true });
+  const { result } = await client.send('Runtime.evaluate', { expression: '2 + 2', returnByValue: true }, sessionId);
+  assert.equal(result.value, 4);
+  await assert.rejects(client.send('Unknown.command'), error => error.code === -32601);
+  await client.close();
+  await assertExited(pid, profile);
+  await assert.rejects(client.send('Browser.getVersion'), /closed/);
+});
+
+test('attaches via HTTP CDP discovery without stopping the external browser', chromeTest, async (t) => {
+  const local = await launchBrowser(chromeOptions);
+  t.after(() => local.close());
+  const address = new URL(local.endpoint);
+  const client = await connectDirect('http://' + address.host);
+  assert.equal(client.pid, undefined);
+  assert.match((await client.send('Browser.getVersion')).product, /Chrome/);
+  await client.close();
+  assert.doesNotThrow(() => process.kill(local.pid, 0));
+  const browser = await chromium.launch({ cdpUrl: local.endpoint });
+  try {
+    const page = await browser.newPage(devices['Desktop Chrome']);
+    await page.goto('data:text/html,<h1>Remote</h1>');
+    assert.equal(await page.locator('h1').innerText(), 'Remote');
+  } finally {
+    await browser.close();
+  }
+  assert.doesNotThrow(() => process.kill(local.pid, 0));
+});
+
+test('Playwright-compatible launch keeps locators and closes the browser it owns', chromeTest, async (t) => {
+  const browser = await chromium.launch(chromeOptions);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto('data:text/html,<button>Local</button>');
+  assert.equal(await page.getByRole('button').innerText(), 'Local');
+  const cdp = await browser.newBrowserCDPSession();
+  const { processInfo } = await cdp.send('SystemInfo.getProcessInfo');
+  const pid = processInfo.find(entry => entry.type === 'browser').id;
+  const profile = await procProfile(pid);
+  await browser.close();
+  await assertExited(pid, profile);
+});

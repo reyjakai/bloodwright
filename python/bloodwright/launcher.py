@@ -1,0 +1,234 @@
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from collections.abc import Mapping, Sequence
+from http.client import HTTPConnection, HTTPException
+from pathlib import Path
+from threading import Event, Lock, Thread
+from typing import BinaryIO, Literal
+from urllib.parse import urlsplit
+
+
+Engine = Literal["auto", "blood", "chromium"]
+BrowserEngine = Literal["blood", "chromium"]
+_NAMES = {
+    "blood": ("blood-browser",),
+    "chromium": (
+        "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+        "chrome", "microsoft-edge", "microsoft-edge-stable", "msedge", "brave-browser", "brave",
+    ),
+}
+_LOW_MEMORY = ("--disable-background-networking", "--disable-component-update", "--disable-sync")
+_MANAGED = {
+    "--remote-debugging-port", "--remote-debugging-address", "--remote-debugging-pipe",
+    "--user-data-dir", "--headless", "--host", "--port",
+}
+
+
+def discover_browser(
+    *,
+    engine: Engine = "auto",
+    executable_path: str | os.PathLike | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, BrowserEngine]:
+    if engine not in ("auto", "blood", "chromium"):
+        raise ValueError("Unknown browser engine")
+    search_env = {**os.environ, **(env or {})}
+    search_path = search_env.get("PATH", search_env.get("Path", ""))
+    override = executable_path if executable_path is not None else search_env.get("BLOODWRIGHT_BROWSER_PATH")
+    if override is not None:
+        binary = shutil.which(os.fspath(override), path=search_path)
+        if binary is None:
+            raise FileNotFoundError("Configured browser executable is not executable or was not found")
+        if engine == "auto":
+            engine = "blood" if Path(binary).name.lower() in ("blood-browser", "blood-browser.exe") else "chromium"
+        return os.path.abspath(binary), engine
+    engines = ("blood", "chromium") if engine == "auto" else (engine,)
+    for kind in engines:
+        for name in _NAMES[kind]:
+            if binary := shutil.which(name, path=search_path):
+                return os.path.abspath(binary), kind
+    raise FileNotFoundError("No supported browser found; install one or set BLOODWRIGHT_BROWSER_PATH")
+
+
+def launch_args(
+    engine: BrowserEngine,
+    profile: str,
+    *,
+    headless: bool = True,
+    args: Sequence[str] | None = None,
+    low_memory: bool = True,
+) -> list[str]:
+    if engine == "blood" and not headless:
+        raise ValueError("Blood Browser only supports headless launch")
+    args = args or ()
+    if any(arg.partition("=")[0] in _MANAGED for arg in args):
+        raise ValueError("Browser arguments must not override managed CDP, profile, or headless flags")
+    flags = ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", f"--user-data-dir={profile}"]
+    if engine == "chromium":
+        if headless:
+            flags.append("--headless=new")
+        flags.extend(("--no-first-run", "--no-default-browser-check"))
+        if low_memory:
+            flags.extend(_LOW_MEMORY)
+    return [*flags, *args, "about:blank"]
+
+
+def timeout_seconds(timeout: float | None) -> float | None:
+    if timeout is None:
+        return 30.0
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("Timeout must be a non-negative finite number")
+    return timeout / 1000 if timeout else None
+
+
+class BrowserProcess:
+    def __init__(
+        self, process: subprocess.Popen, profile: tempfile.TemporaryDirectory, *, process_group: int | None = None
+    ) -> None:
+        self.process = process
+        self.profile = profile
+        self.endpoint: str
+        self._process_group = process_group
+        self._lock = Lock()
+        self._closed = False
+
+    @property
+    def pid(self) -> int:
+        return self.process.pid
+
+    def _stop_process_group(self, group: int) -> None:
+        try:
+            os.killpg(group, signal.SIGTERM)
+            deadline = time.monotonic() + 4
+            while True:
+                self.process.poll()
+                os.killpg(group, 0)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    os.killpg(group, signal.SIGKILL)
+                    break
+                time.sleep(min(remaining, 0.05))
+        except ProcessLookupError:
+            pass
+        self.process.wait(timeout=4)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                if self._process_group is not None:
+                    self._stop_process_group(self._process_group)
+                elif self.process.poll() is None:
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=4)
+            finally:
+                self.profile.cleanup()
+                self._closed = True
+
+
+def _loopback_endpoint(endpoint: str, port: int | None = None) -> str | None:
+    try:
+        url = urlsplit(endpoint)
+        if (url.scheme == "ws" and url.hostname in ("localhost", "127.0.0.1")
+                and url.port and (port is None or url.port == port)
+                and url.path.startswith("/devtools/browser/") and "@" not in url.netloc and not url.fragment):
+            return url._replace(netloc=f"127.0.0.1:{url.port}").geturl()
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _stderr_endpoint(line: bytes) -> str | None:
+    prefix = b"DevTools listening on "
+    if not line.startswith(prefix):
+        return None
+    try:
+        return _loopback_endpoint(line[len(prefix):].strip().decode("ascii"))
+    except UnicodeDecodeError:
+        return None
+
+
+class _DevToolsStderr:
+    def __init__(self) -> None:
+        self.endpoint: str | None = None
+
+    def read(self, stream: BinaryIO) -> None:
+        with stream:
+            for line in iter(lambda: stream.readline(8192), b""):
+                if self.endpoint is None:
+                    self.endpoint = _stderr_endpoint(line)
+
+
+def _local_endpoint(profile: str, timeout: float) -> str | None:
+    connection = None
+    try:
+        port = int((Path(profile) / "DevToolsActivePort").read_text().splitlines()[0])
+        if not 0 < port < 65536:
+            return None
+        connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
+        connection.request("GET", "/json/version")
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        return _loopback_endpoint(json.loads(response.read(65_536))["webSocketDebuggerUrl"], port)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, HTTPException):
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
+    return None
+
+
+def launch_browser(
+    *,
+    engine: Engine = "auto",
+    executable_path: str | os.PathLike | None = None,
+    headless: bool = True,
+    args: Sequence[str] | None = None,
+    low_memory: bool = True,
+    env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+    _cancel: Event | None = None,
+) -> BrowserProcess:
+    wait = timeout_seconds(timeout)
+    executable, kind = discover_browser(engine=engine, executable_path=executable_path, env=env)
+    profile = tempfile.TemporaryDirectory(prefix="bloodwright-")
+    start_new_session = os.name == "posix"
+    try:
+        flags = launch_args(kind, profile.name, headless=headless, args=args, low_memory=low_memory)
+        process = subprocess.Popen(
+            [executable, *flags], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, env={**os.environ, **(env or {})}, start_new_session=start_new_session,
+        )
+    except BaseException:
+        profile.cleanup()
+        raise
+    local = BrowserProcess(process, profile, process_group=process.pid if start_new_session else None)
+    deadline = time.monotonic() + wait if wait is not None else math.inf
+    try:
+        stderr = _DevToolsStderr()
+        Thread(target=stderr.read, args=(process.stderr,), daemon=True).start()
+        while (remaining := deadline - time.monotonic()) > 0:
+            if _cancel is not None and _cancel.is_set():
+                raise RuntimeError("Browser launch cancelled")
+            if process.poll() is not None:
+                raise RuntimeError(f"Browser exited ({process.returncode}) before its DevTools endpoint was ready")
+            if endpoint := _local_endpoint(profile.name, min(remaining, 0.2)) or stderr.endpoint:
+                local.endpoint = endpoint
+                return local
+            time.sleep(min(remaining, 0.05))
+        raise TimeoutError("Timed out waiting for the browser DevTools endpoint")
+    except BaseException:
+        local.close()
+        raise

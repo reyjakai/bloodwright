@@ -1,0 +1,24 @@
+{
+  "name": "bloodwright",
+  "version": "0.1.0-alpha.0",
+  "description": "Browser-agnostic CDP launcher and Playwright adapter",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22.4" },
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./direct": { "types": "./direct.d.ts", "default": "./direct.js" }
+  },
+  "files": ["*.js", "*.d.ts"],
+  "scripts": {
+    "test": "node --test",
+    "typecheck": "tsc --strict --noEmit --module nodenext typecheck.mts"
+  },
+  "dependencies": {
+    "playwright": "^1.66.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "~5.9.3"
+  }
+}

@@ -1,0 +1,283 @@
+import asyncio
+import base64
+import os
+import signal
+import socket
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from urllib.parse import urlsplit
+from unittest.mock import Mock, patch
+
+from bloodwright import CDPClient, CDPError, connect_direct, launch_direct
+from bloodwright.async_api import async_playwright
+from bloodwright.cdp import _WebSocket
+from bloodwright.launcher import _stderr_endpoint, discover_browser, launch_args, launch_browser
+from bloodwright.sync_api import sync_playwright
+
+
+CHROME = os.environ.get("BLOODWRIGHT_TEST_CHROME")
+CHROME_OPTIONS = {"engine": "chromium", "executable_path": CHROME, "timeout": 10_000}
+
+
+def profile_argument(pid):
+    if sys.platform != "linux":
+        return None
+    argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
+    return next(arg for arg in argv if arg.startswith(b"--user-data-dir="))
+
+
+class BrowserProcessChecks:
+    def assert_exited(self, pid, profile):
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        if profile is None:
+            return
+        for entry in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                cmdline = entry.read_bytes()
+            except (ProcessLookupError, FileNotFoundError, PermissionError):
+                continue
+            self.assertNotIn(profile, cmdline.split(b"\x00"), "a browser worker is still using the profile")
+
+
+class LauncherTests(unittest.TestCase):
+    def test_discovery_priority_overrides_and_missing_binaries(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
+            blood, chrome = (Path(directory) / name for name in ("blood-browser", "google-chrome"))
+            for file in (blood, chrome):
+                file.touch(mode=0o700)
+            env = {"PATH": directory}
+            self.assertEqual(discover_browser(env=env), (str(blood), "blood"))
+            self.assertEqual(discover_browser(engine="chromium", env=env), (str(chrome), "chromium"))
+            self.assertEqual(discover_browser(env={**env, "BLOODWRIGHT_BROWSER_PATH": str(chrome)}),
+                             (str(chrome), "chromium"))
+            self.assertEqual(discover_browser(executable_path=blood, env={**env, "BLOODWRIGHT_BROWSER_PATH": str(chrome)}),
+                             (str(blood), "blood"))
+            with self.assertRaisesRegex(FileNotFoundError, "not executable"):
+                discover_browser(executable_path=Path(directory) / "missing", env=env)
+            with self.assertRaisesRegex(FileNotFoundError, "No supported browser"):
+                discover_browser()
+            with self.assertRaisesRegex(ValueError, "Unknown browser engine"):
+                discover_browser(engine="unknown")
+
+    def test_launch_flags_and_conflicts(self):
+        chrome = launch_args("chromium", "/tmp/profile", args=["--window-size=800,600"])
+        self.assertIn("--remote-debugging-port=0", chrome)
+        self.assertIn("--remote-debugging-address=127.0.0.1", chrome)
+        self.assertIn("--headless=new", chrome)
+        self.assertIn("--disable-background-networking", chrome)
+        self.assertIn("--window-size=800,600", chrome)
+        self.assertNotIn("--headless=new", launch_args("chromium", "/tmp/profile", headless=False))
+        self.assertNotIn("--disable-background-networking", launch_args("chromium", "/tmp/profile", low_memory=False))
+        self.assertNotIn("--disable-background-networking", launch_args("blood", "/tmp/profile"))
+        with self.assertRaisesRegex(ValueError, "only supports headless"):
+            launch_args("blood", "/tmp/profile", headless=False)
+        with self.assertRaisesRegex(ValueError, "override"):
+            launch_args("chromium", "/tmp/profile", args=["--remote-debugging-port=9222"])
+
+    def test_startup_failure(self):
+        with self.assertRaisesRegex(RuntimeError, "exited .* before"):
+            launch_direct(executable_path=sys.executable, timeout=3000)
+
+    def test_stderr_endpoint_accepts_only_loopback_browser_websockets(self):
+        self.assertEqual(
+            _stderr_endpoint(b"DevTools listening on ws://localhost:9222/devtools/browser/example\r\n"),
+            "ws://127.0.0.1:9222/devtools/browser/example",
+        )
+        for line in (
+            b"unrelated browser log",
+            b"DevTools listening on ws://0.0.0.0:9222/devtools/browser/example",
+            b"DevTools listening on ws://127.0.0.1:0/devtools/browser/example",
+            b"DevTools listening on ws://127.0.0.1:9222/devtools/page/example",
+            b"DevTools listening on ws://user@127.0.0.1:9222/devtools/browser/example",
+            b"DevTools listening on \xff",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(_stderr_endpoint(line))
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX process groups")
+    def test_close_stops_browser_child_after_non_exec_wrapper_exits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            wrapper = Path(directory) / "browser-wrapper"
+            child = Path(directory) / "browser-child.py"
+            stopped = Path(directory) / "child-stopped"
+            wrapper.write_text('#!/bin/sh\n"$BROWSER_PYTHON" "$BROWSER_CHILD" &\nwait "$!"\n')
+            wrapper.chmod(0o700)
+            child.write_text(
+                "import os, pathlib, signal, sys\n"
+                "def stop(*_):\n"
+                "    pathlib.Path(os.environ['BROWSER_STOPPED']).touch()\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, stop)\n"
+                "print('DevTools listening on ws://127.0.0.1:9222/devtools/browser/test',"
+                " file=sys.stderr, flush=True)\n"
+                "while True:\n"
+                "    signal.pause()\n"
+            )
+            local = launch_browser(executable_path=wrapper, timeout=3000, env={
+                "BROWSER_PYTHON": sys.executable, "BROWSER_CHILD": str(child), "BROWSER_STOPPED": str(stopped),
+            })
+            try:
+                self.assertEqual(local.endpoint, "ws://127.0.0.1:9222/devtools/browser/test")
+                local.process.terminate()
+                local.process.wait(timeout=3)
+                self.assertFalse(stopped.exists())
+                local.close()
+                self.assertTrue(stopped.exists(), "the orphaned browser child received SIGTERM")
+            finally:
+                try:
+                    os.killpg(local.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                local.close()
+
+    def test_rejects_invalid_cdp_urls(self):
+        for url in ("", "file:///tmp/browser", "ws://user@localhost", "ws://localhost#fragment"):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "Expected a CDP"):
+                connect_direct(url)
+
+
+class WebSocketTests(unittest.TestCase):
+    def setUp(self):
+        client, self.server = socket.socketpair()
+        self.websocket = _WebSocket(client)
+        self.addCleanup(client.close)
+        self.addCleanup(self.server.close)
+
+    def test_fragmented_text_and_ping(self):
+        self.server.sendall(b"\x01\x03foo\x89\x01!\x80\x03bar")
+        self.assertEqual(self.websocket.read_text(time.monotonic() + 1), b"foobar")
+        self.server.settimeout(1)
+        pong = self.server.recv(20)
+        self.assertEqual(pong[:2], b"\x8a\x81")
+        self.assertEqual(pong[2] ^ pong[6], ord("!"))
+
+    def test_empty_text_and_invalid_server_frame(self):
+        self.server.sendall(b"\x81\x00\x81\x80")
+        self.assertEqual(self.websocket.read_text(time.monotonic() + 1), b"")
+        with self.assertRaisesRegex(ConnectionError, "Invalid CDP WebSocket frame"):
+            self.websocket.read_text(time.monotonic() + 1)
+
+
+class EventQueueTests(unittest.TestCase):
+    def test_counts_evictions_and_retains_latest_events(self):
+        websocket = Mock(spec=_WebSocket)
+        websocket.read_text.side_effect = [
+            b'{"method":"Page.first"}',
+            b'{"method":"Page.second"}',
+            b'{"method":"Page.third"}',
+            b'{"id":1,"result":{}}',
+            b'{"method":"Page.fourth"}',
+            b'{"id":2,"result":{}}',
+        ]
+        with CDPClient(websocket, 1, max_events=2) as client:
+            self.assertEqual(client.dropped_events, 0)
+            client.send("Page.enable")
+            self.assertEqual([event["method"] for event in client.events], ["Page.second", "Page.third"])
+            self.assertEqual(client.dropped_events, 1)
+            client.events.popleft()
+            client.send("Page.disable")
+            self.assertEqual([event["method"] for event in client.events], ["Page.third", "Page.fourth"])
+            self.assertEqual(client.dropped_events, 1)
+
+    def test_zero_capacity_counts_every_event(self):
+        websocket = Mock(spec=_WebSocket)
+        websocket.read_text.side_effect = [b'{"method":"Page.first"}', b'{"id":1,"result":{}}']
+        with CDPClient(websocket, 1, max_events=0) as client:
+            client.send("Page.enable")
+            self.assertFalse(client.events)
+            self.assertEqual(client.dropped_events, 1)
+
+    def test_rejects_negative_capacity_before_connecting(self):
+        with self.assertRaisesRegex(ValueError, "max_events"):
+            connect_direct("ws://127.0.0.1:9222", max_events=-1)
+
+
+@unittest.skipUnless(CHROME, "Set BLOODWRIGHT_TEST_CHROME for live Chrome tests")
+class ChromeTests(BrowserProcessChecks, unittest.TestCase):
+    def test_direct_navigation_evaluation_screenshot_accessibility_and_cleanup(self):
+        with launch_direct(**CHROME_OPTIONS) as client:
+            pid = client.pid
+            profile = profile_argument(pid)
+            target = client.send("Target.createTarget", {"url": "about:blank"})
+            session = client.send("Target.attachToTarget", {"targetId": target["targetId"], "flatten": True})["sessionId"]
+            client.send("Page.enable", session_id=session)
+            navigation = client.send("Page.navigate", {"url": "data:text/html,<h1>Bloodwright</h1>"}, session)
+            self.assertNotIn("errorText", navigation)
+            try_until = time.monotonic() + 5
+            expression = {"expression": "document.querySelector('h1')?.textContent", "returnByValue": True}
+            while True:
+                try:
+                    value = client.send("Runtime.evaluate", expression, session)["result"].get("value")
+                except CDPError as error:
+                    if error.code != -32000:
+                        raise
+                    value = None
+                if value == "Bloodwright" or time.monotonic() >= try_until:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(value, "Bloodwright")
+            screenshot = client.send("Page.captureScreenshot", {"format": "png"}, session)
+            self.assertTrue(base64.b64decode(screenshot["data"]).startswith(b"\x89PNG\r\n\x1a\n"))
+            tree = client.send("Accessibility.getFullAXTree", session_id=session)
+            self.assertTrue(any(node.get("name", {}).get("value") == "Bloodwright" for node in tree["nodes"]))
+            with self.assertRaises(CDPError) as error:
+                client.send("Unknown.command")
+            self.assertEqual(error.exception.code, -32601)
+        self.assert_exited(pid, profile)
+        with self.assertRaisesRegex(ConnectionError, "closed"):
+            client.send("Browser.getVersion")
+
+    def test_remote_attach_keeps_browser_running(self):
+        local = launch_browser(**CHROME_OPTIONS)
+        self.addCleanup(local.close)
+        address = "http://" + urlsplit(local.endpoint).netloc
+        with connect_direct(address) as client:
+            self.assertIsNone(client.pid)
+            self.assertIn("Chrome", client.send("Browser.getVersion")["product"])
+        self.assertIsNone(local.process.poll())
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(cdp_url=address)
+            page = browser.new_page()
+            page.goto("data:text/html,<h1>Remote</h1>")
+            self.assertEqual(page.get_by_role("heading").inner_text(), "Remote")
+            browser.close()
+        self.assertIsNone(local.process.poll())
+
+    def test_sync_close_stops_owned_browser(self):
+        from bloodwright.sync_api import Error
+        from playwright.sync_api import Error as UpstreamError
+
+        self.assertIs(Error, UpstreamError)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(**CHROME_OPTIONS)
+            page = browser.new_page()
+            page.goto("data:text/html,<button>Local</button>")
+            self.assertEqual(page.get_by_role("button").inner_text(), "Local")
+            session = browser.new_browser_cdp_session()
+            pid = next(info["id"] for info in session.send("SystemInfo.getProcessInfo")["processInfo"]
+                       if info["type"] == "browser")
+            profile = profile_argument(pid)
+            browser.close()
+            self.assert_exited(pid, profile)
+
+    def test_async_stop_closes_owned_browser(self):
+        async def exercise():
+            playwright = await async_playwright().start()
+            try:
+                browser = await playwright.chromium.launch(**CHROME_OPTIONS)
+                page = await browser.new_page()
+                await page.goto("data:text/html,<h1>Async</h1>")
+                self.assertEqual(await page.get_by_role("heading").inner_text(), "Async")
+                session = await browser.new_browser_cdp_session()
+                info = await session.send("SystemInfo.getProcessInfo")
+                pid = next(entry["id"] for entry in info["processInfo"] if entry["type"] == "browser")
+                profile = profile_argument(pid)
+            finally:
+                await playwright.stop()
+            self.assert_exited(pid, profile)
+
+        asyncio.run(exercise())
