@@ -1,6 +1,6 @@
 # Bloodwright
 
-Bloodwright is an experimental, low-resource alternative to Playwright for CDP-compatible browsers. Use it with Chrome, Chromium, Edge, Brave, [Blood Browser](https://github.com/context-dot-dev/blood-browser), or a remote CDP endpoint. Blood Browser is optional: the launcher prefers it when present for its smaller footprint, then searches for Chromium-family browsers. A native driver in [Blood](https://github.com/anomalyco/blood) is planned to reduce driver overhead without requiring a particular browser.
+**Bring any CDP browser.** Your Playwright code, on whichever CDP browser you choose, including a tiny one. Use Chrome, Chromium, Edge, Brave, [Blood Browser](https://github.com/context-dot-dev/blood-browser), or a remote Chrome DevTools Protocol (CDP) endpoint. Blood Browser is optional: the launcher prefers it when installed, then searches for Chromium-family browsers. Compatibility depends on the browser's CDP and web-platform support.
 
 **Status: pre-alpha.** The JS/TS adapter is published on npm as [`bloodwright-core`](https://www.npmjs.com/package/bloodwright-core); the Python adapter is available from source. They reuse Playwright over CDP, so you can keep Playwright's locators and assertions, subject to your browser's support. Full Playwright parity and native-driver performance have not been established. Blood Browser uses unaudited TLS, and its workers are not a security sandbox. Use it only with trusted fixtures and no credentials; see the [security policy](SECURITY.md).
 
@@ -26,11 +26,29 @@ with sync_playwright() as p:
 
 Omit `engine` to auto-detect a browser, specify `executablePath` / `executable_path` to select a binary, or pass `cdpUrl` / `cdp_url` to attach without launching a browser. In JavaScript, call `await browser.close()` when you're done. The [migration guide](docs/MIGRATION.md) covers Python async, Java and .NET clients, and raw CDP clients that do not use the Playwright driver.
 
-## What can save memory?
+## Where Bloodwright loses
 
-Using a lighter browser and avoiding a separate driver are independent choices. Blood Browser ships as a roughly **26.4 MB** native executable without Chromium. In its published crawl benchmark, upstream reports **27.9 MiB** for Blood Browser versus **964 MiB** for the Chromium-based baseline. Separately, the project's initial headless Chrome for Testing baseline measured **295.5 MiB PSS** across 12 processes for one blank tab, excluding the driver and test workers. These are different workloads and metrics, not a like-for-like Bloodwright result or a claim that switching drivers reduces Chrome's own memory use.
+If you already use stock Playwright with Chrome and don't need Bloodwright's browser selection, stick with stock Playwright. The JS/TS adapter still wraps `playwright-core` via `playwright` and attaches over CDP. It adds overhead on Chrome rather than replacing Playwright's driver.
 
-The [architecture and roadmap](docs/ARCHITECTURE.md) describe what must work before we can claim parity and how we will measure memory and latency on identical workloads.
+**Parity gaps:**
+
+- The managed `chromium.launch` does not support Playwright launch options such as `downloadsPath` (`downloads_path` in Python) or `proxy`.
+- Bloodwright does not manage persistent contexts. `launchPersistentContext` (`launch_persistent_context` in Python) still uses stock Playwright, as do Firefox and WebKit.
+- CDP attachment is lower fidelity than Playwright's native protocol. Bloodwright does not ship a Playwright-protocol server, and a CDP URL is not a Playwright Test `connect` endpoint.
+- Direct CDP bypasses Playwright, but it gives you protocol commands, not Playwright locators, auto-waiting, or assertions.
+
+See the [migration guide](docs/MIGRATION.md#compatibility-limits) and [parity roadmap](docs/ARCHITECTURE.md).
+
+## Benchmarks: same Chrome vs. a different browser
+
+In a verified clean npm project, `bloodwright-core@0.1.0-alpha.0` was compared with stock Playwright `1.66.1` using the **same Chrome `156.0.8078.47` binary**. PSS (proportional set size) apportions shared memory across processes.
+
+| Bloodwright path | Latency vs. stock Playwright | Memory vs. stock Playwright |
+| --- | --- | --- |
+| Playwright adapter | 19–50% slower | 47–58% more PSS |
+| Direct CDP | 29% faster for the blank-tab workload | 26–30% more PSS |
+
+The separate **8.7× faster / 5.4× lower RAM** figures come from pairing Bloodwright with **Blood Browser**, not stock Chrome. That comparison changes the browser as well as the automation setup; it is not a speed or memory gain you should expect when keeping Chrome. See the [benchmark harness](benchmarks/README.md) for workloads and measurement details.
 
 ## Contribute
 
