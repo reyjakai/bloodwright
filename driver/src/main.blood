@@ -1,0 +1,165 @@
+namespace bloodwright
+
+@derive(std.Json)
+priv struct Version {
+    @std.Json(rename: "Browser") priv browser: str
+}
+
+priv fn discover() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOODWRIGHT_BROWSER_PATH") is .Some(browser) {
+        return std.sys.which(browser, .BinaryOnly)
+    }
+    for name in ["blood-browser", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome", "microsoft-edge", "brave-browser"] {
+        if std.sys.which(name, .BinaryOnly) is .Some(path) {
+            return .Some(move path)
+        }
+    }
+    .None
+}
+
+priv fn active_port(text: str) -> Option<u16> {
+    let end = std.text.find(text, "\n") ?? text.len
+    let port: u64 = std.num.parse_u64(std.text.trim(text[0..end])) ?? 0u64
+    if port == 0u64 || port > 65535u64 { return .None }
+    .Some(port.to_u16())
+}
+
+priv fn version_response(response: str, closed: bool) -> Option<str> {
+    if !std.text.starts_with(response, "HTTP/1.1 200 ") && !std.text.starts_with(response, "HTTP/1.0 200 ") {
+        return .None
+    }
+    let .Ok(end) = try std.text.find(response, "\r\n\r\n") else { return .None }
+    let body = response[(end + 4)..response.len]
+    let headers = response[0..end].clone()
+    let lower = std.text.ascii_lower_str(headers)
+    let content_length = try std.text.find(lower, "\r\ncontent-length:")
+    if content_length is .Ok(at) {
+        let value = lower[(at + 17)..lower.len]
+        let stop = std.text.find(value, "\r\n") ?? value.len
+        let parsed: Option<u64> = try std.num.parse_u64(std.text.trim(value[0..stop]))
+        let .Some(length) = parsed else { return .None }
+        if body.len != length { return .None }
+    } else if !closed {
+        return .None
+    }
+    let .Ok(version) = try std.json.decode<Version>(body) else { return .None }
+    if version.browser.len == 0u64 { return .None }
+    .Some(move version.browser)
+}
+
+priv fn check_version(port: u16) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let timeout = std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 }
+    let socket = std.sys.Net.connect(address, .Some(timeout))?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    std.sys.Net.send(socket, b"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..25 {
+        let read = try std.sys.Net.recv_upto(socket, mut bytes, 8192u64 - bytes.len())
+        match read {
+            .Ok(n) => {
+                let response = std.bytes.to_str(bytes.view_of()) ?? ""
+                let version = version_response(response, n == 0u64)
+                if version is .Some(_) || n == 0u64 || bytes.len() == 8192u64 {
+                    return version
+                }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => std.time.sleep(std.time.millis(10))
+            .Err(e) => fail e
+        }
+    }
+    .None
+}
+
+priv fn probe(browser: str, profile: str, no_sandbox: bool) -> Option<str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let command = std.sys.command(browser)
+    std.sys.arg(mut command, "--headless=new")
+    std.sys.arg(mut command, "--remote-debugging-address=127.0.0.1")
+    std.sys.arg(mut command, "--remote-debugging-port=0")
+    std.sys.arg(mut command, "--user-data-dir=$profile")
+    if no_sandbox { std.sys.arg(mut command, "--no-sandbox") }
+    std.sys.arg(mut command, "about:blank")
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(command, options)?
+    let healthy: Option<str> = .None
+    for _ in 0..100 {
+        let .Ok(status) = try std.sys.IoChild.try_wait(mut child) else { break }
+        if status is .Some(_) { break }
+        let port_file = std.sys.Fs.read_text("$profile/DevToolsActivePort") ?? ""
+        if active_port(port_file) is .Some(port) {
+            healthy = check_version(port) ?? .None
+            if healthy is .Some(_) { break }
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    std.sys.IoChild.abort(move child)
+    healthy
+}
+
+priv fn run(browser: str, no_sandbox: bool) -> Option<str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let temp = std.sys.temp_dir()
+    let id = std.Uuid.v4()?.text()
+    let profile = "$temp/bloodwright-$id"
+    std.sys.Fs.create_dir_mode(profile, 448u32)?
+    let version = probe(browser, profile, no_sandbox) ?? .None
+    std.sys.Fs.remove_tree(profile)?
+    version
+}
+
+priv fn print_line(line: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))) {
+        .Ok(_) => 0
+        .Err(_) => 1
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let verb = std.sys.Env.arg(0) ?? "--help"
+    if verb == "--help" {
+        return print_line("Usage: bloodwright probe [--no-sandbox]")
+    }
+    let flag = std.sys.Env.arg(1)
+    let no_sandbox = (flag ?? "") == "--no-sandbox"
+    if verb != "probe" || (flag is .Some(_) && !no_sandbox) || std.sys.Env.arg(2) is .Some(_) {
+        std.sys.Stdio.eprintln("Usage: bloodwright probe [--no-sandbox]")
+        return 2
+    }
+    let .Some(browser) = discover() else {
+        std.sys.Stdio.eprintln("No browser executable found; set BLOODWRIGHT_BROWSER_PATH")
+        return 1
+    }
+    let .Some(version) = run(browser, no_sandbox) ?? .None else {
+        std.sys.Stdio.eprintln("Browser probe failed: /json/version did not become healthy or cleanup failed")
+        return 1
+    }
+    print_line(version)
+}
+
+test "parse the first line of DevToolsActivePort" {
+    assert active_port("9222\n/devtools/browser/example\n") == .Some(9222u16)
+    assert active_port("") is .None
+    assert active_port("0\n") is .None
+    assert active_port("65536\n") is .None
+    assert active_port("invalid\n123") is .None
+}
+
+test "version endpoint requires a successful complete browser response" {
+    assert version_response("HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"Browser\":\"X\"}", false) == .Some("X")
+    assert version_response("HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"Browser\"", false) is .None
+    assert version_response("HTTP/1.1 404 Not Found\r\n\r\n{\"Browser\":\"X\"}", true) is .None
+    assert version_response("HTTP/1.1 200 OK\r\n\r\n{}", true) is .None
+}

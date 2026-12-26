@@ -1,0 +1,6 @@
+Package {
+    name: "bloodwright"
+    src: "src"
+    entry: "bloodwright.main"
+    caps: [.Fs, .Env, .Process, .Net, .Clock, .Random, .Stdio]
+}
