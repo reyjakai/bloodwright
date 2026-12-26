@@ -16,12 +16,15 @@ from .launcher import BrowserProcess, Engine, launch_browser, timeout_seconds
 
 _MAX_MESSAGE = 32 * 1024 * 1024
 _MAX_HEADERS = 16_384
+_MAX_DISCOVERY_BYTES = 65_536
 _DEFAULT_MAX_EVENTS = 256
 _RFC_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 def _url(input_url: str) -> SplitResult:
     try:
+        if any(ord(char) <= 32 or ord(char) == 127 or char == "\\" for char in input_url):
+            raise ValueError
         url = urlsplit(input_url)
         if (url.scheme in ("http", "https", "ws", "wss") and url.hostname and url.port != 0
                 and not url.username and not url.password and not url.fragment and "@" not in url.netloc):
@@ -29,6 +32,10 @@ def _url(input_url: str) -> SplitResult:
     except (ValueError, TypeError, AttributeError):
         pass
     raise ValueError("Expected a CDP HTTP(S) or WS(S) URL without user information or a fragment")
+
+
+def _authority(url: SplitResult) -> tuple[str | None, int]:
+    return url.hostname, url.port or (443 if url.scheme in ("https", "wss") else 80)
 
 
 def _websocket_url(endpoint: str, timeout: float | None) -> SplitResult:
@@ -44,9 +51,12 @@ def _websocket_url(endpoint: str, timeout: float | None) -> SplitResult:
         response = http.getresponse()
         if response.status != 200:
             raise ConnectionError(f"CDP discovery returned HTTP {response.status}")
-        payload = json.loads(response.read(65_537))
+        body = response.read(_MAX_DISCOVERY_BYTES + 1)
+        if len(body) > _MAX_DISCOVERY_BYTES:
+            raise ConnectionError("CDP discovery response was too large")
+        payload = json.loads(body)
         ws = _url(payload["webSocketDebuggerUrl"])
-    except (ValueError, TypeError, KeyError, HTTPException):
+    except (ValueError, TypeError, KeyError, IndexError, HTTPException, RecursionError):
         raise ConnectionError("CDP discovery did not return a valid WebSocket URL") from None
     finally:
         http.close()
@@ -54,6 +64,8 @@ def _websocket_url(endpoint: str, timeout: float | None) -> SplitResult:
         raise ConnectionError("CDP discovery did not return a WebSocket URL")
     if url.scheme == "https" and ws.scheme != "wss":
         raise ConnectionError("HTTPS discovery returned an insecure WebSocket URL")
+    if _authority(ws) != _authority(url):
+        raise ConnectionError("CDP discovery returned a different WebSocket host or port")
     return ws
 
 
@@ -253,7 +265,7 @@ class CDPClient:
             while True:
                 try:
                     message = json.loads(self._websocket.read_text(deadline).decode("utf-8"))
-                except ValueError:
+                except (ValueError, RecursionError):
                     raise ConnectionError("Invalid CDP message") from None
                 if not isinstance(message, dict):
                     raise ConnectionError("Invalid CDP message")

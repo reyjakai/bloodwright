@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from bloodwright import CDPClient, CDPError, connect_direct, launch_direct
 from bloodwright.async_api import async_playwright
-from bloodwright.cdp import _WebSocket
+from bloodwright.cdp import _WebSocket, _websocket_url
 from bloodwright.launcher import _stderr_endpoint, discover_browser, launch_args, launch_browser
 from bloodwright.sync_api import sync_playwright
 
@@ -60,6 +60,8 @@ class LauncherTests(unittest.TestCase):
                 discover_browser(executable_path=Path(directory) / "missing", env=env)
             with self.assertRaisesRegex(FileNotFoundError, "No supported browser"):
                 discover_browser()
+            with self.assertRaisesRegex(FileNotFoundError, "No supported browser"):
+                discover_browser(env={"PATH": os.path.relpath(directory)})
             with self.assertRaisesRegex(ValueError, "Unknown browser engine"):
                 discover_browser(engine="unknown")
 
@@ -77,6 +79,9 @@ class LauncherTests(unittest.TestCase):
             launch_args("blood", "/tmp/profile", headless=False)
         with self.assertRaisesRegex(ValueError, "override"):
             launch_args("chromium", "/tmp/profile", args=["--remote-debugging-port=9222"])
+        for flag in ("-user-data-dir", " /HEADLESS ", "--remote-allow-origins"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "override"):
+                launch_args("chromium", "/tmp/profile", args=[flag])
 
     def test_startup_failure(self):
         with self.assertRaisesRegex(RuntimeError, "exited .* before"):
@@ -92,6 +97,7 @@ class LauncherTests(unittest.TestCase):
             b"DevTools listening on ws://0.0.0.0:9222/devtools/browser/example",
             b"DevTools listening on ws://127.0.0.1:0/devtools/browser/example",
             b"DevTools listening on ws://127.0.0.1:9222/devtools/page/example",
+            b"DevTools listening on ws://127.0.0.1:9222/devtools/browser/",
             b"DevTools listening on ws://user@127.0.0.1:9222/devtools/browser/example",
             b"DevTools listening on \xff",
         ):
@@ -135,9 +141,23 @@ class LauncherTests(unittest.TestCase):
                 local.close()
 
     def test_rejects_invalid_cdp_urls(self):
-        for url in ("", "file:///tmp/browser", "ws://user@localhost", "ws://localhost#fragment"):
+        for url in ("", "file:///tmp/browser", "ws://user@localhost", "ws://localhost#fragment", "ws://localhost/a b"):
             with self.subTest(url=url), self.assertRaisesRegex(ValueError, "Expected a CDP"):
                 connect_direct(url)
+
+    @patch("bloodwright.cdp.HTTPConnection")
+    def test_direct_discovery_requires_same_authority_and_bounded_metadata(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 200
+        source = "http://localhost:9222"
+        response.read.return_value = b'{"webSocketDebuggerUrl":"ws://localhost:9222/devtools/browser/test"}'
+        self.assertEqual(_websocket_url(source, 1).port, 9222)
+        response.read.return_value = b'{"webSocketDebuggerUrl":"ws://localhost:9223/devtools/browser/test"}'
+        with self.assertRaisesRegex(ConnectionError, "different WebSocket host or port"):
+            _websocket_url(source, 1)
+        response.read.return_value = b" " * 65_537
+        with self.assertRaisesRegex(ConnectionError, "too large"):
+            _websocket_url(source, 1)
 
 
 class WebSocketTests(unittest.TestCase):

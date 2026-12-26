@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, join, resolve } from 'node:path';
+import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const windows = process.platform === 'win32';
@@ -14,7 +14,7 @@ const chromiumNames = [
 const chromiumLowMemoryFlags = ['--disable-background-networking', '--disable-component-update', '--disable-sync'];
 const managedFlags = new Set([
   '--remote-debugging-port', '--remote-debugging-address', '--remote-debugging-pipe',
-  '--user-data-dir', '--headless', '--host', '--port',
+  '--user-data-dir', '--headless', '--host', '--port', '--remote-allow-origins',
 ]);
 
 async function isExecutable(path) {
@@ -31,7 +31,7 @@ async function findBinary(name, env) {
     const path = resolve(name);
     return await isExecutable(path) ? path : undefined;
   }
-  for (const directory of (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean)) {
+  for (const directory of (env.PATH ?? env.Path ?? '').split(delimiter).filter(isAbsolute)) {
     const path = resolve(directory, windows && !name.endsWith('.exe') ? name + '.exe' : name);
     if (await isExecutable(path)) return path;
   }
@@ -59,7 +59,9 @@ export async function discoverBrowser({ engine = 'auto', executablePath, env = {
 export function launchArgs(engine, profile, { headless = true, args = [], lowMemory = true } = {}) {
   if (engine === 'blood' && !headless) throw new Error('Blood Browser only supports headless launch');
   for (const arg of args) {
-    if (managedFlags.has(arg.split('=', 1)[0])) {
+    const flag = arg.trim().split('=', 1)[0];
+    const normalized = flag.replace(/^(?:--?|\/)/, '--').toLowerCase();
+    if (managedFlags.has(normalized)) {
       throw new Error('Browser arguments must not override managed CDP, profile, or headless flags');
     }
   }

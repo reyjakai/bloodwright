@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -26,8 +27,26 @@ _NAMES = {
 _LOW_MEMORY = ("--disable-background-networking", "--disable-component-update", "--disable-sync")
 _MANAGED = {
     "--remote-debugging-port", "--remote-debugging-address", "--remote-debugging-pipe",
-    "--user-data-dir", "--headless", "--host", "--port",
+    "--user-data-dir", "--headless", "--host", "--port", "--remote-allow-origins",
 }
+_BROWSER_PATH = re.compile(r"/devtools/browser/[A-Za-z0-9_-]+")
+
+
+def _find_binary(name: str, search_path: str) -> str | None:
+    if os.path.dirname(name):
+        return shutil.which(os.path.abspath(name))
+    names = (name,)
+    if os.name == "nt":
+        extensions = tuple(filter(None, (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep)))
+        if not any(name.lower().endswith(ext.lower()) for ext in extensions):
+            names = tuple(name + ext for ext in extensions)
+    for directory in search_path.split(os.pathsep):
+        if os.path.isabs(directory):
+            for filename in names:
+                binary = shutil.which(os.path.join(directory, filename))
+                if binary is not None:
+                    return binary
+    return None
 
 
 def discover_browser(
@@ -42,7 +61,7 @@ def discover_browser(
     search_path = search_env.get("PATH", search_env.get("Path", ""))
     override = executable_path if executable_path is not None else search_env.get("BLOODWRIGHT_BROWSER_PATH")
     if override is not None:
-        binary = shutil.which(os.fspath(override), path=search_path)
+        binary = _find_binary(os.fspath(override), search_path)
         if binary is None:
             raise FileNotFoundError("Configured browser executable is not executable or was not found")
         if engine == "auto":
@@ -51,7 +70,7 @@ def discover_browser(
     engines = ("blood", "chromium") if engine == "auto" else (engine,)
     for kind in engines:
         for name in _NAMES[kind]:
-            if binary := shutil.which(name, path=search_path):
+            if binary := _find_binary(name, search_path):
                 return os.path.abspath(binary), kind
     raise FileNotFoundError("No supported browser found; install one or set BLOODWRIGHT_BROWSER_PATH")
 
@@ -67,8 +86,10 @@ def launch_args(
     if engine == "blood" and not headless:
         raise ValueError("Blood Browser only supports headless launch")
     args = args or ()
-    if any(arg.partition("=")[0] in _MANAGED for arg in args):
-        raise ValueError("Browser arguments must not override managed CDP, profile, or headless flags")
+    for arg in args:
+        flag = arg.strip().partition("=")[0]
+        if re.sub(r"^(?:--?|/)", "--", flag).lower() in _MANAGED:
+            raise ValueError("Browser arguments must not override managed CDP, profile, or headless flags")
     flags = ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", f"--user-data-dir={profile}"]
     if engine == "chromium":
         if headless:
@@ -142,7 +163,8 @@ def _loopback_endpoint(endpoint: str, port: int | None = None) -> str | None:
         url = urlsplit(endpoint)
         if (url.scheme == "ws" and url.hostname in ("localhost", "127.0.0.1")
                 and url.port and (port is None or url.port == port)
-                and url.path.startswith("/devtools/browser/") and "@" not in url.netloc and not url.fragment):
+                and _BROWSER_PATH.fullmatch(url.path) and "@" not in url.netloc
+                and not url.fragment and not url.query):
             return url._replace(netloc=f"127.0.0.1:{url.port}").geturl()
     except (TypeError, ValueError):
         pass

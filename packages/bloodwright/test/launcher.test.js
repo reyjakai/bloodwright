@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { chromium, devices } from 'bloodwright-core';
-import { connectDirect, launchDirect } from 'bloodwright-core/direct';
+import { CDPClient, connectDirect, launchDirect } from 'bloodwright-core/direct';
 import { discoverBrowser, launchArgs, launchBrowser } from '../launcher.js';
 
 const executablePath = process.env.BLOODWRIGHT_TEST_CHROME;
@@ -44,6 +44,7 @@ test('discovers Blood first, supports Chromium and explicit overrides, rejects m
     { executablePath: blood, engine: 'blood' });
   await assert.rejects(discoverBrowser({ executablePath: join(dir, 'missing'), env }), /not executable/);
   await assert.rejects(discoverBrowser({ env: { ...env, PATH: '' } }), /No supported browser/);
+  await assert.rejects(discoverBrowser({ env: { ...env, PATH: relative(process.cwd(), dir) } }), /No supported browser/);
   await assert.rejects(discoverBrowser({ engine: 'unknown', env }), /Unknown browser engine/);
 });
 
@@ -58,6 +59,9 @@ test('builds isolated launch flags with opt-out memory flags and rejects conflic
   assert.ok(!launchArgs('blood', '/tmp/profile').includes('--disable-background-networking'));
   assert.throws(() => launchArgs('blood', '/tmp/profile', { headless: false }), /only supports headless/);
   assert.throws(() => launchArgs('chromium', '/tmp/profile', { args: ['--remote-debugging-port=9222'] }), /override/);
+  for (const flag of ['-user-data-dir', ' /HEADLESS ', '--remote-allow-origins']) {
+    assert.throws(() => launchArgs('chromium', '/tmp/profile', { args: [flag] }), /override/);
+  }
 });
 
 test('reports invalid and unavailable direct endpoints', async (t) => {
@@ -70,6 +74,30 @@ test('reports invalid and unavailable direct endpoints', async (t) => {
 
 test('cleans startup failures if executable exits before advertising CDP', async () => {
   await assert.rejects(launchDirect({ executablePath: process.execPath, timeout: 3000 }), /exited before/);
+});
+
+test('direct discovery rejects another authority and oversized metadata', async (t) => {
+  const server = createServer((request, response) => {
+    if (request.url === '/large/json/version') return response.end(' '.repeat(65_537));
+    response.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://example.invalid/devtools/browser/test' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const address = 'http://127.0.0.1:' + server.address().port;
+  await assert.rejects(connectDirect(address), /different WebSocket host or port/);
+  await assert.rejects(connectDirect(address + '/large'), /oversized JSON/);
+});
+
+test('direct CDP errors only use string messages and numeric codes', async () => {
+  const socket = new EventTarget();
+  socket.readyState = WebSocket.OPEN;
+  socket.send = (data) => socket.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify({ id: JSON.parse(data).id, error: { message: 42, code: -32601 } }),
+  }));
+  socket.close = () => {};
+  const client = new CDPClient(socket, 1000);
+  await assert.rejects(client.send('Browser.getVersion'), { message: 'CDP command failed', code: -32601 });
+  await client.close();
 });
 
 test('rejects unsupported Playwright launch options instead of silently dropping them', async () => {

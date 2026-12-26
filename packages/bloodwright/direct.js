@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { launchBrowser, operationTimeout } from './launcher.js';
 
+const maxDiscoveryBytes = 65_536;
+
 function endpointUrl(input) {
   let url;
   try {
@@ -12,6 +14,29 @@ function endpointUrl(input) {
     throw new Error('CDP URL must use HTTP(S) or WS(S) without user information or a fragment');
   }
   return url;
+}
+
+async function discoveryPayload(body) {
+  if (!body) throw new Error('CDP discovery returned invalid JSON');
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let size = 0;
+  let json = '';
+  let complete = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxDiscoveryBytes) throw new Error('CDP discovery response was too large');
+      json += decoder.decode(value, { stream: true });
+    }
+    complete = true;
+    return JSON.parse(json + decoder.decode());
+  } finally {
+    if (!complete) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 async function discoverWebSocket(input, timeout) {
@@ -26,10 +51,16 @@ async function discoverWebSocket(input, timeout) {
     await response.body?.cancel();
     throw new Error('CDP discovery returned HTTP ' + response.status);
   }
-  const payload = await response.json().catch(() => { throw new Error('CDP discovery returned invalid JSON'); });
+  const payload = await discoveryPayload(response.body).catch(() => {
+    throw new Error('CDP discovery returned invalid or oversized JSON');
+  });
   const ws = endpointUrl(payload?.webSocketDebuggerUrl);
   if (ws.protocol !== 'ws:' && ws.protocol !== 'wss:') throw new Error('CDP discovery did not return a WebSocket URL');
   if (url.protocol === 'https:' && ws.protocol !== 'wss:') throw new Error('HTTPS discovery returned an insecure WebSocket URL');
+  if (ws.hostname !== url.hostname || (ws.port || (ws.protocol === 'wss:' ? '443' : '80'))
+      !== (url.port || (url.protocol === 'https:' ? '443' : '80'))) {
+    throw new Error('CDP discovery returned a different WebSocket host or port');
+  }
   return ws;
 }
 
@@ -112,8 +143,8 @@ export class CDPClient extends EventEmitter {
       this.#pending.delete(message.id);
       clearTimeout(pending.timer);
       if (message.error) {
-        const error = new Error(message.error.message ?? 'CDP command failed');
-        error.code = message.error.code;
+        const error = new Error(typeof message.error.message === 'string' ? message.error.message : 'CDP command failed');
+        if (typeof message.error.code === 'number') error.code = message.error.code;
         pending.reject(error);
       } else {
         pending.resolve(message.result ?? {});
