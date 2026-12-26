@@ -4,8 +4,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { chromium, devices } from 'bloodwright';
-import { connectDirect, launchDirect } from 'bloodwright/direct';
+import { chromium, devices } from 'bloodwright-core';
+import { connectDirect, launchDirect } from 'bloodwright-core/direct';
 import { discoverBrowser, launchArgs, launchBrowser } from '../launcher.js';
 
 const executablePath = process.env.BLOODWRIGHT_TEST_CHROME;

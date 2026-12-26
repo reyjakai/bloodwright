@@ -1,5 +1,5 @@
-import { chromium, devices, type Browser } from 'bloodwright';
-import { connectDirect, launchDirect } from 'bloodwright/direct';
+import { chromium, devices, type Browser } from 'bloodwright-core';
+import { connectDirect, launchDirect } from 'bloodwright-core/direct';
 
 export async function check(endpoint: string): Promise<Browser> {
   const cdp = await connectDirect(endpoint);
