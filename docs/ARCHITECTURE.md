@@ -20,6 +20,8 @@ The [Playwright](https://github.com/microsoft/playwright) research inventory cou
 
 CDP coverage alone is insufficient. Playwright's in-page `InjectedScript` depends on observable DOM, layout, and accessibility behavior for locators, actionability (including stability and hit-target checks), and ARIA snapshots. Compatibility tests must check those semantics and the assertion retry behavior that relies on them, not only whether a command succeeds. See the [migration guide](MIGRATION.md) for both integration seams.
 
+For Python, install the [PyPI package](https://pypi.org/project/bloodwright/) for raw CDP, or add the `playwright` extra for the sync and async adapters. See the [Python package guide](../python/README.md) for installation and examples.
+
 ## Benchmark protocol
 
 1. Compare the stock Playwright driver, raw CDP, and eventually the native Blood driver with the **same** Chrome/Chromium binary first to isolate driver cost. Separately, compare browser backends with the same driver and fixture. Cover blank tabs, scripted SPA navigation, and repeated `ariaSnapshot` calls where supported. Match host, versions, inputs, flags, concurrency, and rendering settings; report the workload and run count.

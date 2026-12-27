@@ -7,6 +7,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/bloodwright-core"><img alt="npm: bloodwright-core" src="https://img.shields.io/npm/v/bloodwright-core?label=bloodwright-core"></a>
+  <a href="https://pypi.org/project/bloodwright/"><img alt="PyPI: bloodwright" src="https://img.shields.io/pypi/v/bloodwright?label=bloodwright"></a>
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
   <img alt="Pre-alpha status" src="https://img.shields.io/badge/status-pre--alpha-b4233c">
   <img alt="Node.js 22.4+" src="https://img.shields.io/badge/Node.js-22.4%2B-3c873a">
@@ -15,6 +16,7 @@
 
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
+  <a href="#python">Python</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/MIGRATION.md">Migration</a> ·
@@ -41,16 +43,28 @@ const browser = await chromium.launch({ engine: 'chromium' });
 await browser.close();
 ```
 
-**Python (sync API)**
+### Python
 
-The Python adapter is available from source. Follow the [installation instructions](docs/MIGRATION.md#install).
+For Python 3.10+, [Bloodwright is available on PyPI](https://pypi.org/project/bloodwright/) (first release: `0.1.0a0`). Install it with the optional Playwright adapter:
+
+```sh
+pip install 'bloodwright[playwright]'
+# Or, in a uv project:
+uv add 'bloodwright[playwright]'
+```
 
 ```python
 from bloodwright.sync_api import sync_playwright
+
 with sync_playwright() as p:
     browser = p.chromium.launch(engine="chromium")
+    page = browser.new_page()
+    page.set_content("<title>Bloodwright quickstart</title>")
+    print(page.title())
     browser.close()
 ```
+
+If you only need raw CDP, use `pip install bloodwright` or `uv add bloodwright` without the extra. See the [Python package guide](python/README.md) for a direct CDP example and the [migration guide](docs/MIGRATION.md#swap-the-import) for async Playwright.
 
 ## How it works
 

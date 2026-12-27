@@ -7,23 +7,48 @@ CDP client without installing Playwright.
 
 ## Install
 
-Bloodwright requires Python 3.10 or later. For the Playwright adapter:
+[`bloodwright` is available on PyPI](https://pypi.org/project/bloodwright/) and requires Python 3.10 or later. For the Playwright adapter:
 
 ```sh
-python -m pip install --pre 'bloodwright[playwright]'
+pip install 'bloodwright[playwright]'
+# Or, in a uv project:
+uv add 'bloodwright[playwright]'
 ```
 
-With Chrome or Chromium installed:
+## Playwright quickstart
+
+With Chrome or Chromium on your PATH:
 
 ```python
 from bloodwright.sync_api import sync_playwright
 
-with sync_playwright() as playwright:
-    browser = playwright.chromium.launch(engine="chromium")
+with sync_playwright() as p:
+    browser = p.chromium.launch(engine="chromium")
+    page = browser.new_page()
+    page.set_content("<title>Bloodwright quickstart</title>")
+    print(page.title())
     browser.close()
 ```
 
-Install `bloodwright` without the extra if you only need the direct CDP client.
+## Direct CDP quickstart
+
+For raw CDP without Playwright, install the base package:
+
+```sh
+pip install bloodwright
+# Or, in a uv project:
+uv add bloodwright
+```
+
+With Chrome or Chromium on your PATH:
+
+```python
+from bloodwright import launch_direct
+
+with launch_direct(engine="chromium") as cdp:
+    print(cdp.send("Browser.getVersion")["product"])
+```
+
 See the [migration guide](https://github.com/raihankhan-rk/bloodwright/blob/main/docs/MIGRATION.md)
 for async examples, remote endpoints, and compatibility limits.
 

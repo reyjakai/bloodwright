@@ -18,12 +18,22 @@ Install the JavaScript / TypeScript package from npm (Node.js 22.4+):
 npm install bloodwright-core
 ```
 
-The Python package is not published yet. For Python 3.10+, install `python -m pip install './python[playwright]'` from a checkout. Omit the `[playwright]` extra if you only need the Python direct CDP client.
+Install [`bloodwright` from PyPI](https://pypi.org/project/bloodwright/) (Python 3.10+). For the Playwright adapter, install the `playwright` extra:
+
+```sh
+pip install 'bloodwright[playwright]'
+# Or, in a uv project:
+uv add 'bloodwright[playwright]'
+```
+
+For [raw CDP](#raw-cdp-without-playwright) without Playwright, use `pip install bloodwright` or `uv add bloodwright`.
 
 <details>
-<summary>Install from source (JS tarball)</summary>
+<summary>Install from source</summary>
 
 To try unreleased JavaScript changes, pack the package from a checkout with `npm pack ./packages/bloodwright`, then install the resulting tarball in your application with `npm install /path/to/bloodwright-core-<version>.tgz`.
+
+To try unreleased Python changes, run `python -m pip install './python[playwright]'` from the repository root. Omit `[playwright]` for raw CDP only.
 
 </details>
 
@@ -45,7 +55,24 @@ import { chromium } from 'bloodwright-core';
 const browser = await chromium.launch();
 ```
 
-In Python, change `playwright.sync_api` to `bloodwright.sync_api` (or `playwright.async_api` to `bloodwright.async_api`). Keep `sync_playwright` or `async_playwright` and your existing launch call. Java and .NET use the stock bindings: [attach](#attach-over-cdp) or [override the executable](#override-the-executable).
+In Python, change `playwright.sync_api` to `bloodwright.sync_api` (or `playwright.async_api` to `bloodwright.async_api`). Keep `sync_playwright` or `async_playwright` and your existing launch call. See the [sync quickstart](../README.md#python), or try the async API with Chrome or Chromium on your PATH:
+
+```python
+import asyncio
+from bloodwright.async_api import async_playwright
+
+async def main():
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(engine="chromium")
+        page = await browser.new_page()
+        await page.set_content("<title>Bloodwright quickstart</title>")
+        print(await page.title())
+        await browser.close()
+
+asyncio.run(main())
+```
+
+Java and .NET use the stock bindings: [attach](#attach-over-cdp) or [override the executable](#override-the-executable).
 
 | Launch option (JS / Python) | What it does |
 | --- | --- |
