@@ -28,6 +28,9 @@
   },
   "main": "./index.js",
   "types": "./index.d.ts",
+  "bin": {
+    "bloodwright": "./cli.js"
+  },
   "exports": {
     ".": {
       "types": "./index.d.ts",
@@ -37,6 +40,18 @@
       "types": "./direct.d.ts",
       "default": "./direct.js"
     },
+    "./snapshot": {
+      "types": "./snapshot.d.ts",
+      "default": "./snapshot.js"
+    },
+    "./session": {
+      "types": "./session.d.ts",
+      "default": "./session.js"
+    },
+    "./daemon": {
+      "types": "./daemon.d.ts",
+      "default": "./daemon.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -44,14 +59,21 @@
     "index.d.ts",
     "direct.js",
     "direct.d.ts",
-    "launcher.js"
+    "launcher.js",
+    "snapshot.js",
+    "snapshot.d.ts",
+    "session.js",
+    "session.d.ts",
+    "daemon.js",
+    "daemon.d.ts",
+    "cli.js"
   ],
   "sideEffects": false,
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node --test --test-concurrency=1",
     "typecheck": "tsc --strict --noEmit --module nodenext typecheck.mts"
   },
   "dependencies": {

@@ -1,5 +1,8 @@
 import { chromium, devices, type Browser } from 'bloodwright-core';
+import { ensureDaemon, getDaemonStatus, sendDaemonRequest, startDaemonServer, stopDaemon } from 'bloodwright-core/daemon';
 import { connectDirect, launchDirect } from 'bloodwright-core/direct';
+import { SessionManager, type SessionSnapshot } from 'bloodwright-core/session';
+import { diffSnapshots, formatAriaTree, parseRef } from 'bloodwright-core/snapshot';
 
 export async function check(endpoint: string): Promise<Browser> {
   const cdp = await connectDirect(endpoint);
@@ -11,4 +14,21 @@ export async function check(endpoint: string): Promise<Browser> {
   const browser = await chromium.launch({ cdpUrl: endpoint });
   await browser.newContext(devices['Desktop Chrome']);
   return browser;
+}
+
+export async function checkSession(daemonDir: string, url: string): Promise<SessionSnapshot> {
+  const manager = new SessionManager();
+  await manager.open({ url, engine: 'chromium' });
+  const snapshot = await manager.snapshot({ diff: true });
+  await manager.closeAll();
+  const initial = formatAriaTree([]).lines;
+  diffSnapshots(initial, snapshot.text.split('\n'));
+  const ref: string | null = parseRef('@e1');
+  const server = await startDaemonServer({ daemonDir, idleTimeoutMs: 0 });
+  await getDaemonStatus({ daemonDir });
+  await ensureDaemon({ daemonDir });
+  const result = await sendDaemonRequest<SessionSnapshot>('snapshot', { ref }, { daemonDir });
+  await stopDaemon({ daemonDir });
+  await server.stop();
+  return result;
 }
