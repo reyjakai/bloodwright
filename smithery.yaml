@@ -1,0 +1,15 @@
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      browserPath:
+        type: string
+        title: Browser path
+        description: Chromium-family executable to use instead of auto-detection.
+  commandFunction: |-
+    (config) => ({
+      command: 'npx',
+      args: ['-y', '--package=bloodwright-core', 'bloodwright', 'mcp'],
+      env: config.browserPath ? { BLOODWRIGHT_BROWSER_PATH: config.browserPath } : {}
+    })

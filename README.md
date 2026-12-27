@@ -112,3 +112,7 @@ See the [compatibility limits](docs/MIGRATION.md#compatibility-limits) and [pari
 ## Contribute
 
 Start with [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md). Bloodwright is licensed under [Apache 2.0](LICENSE).
+
+## Agent Skill and MCP server
+
+Add the Agent Skill with `npx skills add raihankhan-rk/bloodwright --skill bloodwright`. See [using Bloodwright with agents](docs/AGENTS.md) for MCP server setup.
