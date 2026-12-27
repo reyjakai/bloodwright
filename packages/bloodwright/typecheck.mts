@@ -1,6 +1,7 @@
 import { chromium, devices, type Browser } from 'bloodwright-core';
 import { ensureDaemon, getDaemonStatus, sendDaemonRequest, startDaemonServer, stopDaemon } from 'bloodwright-core/daemon';
 import { connectDirect, launchDirect } from 'bloodwright-core/direct';
+import { createMcpServer, startMcpServer, type McpOptions } from 'bloodwright-core/mcp';
 import { SessionManager, type SessionSnapshot } from 'bloodwright-core/session';
 import { diffSnapshots, formatAriaTree, parseRef } from 'bloodwright-core/snapshot';
 
@@ -31,4 +32,10 @@ export async function checkSession(daemonDir: string, url: string): Promise<Sess
   await stopDaemon({ daemonDir });
   await server.stop();
   return result;
+}
+
+export async function checkMcp(options: McpOptions, listen = false): Promise<void> {
+  const server = listen ? startMcpServer(options) : createMcpServer(options);
+  await server.close();
+  await server.closed;
 }

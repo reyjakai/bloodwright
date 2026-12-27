@@ -12,6 +12,7 @@ async function pageInfo(page, tabIndex) {
 
 class BrowserSession {
   snapshots = new WeakMap();
+  lifetime = new AbortController();
   activePage;
 
   constructor(browser, context, launchOptions) {
@@ -99,6 +100,7 @@ export class SessionManager {
       const current = new BrowserSession(browser, context, options);
       this.#sessions.set(session, current);
       browser.once('disconnected', () => {
+        current.lifetime.abort();
         if (this.#sessions.get(session) === current) this.#sessions.delete(session);
       });
       return current;
@@ -287,7 +289,9 @@ export class SessionManager {
   wait({ session = 'default', target, timeout }) {
     const milliseconds = typeof target === 'number' || /^\d+$/.test(target) ? Number(target) : undefined;
     if (milliseconds !== undefined) {
-      return this.#withPage(session, async () => { await delay(operationTimeout(milliseconds)); });
+      return this.#withPage(session, async (current) => {
+        await delay(operationTimeout(milliseconds), undefined, { signal: current.lifetime.signal });
+      });
     }
     return this.#target(session, target, (element, isRef) => isRef
       ? element.waitForElementState('visible', { timeout }) : element.waitFor({ state: 'visible', timeout }));

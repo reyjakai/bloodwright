@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ensureDaemon, getDaemonStatus, sendDaemonRequest, stopDaemon } from './daemon.js';
 import { operationTimeout } from './launcher.js';
+import { startMcpServer } from './mcp.js';
 import manifest from './package.json' with { type: 'json' };
 
 const { version } = manifest;
@@ -19,6 +20,7 @@ const help = `Usage: bloodwright [global options] <command>
   wait <ms-or-selector>
   status | sessions | close
   daemon start | stop | status
+  mcp [--engine auto|blood|chromium] [--headed] [--cdp-url <url>]
 
 Targets can be snapshot refs (@e1 or e1) or Playwright selectors. Tab indexes are zero-based.
 Global options: --session, -s <name>  --json  --timeout <ms>  --daemon-dir <dir>
@@ -44,6 +46,7 @@ const commands = {
   status: [0, 0],
   sessions: [0, 0, 'listSessions'],
   close: [0, 0],
+  mcp: [0, 0],
   'tab new': [0, 1, 'newTab'],
   'tab switch': [1, 1, 'switchTab'],
   'tab close': [0, 1, 'closeTab'],
@@ -52,8 +55,10 @@ const commands = {
   'daemon status': [0, 0],
 };
 
+const browserOptions = ['engine', 'headed', 'cdp-url'];
 const commandOptions = {
-  open: ['engine', 'headed', 'cdp-url'],
+  open: browserOptions,
+  mcp: browserOptions,
   snapshot: ['diff', 'interactive'],
   screenshot: ['full-page'],
 };
@@ -68,9 +73,6 @@ function tabIndex(value) {
 function parameters(method, [first, second], options) {
   switch (method) {
     case 'open':
-      if (options.engine !== undefined && !['auto', 'blood', 'chromium'].includes(options.engine)) {
-        throw new Error('Engine must be auto, blood, or chromium');
-      }
       return { url: first, engine: options.engine, headless: options.headed ? false : undefined, cdpUrl: options['cdp-url'] };
     case 'snapshot': return { diff: options.diff, interactive: options.interactive };
     case 'fill':
@@ -146,6 +148,9 @@ async function main() {
       }
     }
   }
+  if (values.engine !== undefined && !['auto', 'blood', 'chromium'].includes(values.engine)) {
+    throw new Error('Engine must be auto, blood, or chromium');
+  }
   let timeout;
   if (values.timeout !== undefined) {
     if (!/^\d+$/.test(values.timeout)) throw new Error('Timeout must be a non-negative integer in milliseconds');
@@ -154,6 +159,14 @@ async function main() {
   const daemonDir = values['daemon-dir'];
   let result;
   switch (command) {
+    case 'mcp':
+      await startMcpServer({
+        defaults: {
+          defaultEngine: values.engine, defaultHeadless: values.headed ? false : undefined,
+          defaultCdpUrl: values['cdp-url'], defaultSession: values.session, defaultTimeout: timeout,
+        },
+      }).closed;
+      return;
     case 'daemon start': result = await ensureDaemon({ daemonDir }); break;
     case 'daemon stop': result = await stopDaemon({ daemonDir }); break;
     case 'daemon status': result = await getDaemonStatus({ daemonDir }); break;
