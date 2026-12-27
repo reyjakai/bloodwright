@@ -49,7 +49,9 @@ Keep Playwright's Chromium launcher and point it at an installed Chromium-family
 
 In `chromium.launch`, set `engine` to `'auto'` (default), `'blood'`, or `'chromium'`. Without an override, auto mode looks for Blood Browser first, then Chrome, Chromium, Edge, or Brave on PATH. Set `executablePath` / `executable_path` or `BLOODWRIGHT_BROWSER_PATH` to use a different binary. Pass `cdpUrl` / `cdp_url` to attach to an existing browser instead; closing that connection does not shut down the remote browser. A browser started by Bloodwright uses a temporary profile and stops when you close it.
 
-By default, local Chromium-family launches disable background networking, component updates, and sync. Set `lowMemory: false` / `low_memory=False` to opt out. This is not a memory measurement. See [compatibility limits](#compatibility-limits) before migrating startup options beyond those shown here.
+By default, local Chromium-family launches disable background networking, component updates, sync, Chrome's built-in component extensions, and Chromium's field-trial test config. Set `lowMemory: false` / `low_memory=False` to opt out. Extensions you load through `args` are unaffected.
+
+A managed Chromium-family browser starts without a window or page, as with stock Playwright, unless `args` includes a URL or `--app=`, so raw CDP clients create their own with `Target.createTarget`. It also exits if the process that launched it dies (in Python, this requires `bash` on Linux or macOS). See [compatibility limits](#compatibility-limits) before migrating startup options beyond those shown here.
 
 ## 4. Use the Playwright protocol — planned (Phase 4)
 

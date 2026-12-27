@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, devices } from 'bloodwright-core';
 import { CDPClient, connectDirect, launchDirect } from 'bloodwright-core/direct';
 import { discoverBrowser, launchArgs, launchBrowser } from '../launcher.js';
@@ -57,6 +60,12 @@ test('builds isolated launch flags with opt-out memory flags and rejects conflic
   assert.ok(chrome.includes('--window-size=800,600'));
   assert.ok(!launchArgs('chromium', '/tmp/profile', { lowMemory: false, headless: false }).includes('--disable-background-networking'));
   assert.ok(!launchArgs('blood', '/tmp/profile').includes('--disable-background-networking'));
+  assert.ok(chrome.includes('--no-startup-window'));
+  assert.ok(!chrome.includes('about:blank'));
+  for (const arg of ['https://example.com', 'about:blank', '--app=https://example.com']) {
+    assert.ok(!launchArgs('chromium', '/tmp/profile', { args: [arg] }).includes('--no-startup-window'), arg);
+  }
+  assert.equal(launchArgs('blood', '/tmp/profile').at(-1), 'about:blank');
   assert.throws(() => launchArgs('blood', '/tmp/profile', { headless: false }), /only supports headless/);
   assert.throws(() => launchArgs('chromium', '/tmp/profile', { args: ['--remote-debugging-port=9222'] }), /override/);
   for (const flag of ['-user-data-dir', ' /HEADLESS ', '--remote-allow-origins']) {
@@ -152,4 +161,23 @@ test('Playwright-compatible launch keeps locators and closes the browser it owns
   const profile = await procProfile(pid);
   await browser.close();
   await assertExited(pid, profile);
+});
+
+test('managed Chromium exits when its parent process is killed', {
+  ...chromeTest, skip: chromeTest.skip || (process.platform !== 'linux' && 'Requires Linux /proc'),
+}, async (t) => {
+  const script = `
+    import { launchBrowser } from ${JSON.stringify(new URL('../launcher.js', import.meta.url).href)};
+    const local = await launchBrowser(${JSON.stringify(chromeOptions)});
+    console.log(local.pid);
+  `;
+  const parent = spawn(process.execPath, ['--input-type=module', '--eval', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => parent.kill('SIGKILL'));
+  const [line] = await once(parent.stdout, 'data');
+  const pid = Number(line);
+  const profile = await procProfile(pid);
+  t.after(() => rm(profile.slice(profile.indexOf('=') + 1), { recursive: true, force: true }));
+  parent.kill('SIGKILL');
+  const running = () => readFile('/proc/' + pid + '/stat', 'utf8').then(stat => !/\) Z /.test(stat), () => false);
+  while (await running()) await delay(50);
 });

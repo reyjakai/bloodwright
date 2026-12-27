@@ -1,8 +1,10 @@
 import asyncio
 import base64
 import os
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,7 +16,7 @@ from unittest.mock import Mock, patch
 from bloodwright import CDPClient, CDPError, connect_direct, launch_direct
 from bloodwright.async_api import async_playwright
 from bloodwright.cdp import _WebSocket, _websocket_url
-from bloodwright.launcher import _stderr_endpoint, discover_browser, launch_args, launch_browser
+from bloodwright.launcher import _spawn, _stderr_endpoint, discover_browser, launch_args, launch_browser
 from bloodwright.sync_api import sync_playwright
 
 
@@ -75,6 +77,12 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("--headless=new", launch_args("chromium", "/tmp/profile", headless=False))
         self.assertNotIn("--disable-background-networking", launch_args("chromium", "/tmp/profile", low_memory=False))
         self.assertNotIn("--disable-background-networking", launch_args("blood", "/tmp/profile"))
+        self.assertIn("--no-startup-window", chrome)
+        self.assertNotIn("about:blank", chrome)
+        for arg in ("https://example.com", "about:blank", "--app=https://example.com"):
+            with self.subTest(arg=arg):
+                self.assertNotIn("--no-startup-window", launch_args("chromium", "/tmp/profile", args=[arg]))
+        self.assertEqual(launch_args("blood", "/tmp/profile")[-1], "about:blank")
         with self.assertRaisesRegex(ValueError, "only supports headless"):
             launch_args("blood", "/tmp/profile", headless=False)
         with self.assertRaisesRegex(ValueError, "override"):
@@ -160,6 +168,38 @@ class LauncherTests(unittest.TestCase):
             _websocket_url(source, 1)
 
 
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires fork and bash")
+class DevToolsPipeTests(unittest.TestCase):
+    def test_forked_children_do_not_hold_the_devtools_pipe(self):
+        process, pipe = _spawn([shutil.which("true")], True)
+        self.addCleanup(pipe.close)
+        process.wait()
+        fds = pipe.fds
+        child = os.fork()
+        if child == 0:
+            code = 1
+            try:
+                held = 0
+                for fd in fds:
+                    try:
+                        os.fstat(fd)
+                        held += 1
+                    except OSError:
+                        pass
+                # A stale handle must not close a new pipe that reuses its numbers.
+                new_process, new_pipe = _spawn([shutil.which("true")], True)
+                new_process.wait()
+                pipe.close()
+                for fd in new_pipe.fds:
+                    os.fstat(fd)
+                code = held if set(new_pipe.fds) & set(fds) else 3
+            finally:
+                os._exit(code)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
+        for fd in fds:
+            os.fstat(fd)
+
+
 class WebSocketTests(unittest.TestCase):
     def setUp(self):
         client, self.server = socket.socketpair()
@@ -174,6 +214,17 @@ class WebSocketTests(unittest.TestCase):
         pong = self.server.recv(20)
         self.assertEqual(pong[:2], b"\x8a\x81")
         self.assertEqual(pong[2] ^ pong[6], ord("!"))
+
+    def test_sent_payload_is_masked_for_every_length_remainder(self):
+        self.server.settimeout(1)
+        for size in range(9):
+            with self.subTest(size=size):
+                data = bytes(range(250, 250 - size, -1))
+                self.websocket.send_text(data, time.monotonic() + 1)
+                frame = self.server.recv(64)
+                self.assertEqual(frame[:2], bytes([0x81, 0x80 | size]))
+                mask, payload = frame[2:6], frame[6:]
+                self.assertEqual(bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload)), data)
 
     def test_empty_text_and_invalid_server_frame(self):
         self.server.sendall(b"\x81\x00\x81\x80")
@@ -250,6 +301,35 @@ class ChromeTests(BrowserProcessChecks, unittest.TestCase):
         self.assert_exited(pid, profile)
         with self.assertRaisesRegex(ConnectionError, "closed"):
             client.send("Browser.getVersion")
+
+    @unittest.skipUnless(sys.platform == "linux", "Requires Linux /proc")
+    def test_browser_exits_when_its_parent_process_is_killed(self):
+        script = (
+            "import time\n"
+            "from bloodwright.launcher import launch_browser\n"
+            f"local = launch_browser(**{CHROME_OPTIONS!r})\n"
+            "print(local.pid, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        parent = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+        self.addCleanup(parent.stdout.close)
+        self.addCleanup(parent.wait)
+        self.addCleanup(parent.kill)
+        pid = int(parent.stdout.readline())
+        profile = Path(profile_argument(pid).partition(b"=")[2].decode())
+        self.addCleanup(shutil.rmtree, profile, ignore_errors=True)
+        parent.kill()
+
+        def running():
+            try:
+                return ") Z " not in Path(f"/proc/{pid}/stat").read_text()
+            except FileNotFoundError:
+                return False
+
+        deadline = time.monotonic() + 10
+        while running() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(running())
 
     def test_remote_attach_keeps_browser_running(self):
         local = launch_browser(**CHROME_OPTIONS)

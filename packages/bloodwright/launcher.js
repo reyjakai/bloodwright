@@ -11,7 +11,10 @@ const chromiumNames = [
   'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser',
   'chrome', 'microsoft-edge', 'microsoft-edge-stable', 'msedge', 'brave-browser', 'brave',
 ];
-const chromiumLowMemoryFlags = ['--disable-background-networking', '--disable-component-update', '--disable-sync'];
+const chromiumLowMemoryFlags = [
+  '--disable-background-networking', '--disable-component-update', '--disable-sync',
+  '--disable-component-extensions-with-background-pages', '--disable-field-trial-config',
+];
 const managedFlags = new Set([
   '--remote-debugging-port', '--remote-debugging-address', '--remote-debugging-pipe',
   '--user-data-dir', '--headless', '--host', '--port', '--remote-allow-origins',
@@ -65,14 +68,21 @@ export function launchArgs(engine, profile, { headless = true, args = [], lowMem
       throw new Error('Browser arguments must not override managed CDP, profile, or headless flags');
     }
   }
+  const opensPage = args.some((arg) => {
+    const value = arg.trim();
+    return /^--?app=/.test(value) || (value !== '' && !value.startsWith('-') && !(windows && value.startsWith('/')));
+  });
   return [
     '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', '--user-data-dir=' + profile,
     ...(engine !== 'chromium' ? [] : [
       ...(headless ? ['--headless=new'] : []),
       '--no-first-run', '--no-default-browser-check',
+      ...(opensPage ? [] : ['--no-startup-window']),
+      '--disable-dev-shm-usage', '--enable-features=CDPScreenshotNewSurface',
       ...(lowMemory ? chromiumLowMemoryFlags : []),
     ]),
-    ...args, 'about:blank',
+    ...args,
+    ...(engine === 'chromium' ? [] : ['about:blank']),
   ];
 }
 
@@ -117,9 +127,12 @@ export async function launchBrowser(options = {}) {
   const profile = await mkdtemp(join(tmpdir(), 'bloodwright-'));
   let child;
   try {
-    child = spawn(browser.executablePath, launchArgs(browser.engine, profile, options), {
+    // Chromium exits when this pipe closes, so it cannot outlive a killed or crashed parent.
+    const pipe = browser.engine === 'chromium';
+    const flags = launchArgs(browser.engine, profile, options);
+    child = spawn(browser.executablePath, pipe ? ['--remote-debugging-pipe', ...flags] : flags, {
       env: { ...process.env, ...options.env },
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['ignore', 'ignore', 'pipe', ...(pipe ? ['pipe', 'pipe'] : [])],
       detached: !windows,
       windowsHide: true,
     });
@@ -136,12 +149,16 @@ export async function launchBrowser(options = {}) {
   child.on('error', (error) => { spawnError = error; });
   let stderr = '';
   let advertised;
+  let announce;
+  const announced = new Promise((resolve) => { announce = resolve; });
+  for (const stream of child.stdio.slice(3)) stream.on('error', () => {}).resume();
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (chunk) => {
     if (advertised) return;
     stderr = (stderr + chunk).slice(-4096);
     const match = /DevTools listening on ws:\/\/(?:127\.0\.0\.1|localhost):(\d+)(\/devtools\/browser\/[\w-]+)\s/.exec(stderr);
     if (match) advertised = localEndpoint(match[1], match[2]);
+    if (advertised) announce();
   });
   let cleanup;
   function close() {
@@ -171,7 +188,12 @@ export async function launchBrowser(options = {}) {
       const [port, path = ''] = activePort.trim().split(/\r?\n/);
       const endpoint = localEndpoint(port, path) ?? advertised;
       if (endpoint) return { endpoint, pid: child.pid, close };
-      await delay(Math.max(0, Math.min(50, deadline - performance.now())));
+      const poll = new AbortController();
+      await Promise.race([
+        announced,
+        delay(Math.max(0, Math.min(50, deadline - performance.now())), undefined, { signal: poll.signal }),
+      ]);
+      poll.abort();
     }
     throw new Error('Timed out waiting for the browser DevTools endpoint');
   } catch (error) {

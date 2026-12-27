@@ -28,7 +28,7 @@ Omit `engine` to auto-detect a browser, specify `executablePath` / `executable_p
 
 ## Where Bloodwright loses
 
-If you already use stock Playwright with Chrome and don't need Bloodwright's browser selection, stick with stock Playwright. The JS/TS adapter still wraps `playwright-core` via `playwright` and attaches over CDP. It adds overhead on Chrome rather than replacing Playwright's driver.
+If you already use stock Playwright with Chrome and don't need Bloodwright's browser selection, stick with stock Playwright. The JS/TS adapter still wraps `playwright-core` via `playwright` and attaches over CDP. It adds some overhead on Chrome rather than replacing Playwright's driver.
 
 **Parity gaps:**
 
@@ -41,7 +41,14 @@ See the [migration guide](docs/MIGRATION.md#compatibility-limits) and [parity ro
 
 ## Benchmarks: same Chrome vs. a different browser
 
-In a verified clean npm project, `bloodwright-core@0.1.0-alpha.0` was compared with stock Playwright `1.66.1` using the **same Chrome `156.0.8078.47` binary**. PSS (proportional set size) apportions shared memory across processes.
+From source, on Chrome `156.0.8078.47` (Linux, Node 22, medians of five runs of the [benchmark harness](benchmarks/README.md)), against stock Playwright `1.66.1`:
+
+| Bloodwright path | Time vs. stock Playwright | Total peak PSS vs. stock Playwright |
+| --- | --- | --- |
+| Playwright adapter | 6–26% slower | 5–7% more |
+| Direct CDP | 6–47% less | 17–19% less |
+
+These improvements are not in the published alpha yet. In a verified clean npm project, `bloodwright-core@0.1.0-alpha.0` was compared with stock Playwright `1.66.1` using the **same Chrome `156.0.8078.47` binary**. PSS (proportional set size) apportions shared memory across processes.
 
 | Bloodwright path | Latency vs. stock Playwright | Memory vs. stock Playwright |
 | --- | --- | --- |

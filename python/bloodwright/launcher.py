@@ -10,7 +10,7 @@ import time
 from collections.abc import Mapping, Sequence
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Event, Lock, RLock, Thread
 from typing import BinaryIO, Literal
 from urllib.parse import urlsplit
 
@@ -24,7 +24,10 @@ _NAMES = {
         "chrome", "microsoft-edge", "microsoft-edge-stable", "msedge", "brave-browser", "brave",
     ),
 }
-_LOW_MEMORY = ("--disable-background-networking", "--disable-component-update", "--disable-sync")
+_LOW_MEMORY = (
+    "--disable-background-networking", "--disable-component-update", "--disable-sync",
+    "--disable-component-extensions-with-background-pages", "--disable-field-trial-config",
+)
 _MANAGED = {
     "--remote-debugging-port", "--remote-debugging-address", "--remote-debugging-pipe",
     "--user-data-dir", "--headless", "--host", "--port", "--remote-allow-origins",
@@ -75,6 +78,12 @@ def discover_browser(
     raise FileNotFoundError("No supported browser found; install one or set BLOODWRIGHT_BROWSER_PATH")
 
 
+def _opens_page(arg: str) -> bool:
+    if arg.startswith(("--app=", "-app=")):
+        return True
+    return bool(arg) and not arg.startswith("-") and not (os.name == "nt" and arg.startswith("/"))
+
+
 def launch_args(
     engine: BrowserEngine,
     profile: str,
@@ -94,9 +103,15 @@ def launch_args(
     if engine == "chromium":
         if headless:
             flags.append("--headless=new")
-        flags.extend(("--no-first-run", "--no-default-browser-check"))
+        flags.extend((
+            "--no-first-run", "--no-default-browser-check",
+            "--disable-dev-shm-usage", "--enable-features=CDPScreenshotNewSurface",
+        ))
+        if not any(_opens_page(arg.strip()) for arg in args):
+            flags.append("--no-startup-window")
         if low_memory:
             flags.extend(_LOW_MEMORY)
+        return [*flags, *args]
     return [*flags, *args, "about:blank"]
 
 
@@ -108,14 +123,80 @@ def timeout_seconds(timeout: float | None) -> float | None:
     return timeout / 1000 if timeout else None
 
 
+_PIPE_LOCK = RLock()
+_PIPES: set["_Pipe"] = set()
+
+
+class _Pipe:
+    """The parent's ends of a DevTools pipe."""
+
+    def __init__(self, *fds: int) -> None:
+        self.fds = fds
+        if fds:
+            _PIPES.add(self)
+
+    def close(self) -> None:
+        with _PIPE_LOCK:
+            fds, self.fds = self.fds, ()
+            _PIPES.discard(self)
+            for fd in fds:
+                os.close(fd)
+
+
+# Chromium only sees its parent die once no process holds these, so forked children must drop them.
+def _close_pipes_in_child() -> None:
+    for pipe in tuple(_PIPES):
+        pipe.close()
+    _PIPE_LOCK.release()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_PIPE_LOCK.acquire, after_in_parent=_PIPE_LOCK.release, after_in_child=_close_pipes_in_child,
+    )
+
+
+def _spawn(command: list[str], pipe: bool, **options) -> tuple[subprocess.Popen, _Pipe]:
+    """Start the browser, returning the parent's ends of its DevTools pipe."""
+    bash = shutil.which("bash") if pipe and os.name == "posix" else None
+    if bash is None:
+        return subprocess.Popen(command, **options), _Pipe()
+    import fcntl
+
+    with _PIPE_LOCK:
+        child_read, parent_write = os.pipe()
+        parent_read, child_write = os.pipe()
+        ends = _Pipe(parent_read, parent_write)
+    child_fds: list[int] = []
+    try:
+        # Numbers above 9 cannot collide with the 3 and 4 that Chromium expects.
+        for fd in (child_read, child_write):
+            child_fds.append(fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10))
+        read, write = child_fds
+        redirect = f'exec "$0" "$@" 3<&{read} 4>&{write} {read}<&- {write}>&-'
+        process = subprocess.Popen(
+            [bash, "-c", redirect, command[0], "--remote-debugging-pipe", *command[1:]],
+            pass_fds=child_fds, **options,
+        )
+    except BaseException:
+        ends.close()
+        raise
+    finally:
+        for fd in (child_read, child_write, *child_fds):
+            os.close(fd)
+    return process, ends
+
+
 class BrowserProcess:
     def __init__(
-        self, process: subprocess.Popen, profile: tempfile.TemporaryDirectory, *, process_group: int | None = None
+        self, process: subprocess.Popen, profile: tempfile.TemporaryDirectory, *, process_group: int | None = None,
+        pipe: _Pipe | None = None,
     ) -> None:
         self.process = process
         self.profile = profile
         self.endpoint: str
         self._process_group = process_group
+        self._pipe = pipe or _Pipe()
         self._lock = Lock()
         self._closed = False
 
@@ -154,6 +235,7 @@ class BrowserProcess:
                         self.process.kill()
                         self.process.wait(timeout=4)
             finally:
+                self._pipe.close()
                 self.profile.cleanup()
                 self._closed = True
 
@@ -184,12 +266,15 @@ def _stderr_endpoint(line: bytes) -> str | None:
 class _DevToolsStderr:
     def __init__(self) -> None:
         self.endpoint: str | None = None
+        self.ready = Event()
 
     def read(self, stream: BinaryIO) -> None:
         with stream:
             for line in iter(lambda: stream.readline(8192), b""):
                 if self.endpoint is None:
                     self.endpoint = _stderr_endpoint(line)
+                    if self.endpoint is not None:
+                        self.ready.set()
 
 
 def _local_endpoint(profile: str, timeout: float) -> str | None:
@@ -229,14 +314,15 @@ def launch_browser(
     start_new_session = os.name == "posix"
     try:
         flags = launch_args(kind, profile.name, headless=headless, args=args, low_memory=low_memory)
-        process = subprocess.Popen(
-            [executable, *flags], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        process, pipe = _spawn(
+            [executable, *flags], kind == "chromium", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, env={**os.environ, **(env or {})}, start_new_session=start_new_session,
         )
     except BaseException:
         profile.cleanup()
         raise
-    local = BrowserProcess(process, profile, process_group=process.pid if start_new_session else None)
+    local = BrowserProcess(process, profile, process_group=process.pid if start_new_session else None,
+                           pipe=pipe)
     deadline = time.monotonic() + wait if wait is not None else math.inf
     try:
         stderr = _DevToolsStderr()
@@ -249,7 +335,7 @@ def launch_browser(
             if endpoint := _local_endpoint(profile.name, min(remaining, 0.2)) or stderr.endpoint:
                 local.endpoint = endpoint
                 return local
-            time.sleep(min(remaining, 0.05))
+            stderr.ready.wait(min(remaining, 0.05))
         raise TimeoutError("Timed out waiting for the browser DevTools endpoint")
     except BaseException:
         local.close()

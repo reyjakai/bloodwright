@@ -112,7 +112,7 @@ class _WebSocket:
 
     def _read(self, count: int, deadline: float | None) -> bytes:
         while len(self.buffer) < count:
-            self.buffer.extend(self._recv(min(65536, count - len(self.buffer)), deadline))
+            self.buffer.extend(self._recv(65536, deadline))
         data = bytes(self.buffer[:count])
         del self.buffer[:count]
         return data
@@ -160,7 +160,8 @@ class _WebSocket:
         else:
             flags += b"\xff" + struct.pack("!Q", size)
         mask = os.urandom(4)
-        payload = bytes(value ^ mask[index % 4] for index, value in enumerate(data))
+        key = (mask * ((size + 3) // 4))[:size]
+        payload = (int.from_bytes(data, "little") ^ int.from_bytes(key, "little")).to_bytes(size, "little")
         self.socket.settimeout(_remaining(deadline))
         self.socket.sendall(flags + mask + payload)
 

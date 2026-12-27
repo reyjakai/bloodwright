@@ -32,8 +32,7 @@ on loopback. Every trial has a fresh worker, browser/profile and 800×600 page.
 The workloads use the same fixture input and invariants, not identical wire calls
 (e.g. Playwright ARIA snapshot vs. raw CDP AX tree). Playwright's stock defaults
 differ from the Bloodwright low-memory launch; that comparison is end to end,
-not driver-only. Bloodwright launches an initial blank tab before the workload
-opens its own page; stock Playwright does not. Within each Bloodwright browser
+not driver-only. Within each Bloodwright browser
 pair, executable and launch flags match. Chrome runs with its sandbox disabled,
 as in stock Playwright by default;
 run the harness only with trusted local fixtures.
