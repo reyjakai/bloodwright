@@ -51,3 +51,47 @@ does not attribute causality to any one component. Run on an idle host and recor
 browser versions, runtime, CPU/memory constraints and trial spread. Trial order
 reverses on alternate runs. Three runs are a baseline, not enough on their own for
 a comparative performance claim under pstack's five-alternating-run checklist.
+
+## Stateful CLI and MCP comparison
+
+On Linux, use Node 22.4+, Python 3 (for a Linux child subreaper), and a headless
+Chrome for Testing binary with a working sandbox. From the repo root:
+
+```sh
+npm ci --ignore-scripts --prefix packages/bloodwright
+npm install --prefix /tmp/bw-bench-deps --no-audit --no-fund --save-exact \
+  agent-browser@0.45.1 @playwright/mcp@0.0.88 gpt-tokenizer@4.1.2
+node benchmarks/cli-mcp-bench.mjs --smoke --chrome /path/to/chrome
+node benchmarks/cli-mcp-bench.mjs --chrome /path/to/chrome
+```
+
+Omit `--chrome` to use the pinned Chrome for Testing binary on the original
+benchmark host; `--deps` overrides the temporary npm prefix. Full runs write
+`benchmarks/cli-mcp-results.json` with versions, every trial, and per-task
+medians of three runs. Use `--output` to choose a different report path.
+
+The four arms drive the same local Dashboard CRUD, E-commerce Cart, and
+Settings Wizard steps using stable CSS targets, with four explicit snapshot
+checkpoints and final form-state verification per task. This is a scripted
+tool comparison, not a model or autonomous-agent benchmark. Each trial uses a
+fresh profile and tool process or daemon; arms run serially in varying order.
+All use the same headless browser binary, but tool defaults (browser flags,
+waits, and response formatting) differ. Bloodwright uses its source checkout
+and diff-only snapshots; agent-browser uses a baseline followed by its native
+`diff snapshot`; Playwright MCP uses explicit full snapshots and its default
+action responses, including any automatic page updates it returns.
+
+- **Tokens:** exact `o200k_base` counts summed separately for each CLI output
+  stream or MCP text block; excludes commands, schemas, RPC framing, and
+  cleanup. This is tool-output volume, not a model provider's billable tokens.
+- **Latency:** tool startup/initialization through the final snapshot;
+  excludes fixture setup, tokenization, post-task verification, and teardown.
+- **Memory:** independently observed peak PSS and peak summed RSS in MiB, from
+  `/proc/<pid>/smaps_rollup` sampled with a 20 ms delay between samples. Includes
+  tool subprocesses, reparented daemons, and all Chrome descendants; excludes
+  the fixture, sampler, and supervisor. This is not a cgroup memory peak:
+  sampling can miss short spikes, and summed RSS double-counts shared pages.
+  Prefer PSS for cross-tool comparison.
+
+Three runs are descriptive, not enough to establish a general performance
+ranking. Results are specific to the fixtures, host, and tool versions.
