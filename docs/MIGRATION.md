@@ -150,6 +150,6 @@ The Playwright-protocol endpoint is **not** a CDP URL. Match the Playwright clie
 
 ## Compatibility limits
 
-- The managed launcher supports `headless`, `args`, `env`, `timeout`, and the browser selection options above. Other Playwright-specific launch options and persistent contexts are not managed by Bloodwright. Playwright's JavaScript Firefox and WebKit exports (and Python binding equivalents) remain stock Playwright.
+- The managed launcher supports `headless`, `args`, `env`, `timeout`, and the browser selection options above. In JS/TS it also supports `slowMo`, `channel`, `chromiumSandbox`, `ignoreDefaultArgs`, `proxy`, and `downloadsPath` ([details](../packages/bloodwright/README.md#launch-options)). Other Playwright-specific launch options and persistent contexts are not managed by Bloodwright. Playwright's JavaScript Firefox and WebKit exports (and Python binding equivalents) remain stock Playwright.
 - CDP attachment has lower fidelity than Playwright's native protocol. Stock Playwright supplies the locator, waiting, and assertion logic, but results still depend on the chosen browser's behavior and CDP coverage. Live CI exercises Chrome; validate your own flows on other browsers before switching.
 - Review the [security limitations](../SECURITY.md) and [parity roadmap](ARCHITECTURE.md).

@@ -89,7 +89,7 @@ From source, on Chrome `156.0.8078.47` (Linux, Node 22, medians of five runs of 
 | Playwright adapter | 6–26% slower | 5–7% more |
 | Direct CDP | 6–47% less | 17–19% less |
 
-These improvements are not in the published alpha yet. In a verified clean npm project, `bloodwright-core@0.1.0-alpha.0` was compared with stock Playwright `1.66.1` using the **same Chrome `156.0.8078.47` binary**. PSS (proportional set size) apportions shared memory across processes.
+These improvements are not in `0.1.0-alpha.0`. In a verified clean npm project, `bloodwright-core@0.1.0-alpha.0` was compared with stock Playwright `1.66.1` using the **same Chrome `156.0.8078.47` binary**. PSS (proportional set size) apportions shared memory across processes.
 
 | Bloodwright path | Latency vs. stock Playwright | Memory vs. stock Playwright |
 | --- | --- | --- |
@@ -102,7 +102,7 @@ The separate **8.7× faster / 5.4× lower RAM** figures come from pairing Bloodw
 
 If you already use stock Playwright with Chrome and don't need Bloodwright's browser selection, stick with stock Playwright. The JS/TS adapter still wraps `playwright-core` via `playwright` and attaches over CDP. It adds overhead on Chrome rather than replacing Playwright's driver.
 
-- **Launch options:** Managed `chromium.launch` does not support options such as `downloadsPath` (`downloads_path` in Python) or `proxy`.
+- **Launch options:** Managed `chromium.launch` rejects Playwright options it does not handle, such as `firefoxUserPrefs` or `tracesDir`. The Python package does not support `downloads_path` or `proxy`.
 - **Persistent contexts and other engines:** `launchPersistentContext` (`launch_persistent_context` in Python), Firefox, and WebKit still use stock Playwright.
 - **Protocol fidelity:** CDP attachment has lower fidelity than Playwright's native protocol. Bloodwright does not ship a Playwright-protocol server, and a CDP URL is not a Playwright Test `connect` endpoint.
 - **Direct CDP:** You get protocol commands, not Playwright locators, auto-waiting, or assertions.

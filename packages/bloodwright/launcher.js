@@ -20,6 +20,42 @@ const managedFlags = new Set([
   '--user-data-dir', '--headless', '--host', '--port', '--remote-allow-origins',
 ]);
 
+// Install locations Playwright uses for its branded channels.
+const channels = Object.fromEntries([
+  ['chrome', '/opt/google/chrome/chrome', 'Google Chrome', 'Google\\Chrome', 'chrome.exe'],
+  ['chrome-beta', '/opt/google/chrome-beta/chrome', 'Google Chrome Beta', 'Google\\Chrome Beta', 'chrome.exe'],
+  ['chrome-dev', '/opt/google/chrome-unstable/chrome', 'Google Chrome Dev', 'Google\\Chrome Dev', 'chrome.exe'],
+  ['chrome-canary', '/opt/google/chrome-canary/chrome', 'Google Chrome Canary', 'Google\\Chrome SxS', 'chrome.exe'],
+  ['msedge', '/opt/microsoft/msedge/msedge', 'Microsoft Edge', 'Microsoft\\Edge', 'msedge.exe'],
+  ['msedge-beta', '/opt/microsoft/msedge-beta/msedge', 'Microsoft Edge Beta', 'Microsoft\\Edge Beta', 'msedge.exe'],
+  ['msedge-dev', '/opt/microsoft/msedge-dev/msedge', 'Microsoft Edge Dev', 'Microsoft\\Edge Dev', 'msedge.exe'],
+  ['msedge-canary', undefined, 'Microsoft Edge Canary', 'Microsoft\\Edge SxS', 'msedge.exe'],
+].map(([name, linux, mac, windowsDirectory, windowsBinary]) => [name, {
+  linux,
+  darwin: '/Applications/' + mac + '.app/Contents/MacOS/' + mac,
+  win32: windowsDirectory + '\\Application\\' + windowsBinary,
+}]));
+
+async function findChannel(channel, env) {
+  let candidates;
+  if (channel === 'chromium') {
+    const { chromium } = await import('playwright');
+    candidates = [chromium.executablePath()];
+  } else {
+    if (!Object.hasOwn(channels, channel)) throw new Error('Unknown browser channel: ' + channel);
+    const path = channels[channel][process.platform];
+    const prefixes = [
+      env.LOCALAPPDATA, env.PROGRAMFILES, env['PROGRAMFILES(X86)'],
+      env.HOMEDRIVE && env.HOMEDRIVE + '\\Program Files', env.HOMEDRIVE && env.HOMEDRIVE + '\\Program Files (x86)',
+    ].filter(Boolean);
+    candidates = !path ? [] : windows ? prefixes.map(prefix => join(prefix, path)) : [path];
+  }
+  for (const path of candidates) {
+    if (await isExecutable(path)) return path;
+  }
+  throw new Error('Browser channel is not installed: ' + channel);
+}
+
 async function isExecutable(path) {
   try {
     await access(path, constants.X_OK);
@@ -40,9 +76,13 @@ async function findBinary(name, env) {
   }
 }
 
-export async function discoverBrowser({ engine = 'auto', executablePath, env = {} } = {}) {
+export async function discoverBrowser({ engine = 'auto', executablePath, channel, env = {} } = {}) {
   if (!['auto', 'blood', 'chromium'].includes(engine)) throw new Error('Unknown browser engine');
   const searchEnv = { ...process.env, ...env };
+  if (channel !== undefined && executablePath === undefined) {
+    if (engine === 'blood') throw new Error('Blood Browser does not have browser channels');
+    return { executablePath: await findChannel(channel, searchEnv), engine: 'chromium' };
+  }
   const override = executablePath ?? searchEnv.BLOODWRIGHT_BROWSER_PATH;
   if (override !== undefined) {
     const path = await findBinary(override, searchEnv);
@@ -59,7 +99,32 @@ export async function discoverBrowser({ engine = 'auto', executablePath, env = {
   throw new Error('No supported browser found; install one or set BLOODWRIGHT_BROWSER_PATH');
 }
 
-export function launchArgs(engine, profile, { headless = true, args = [], lowMemory = true } = {}) {
+function proxyArgs(proxy) {
+  if (typeof proxy?.server !== 'string' || !proxy.server.trim()) throw new TypeError('Proxy server must be a non-empty string');
+  const server = proxy.server.trim();
+  const url = new URL(server.includes('://') ? server : 'http://' + server);
+  if (url.protocol.startsWith('socks') && (proxy.username || proxy.password)) {
+    throw new Error('Chromium does not support SOCKS proxy authentication');
+  }
+  const hosts = (proxy.bypass ?? '').split(',').map(host => host.trim()).filter(Boolean);
+  const bypass = hosts.map(host => host.startsWith('.') ? '*' + host : host);
+  // Chromium skips the proxy for loopback addresses unless told otherwise; match Playwright.
+  const loopback = ['localhost', '127.0.0.1', '::1', '[::]', '[::1]', '<loopback>', '<-loopback>'];
+  if (!hosts.some(host => loopback.includes(host))) bypass.push('<-loopback>');
+  return [
+    '--proxy-server=' + url.protocol + '//' + url.host,
+    ...(bypass.length ? ['--proxy-bypass-list=' + bypass.join(';')] : []),
+  ];
+}
+
+export function launchArgs(engine, profile, {
+  headless = true, args = [], lowMemory = true, chromiumSandbox, ignoreDefaultArgs = false, proxy,
+} = {}) {
+  if (typeof ignoreDefaultArgs !== 'boolean' && !Array.isArray(ignoreDefaultArgs)) {
+    throw new TypeError('ignoreDefaultArgs must be a boolean or an array of flags');
+  }
+  const defaults = (flags) => ignoreDefaultArgs === true ? []
+    : flags.filter(flag => !(ignoreDefaultArgs || []).includes(flag));
   if (engine === 'blood' && !headless) throw new Error('Blood Browser only supports headless launch');
   for (const arg of args) {
     const flag = arg.trim().split('=', 1)[0];
@@ -74,7 +139,9 @@ export function launchArgs(engine, profile, { headless = true, args = [], lowMem
   });
   return [
     '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', '--user-data-dir=' + profile,
-    ...(engine !== 'chromium' ? [] : [
+    ...(chromiumSandbox === false ? ['--no-sandbox'] : []),
+    ...(proxy ? proxyArgs(proxy) : []),
+    ...defaults(engine !== 'chromium' ? [] : [
       ...(headless ? ['--headless=new'] : []),
       '--no-first-run', '--no-default-browser-check',
       ...(opensPage ? [] : ['--no-startup-window']),
@@ -82,7 +149,7 @@ export function launchArgs(engine, profile, { headless = true, args = [], lowMem
       ...(lowMemory ? chromiumLowMemoryFlags : []),
     ]),
     ...args,
-    ...(engine === 'chromium' ? [] : ['about:blank']),
+    ...defaults(engine === 'chromium' ? [] : ['about:blank']),
   ];
 }
 

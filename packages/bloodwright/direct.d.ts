@@ -11,6 +11,13 @@ export interface LaunchOptions extends ConnectOptions {
   cdpUrl?: string;
   headless?: boolean;
   args?: string[];
+  /** Installed browser to run, e.g. 'chrome', 'msedge', or 'chromium' (Playwright's download). */
+  channel?: 'chromium' | 'chrome' | 'chrome-beta' | 'chrome-dev' | 'chrome-canary'
+    | 'msedge' | 'msedge-beta' | 'msedge-dev' | 'msedge-canary';
+  /** Drop all (true) or the listed default browser flags. */
+  ignoreDefaultArgs?: boolean | string[];
+  /** `false` adds --no-sandbox; the sandbox is on by default. */
+  chromiumSandbox?: boolean;
   lowMemory?: boolean;
   env?: Record<string, string>;
 }

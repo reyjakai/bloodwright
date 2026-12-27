@@ -110,8 +110,8 @@ test('direct CDP errors only use string messages and numeric codes', async () =>
 });
 
 test('rejects unsupported Playwright launch options instead of silently dropping them', async () => {
-  await assert.rejects(chromium.launch({ proxy: { server: 'http://127.0.0.1:8000' } }),
-    /Unsupported Bloodwright launch option: proxy/);
+  await assert.rejects(chromium.launch({ firefoxUserPrefs: {} }),
+    /Unsupported Bloodwright launch option: firefoxUserPrefs/);
 });
 
 test('launches Chrome, evaluates over direct CDP, and closes the owned process', chromeTest, async (t) => {

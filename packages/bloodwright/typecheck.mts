@@ -1,4 +1,5 @@
 import { chromium, devices, type Browser } from 'bloodwright-core';
+import { expect, test } from 'bloodwright-core/test';
 import { ensureDaemon, getDaemonStatus, sendDaemonRequest, startDaemonServer, stopDaemon } from 'bloodwright-core/daemon';
 import { connectDirect, launchDirect } from 'bloodwright-core/direct';
 import { createMcpServer, startMcpServer, type McpOptions } from 'bloodwright-core/mcp';
@@ -39,3 +40,17 @@ export async function checkMcp(options: McpOptions, listen = false): Promise<voi
   await server.close();
   await server.closed;
 }
+
+export async function checkLaunchOptions(): Promise<void> {
+  const browser = await chromium.launch({
+    channel: 'chrome', chromiumSandbox: false, ignoreDefaultArgs: ['--disable-sync'], downloadsPath: 'downloads',
+    proxy: { server: 'http://127.0.0.1:8000', bypass: '.example.com', username: 'user', password: 'pass' },
+  });
+  await browser.close();
+}
+
+test.use({ bloodwright: { engine: 'chromium', lowMemory: false }, channel: 'chrome' });
+test('types', async ({ page, browser }) => {
+  await expect(page.getByRole('button')).toBeVisible();
+  await browser.close();
+});
