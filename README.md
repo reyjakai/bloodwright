@@ -1,21 +1,49 @@
-# Bloodwright
+![Bloodwright](docs/assets/banner.png)
 
-**Bring any CDP browser.** Your Playwright code, on whichever CDP browser you choose, including a tiny one. Use Chrome, Chromium, Edge, Brave, [Blood Browser](https://github.com/context-dot-dev/blood-browser), or a remote Chrome DevTools Protocol (CDP) endpoint. Blood Browser is optional: the launcher prefers it when installed, then searches for Chromium-family browsers. Compatibility depends on the browser's CDP and web-platform support.
+<p align="center">
+  <strong>Bring any CDP browser. Keep your Playwright code.</strong><br>
+  Run Playwright on Chrome, Chromium, Edge, Brave, Blood Browser, or a remote CDP endpoint.
+</p>
 
-**Status: pre-alpha.** The JS/TS adapter is published on npm as [`bloodwright-core`](https://www.npmjs.com/package/bloodwright-core); the Python adapter is available from source. They reuse Playwright over CDP, so you can keep Playwright's locators and assertions, subject to your browser's support. Full Playwright parity and native-driver performance have not been established. Blood Browser uses unaudited TLS, and its workers are not a security sandbox. Use it only with trusted fixtures and no credentials; see the [security policy](SECURITY.md).
+<p align="center">
+  <a href="https://www.npmjs.com/package/bloodwright-core"><img alt="npm: bloodwright-core" src="https://img.shields.io/npm/v/bloodwright-core?label=bloodwright-core"></a>
+  <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
+  <img alt="Pre-alpha status" src="https://img.shields.io/badge/status-pre--alpha-b4233c">
+  <img alt="Node.js 22.4+" src="https://img.shields.io/badge/Node.js-22.4%2B-3c873a">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab">
+</p>
 
-## Try the SDKs
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="docs/MIGRATION.md">Migration</a> ·
+  <a href="#where-bloodwright-loses">Tradeoffs</a> ·
+  <a href="#contribute">Contribute</a>
+</p>
 
-Install an existing CDP-compatible browser, then install the SDK: `npm install bloodwright-core` for JS/TS, or follow the [installation instructions](docs/MIGRATION.md#install) for Python. With Chrome or Chromium on your PATH, the explicit engine selection below ensures an installed Blood Browser is not picked instead.
+**Pre-alpha.** Full Playwright parity and native-driver performance have not been established. Blood Browser is optional; it uses unaudited TLS, and its workers are not a security sandbox. Use it only with trusted fixtures and no credentials. See the [security policy](SECURITY.md).
+
+## Quickstart
+
+Install a CDP-compatible browser. With Chrome or Chromium on your PATH, `engine: 'chromium'` (Python: `engine="chromium"`) selects a Chromium-family browser even if Blood Browser is installed.
 
 **JavaScript / TypeScript**
+
+```sh
+npm install bloodwright-core
+```
 
 ```ts
 import { chromium } from 'bloodwright-core';
 const browser = await chromium.launch({ engine: 'chromium' });
+// Run your Playwright code here.
+await browser.close();
 ```
 
 **Python (sync API)**
+
+The Python adapter is available from source. Follow the [installation instructions](docs/MIGRATION.md#install).
 
 ```python
 from bloodwright.sync_api import sync_playwright
@@ -24,22 +52,21 @@ with sync_playwright() as p:
     browser.close()
 ```
 
-Omit `engine` to auto-detect a browser, specify `executablePath` / `executable_path` to select a binary, or pass `cdpUrl` / `cdp_url` to attach without launching a browser. In JavaScript, call `await browser.close()` when you're done. The [migration guide](docs/MIGRATION.md) covers Python async, Java and .NET clients, and raw CDP clients that do not use the Playwright driver.
+## How it works
 
-## Where Bloodwright loses
+![Playwright JS/TS, Python sync/async, or direct CDP → Bloodwright launcher or attach → the CDP browser you choose](docs/assets/architecture.png)
 
-If you already use stock Playwright with Chrome and don't need Bloodwright's browser selection, stick with stock Playwright. The JS/TS adapter still wraps `playwright-core` via `playwright` and attaches over CDP. It adds some overhead on Chrome rather than replacing Playwright's driver.
+The adapters reuse Playwright over Chrome DevTools Protocol (CDP), so your locators and assertions still come from Playwright. Compatibility depends on what your browser implements in CDP and on the web platform.
 
-**Parity gaps:**
+- **Auto-detect:** Omit `engine` to prefer [Blood Browser](https://github.com/context-dot-dev/blood-browser) when installed, then fall back to Chrome, Chromium, Edge, or Brave.
+- **Launch a specific binary:** Set `executablePath` / `executable_path`. Local Chromium-family launches use low-memory flags by default.
+- **Attach to a running browser:** Pass `cdpUrl` / `cdp_url` to connect without launching anything.
 
-- The managed `chromium.launch` does not support Playwright launch options such as `downloadsPath` (`downloads_path` in Python) or `proxy`.
-- Bloodwright does not manage persistent contexts. `launchPersistentContext` (`launch_persistent_context` in Python) still uses stock Playwright, as do Firefox and WebKit.
-- CDP attachment is lower fidelity than Playwright's native protocol. Bloodwright does not ship a Playwright-protocol server, and a CDP URL is not a Playwright Test `connect` endpoint.
-- Direct CDP bypasses Playwright, but it gives you protocol commands, not Playwright locators, auto-waiting, or assertions.
+The [migration guide](docs/MIGRATION.md) also covers Python async, stock Java and .NET clients, and raw CDP without the Playwright driver.
 
-See the [migration guide](docs/MIGRATION.md#compatibility-limits) and [parity roadmap](docs/ARCHITECTURE.md).
+## Benchmarks
 
-## Benchmarks: same Chrome vs. a different browser
+![Same Chrome from source: Playwright adapter adds time and PSS; direct CDP reduces both. Blood Browser results change both the browser and automation setup.](docs/assets/benchmarks.png)
 
 From source, on Chrome `156.0.8078.47` (Linux, Node 22, medians of five runs of the [benchmark harness](benchmarks/README.md)), against stock Playwright `1.66.1`:
 
@@ -56,6 +83,17 @@ These improvements are not in the published alpha yet. In a verified clean npm p
 | Direct CDP | 29% faster for the blank-tab workload | 26–30% more PSS |
 
 The separate **8.7× faster / 5.4× lower RAM** figures come from pairing Bloodwright with **Blood Browser**, not stock Chrome. That comparison changes the browser as well as the automation setup; it is not a speed or memory gain you should expect when keeping Chrome. See the [benchmark harness](benchmarks/README.md) for workloads and measurement details.
+
+## Where Bloodwright loses
+
+If you already use stock Playwright with Chrome and don't need Bloodwright's browser selection, stick with stock Playwright. The JS/TS adapter still wraps `playwright-core` via `playwright` and attaches over CDP. It adds overhead on Chrome rather than replacing Playwright's driver.
+
+- **Launch options:** Managed `chromium.launch` does not support options such as `downloadsPath` (`downloads_path` in Python) or `proxy`.
+- **Persistent contexts and other engines:** `launchPersistentContext` (`launch_persistent_context` in Python), Firefox, and WebKit still use stock Playwright.
+- **Protocol fidelity:** CDP attachment has lower fidelity than Playwright's native protocol. Bloodwright does not ship a Playwright-protocol server, and a CDP URL is not a Playwright Test `connect` endpoint.
+- **Direct CDP:** You get protocol commands, not Playwright locators, auto-waiting, or assertions.
+
+See the [compatibility limits](docs/MIGRATION.md#compatibility-limits) and [parity roadmap](docs/ARCHITECTURE.md).
 
 ## Contribute
 

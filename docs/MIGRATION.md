@@ -1,6 +1,14 @@
 # Migrate from Playwright
 
-Choose a path based on whether you want to use a locally installed browser, attach to an existing one, or try raw CDP. The Playwright SDK examples change one or two startup lines and assume your usual test setup. Compatibility depends on the selected browser's CDP and web-platform behavior.
+## Pick your path
+
+| If you want to… | Start here |
+| --- | --- |
+| Keep your JS/TS or Python Playwright code and let Bloodwright launch the browser | [Swap the import](#swap-the-import) (recommended) |
+| Connect to a running browser, including from Java or .NET | [Attach over CDP](#attach-over-cdp) |
+| Keep stock Playwright and launch a specific Chromium-family binary | [Override the executable](#override-the-executable) |
+
+If you don't need Playwright APIs, jump to [Raw CDP without Playwright](#raw-cdp-without-playwright). The Playwright examples assume your usual test setup. Compatibility depends on the selected browser's CDP and web-platform behavior.
 
 ## Install
 
@@ -12,11 +20,47 @@ npm install bloodwright-core
 
 The Python package is not published yet. For Python 3.10+, install `python -m pip install './python[playwright]'` from a checkout. Omit the `[playwright]` extra if you only need the Python direct CDP client.
 
-## Install from source
+<details>
+<summary>Install from source (JS tarball)</summary>
 
 To try unreleased JavaScript changes, pack the package from a checkout with `npm pack ./packages/bloodwright`, then install the resulting tarball in your application with `npm install /path/to/bloodwright-core-<version>.tgz`.
 
-## 1. Attach over CDP
+</details>
+
+## Swap the import
+
+Keep your Playwright code and change the import. For a default launch in JS/TS:
+
+**Before**
+
+```ts
+import { chromium } from 'playwright';
+const browser = await chromium.launch();
+```
+
+**After**
+
+```ts
+import { chromium } from 'bloodwright-core';
+const browser = await chromium.launch();
+```
+
+In Python, change `playwright.sync_api` to `bloodwright.sync_api` (or `playwright.async_api` to `bloodwright.async_api`). Keep `sync_playwright` or `async_playwright` and your existing launch call. Java and .NET use the stock bindings: [attach](#attach-over-cdp) or [override the executable](#override-the-executable).
+
+| Launch option (JS / Python) | What it does |
+| --- | --- |
+| `engine` | `auto` (default) looks for Blood Browser first, then Chrome, Chromium, Edge, or Brave on PATH. Set `blood` or `chromium` to restrict the search. |
+| `executablePath` / `executable_path` | Select a binary explicitly. You can also set `BLOODWRIGHT_BROWSER_PATH`. |
+| `cdpUrl` / `cdp_url` | Attach instead of launching. Closing the connection doesn't shut down the remote browser. |
+| `lowMemory` / `low_memory` | Local Chromium-family launches default to low-memory flags. Set `lowMemory: false` / `low_memory=False` to opt out. |
+
+Low-memory flags disable background networking, component updates, sync, built-in component extensions, and Chromium's field-trial test config. Extensions loaded through `args` are unaffected.
+
+A browser Bloodwright launches uses a temporary profile and stops when closed. A managed Chromium-family browser also exits if the launching process dies (in Python, this requires `bash` on Linux or macOS). As in stock Playwright, a managed Chromium-family browser starts without a window or page unless `args` includes a URL or `--app=`. Raw CDP clients can create a page with `Target.createTarget`.
+
+See [compatibility limits](#compatibility-limits) before migrating other launch options.
+
+## Attach over CDP
 
 Supply the HTTP discovery or WebSocket URL of an existing CDP-compatible browser instead of launching one. For example, Blood Browser can expose one with `blood-browser serve --cdp`. Keep debugging endpoints private and use trusted endpoints only.
 
@@ -27,9 +71,9 @@ Supply the HTTP discovery or WebSocket URL of an existing CDP-compatible browser
 | Java | `Browser browser = playwright.chromium().connectOverCDP(cdpUrl);` |
 | .NET | `var browser = await playwright.Chromium.ConnectOverCDPAsync(cdpUrl);` |
 
-## 2. Override the executable
+## Override the executable
 
-Keep Playwright's Chromium launcher and point it at an installed Chromium-family executable. This path depends on the executable supporting Playwright's Chromium launch flags and pipe transport; a browser that only exposes CDP over WebSocket should use option 1 or 3.
+Keep Playwright's Chromium launcher and point it at an installed Chromium-family executable. The executable must support Playwright's Chromium launch flags and pipe transport. For a WebSocket-only CDP browser, [attach over CDP](#attach-over-cdp) or [swap the import](#swap-the-import).
 
 | Binding | Startup line |
 | --- | --- |
@@ -38,35 +82,7 @@ Keep Playwright's Chromium launcher and point it at an installed Chromium-family
 | Java | `Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setExecutablePath(java.nio.file.Paths.get(browserPath)));` |
 | .NET | `var browser = await playwright.Chromium.LaunchAsync(new() { ExecutablePath = browserPath });` |
 
-## 3. Swap the package import
-
-| Binding | Import change |
-| --- | --- |
-| JS/TS | `import { chromium } from 'bloodwright-core';` |
-| Python (sync) | `from bloodwright.sync_api import sync_playwright` |
-| Python (async) | `from bloodwright.async_api import async_playwright` |
-| Java and .NET | Use the stock bindings and connect over CDP or override the executable. |
-
-In `chromium.launch`, set `engine` to `'auto'` (default), `'blood'`, or `'chromium'`. Without an override, auto mode looks for Blood Browser first, then Chrome, Chromium, Edge, or Brave on PATH. Set `executablePath` / `executable_path` or `BLOODWRIGHT_BROWSER_PATH` to use a different binary. Pass `cdpUrl` / `cdp_url` to attach to an existing browser instead; closing that connection does not shut down the remote browser. A browser started by Bloodwright uses a temporary profile and stops when you close it.
-
-By default, local Chromium-family launches disable background networking, component updates, sync, Chrome's built-in component extensions, and Chromium's field-trial test config. Set `lowMemory: false` / `low_memory=False` to opt out. Extensions you load through `args` are unaffected.
-
-A managed Chromium-family browser starts without a window or page, as with stock Playwright, unless `args` includes a URL or `--app=`, so raw CDP clients create their own with `Target.createTarget`. It also exits if the process that launched it dies (in Python, this requires `bash` on Linux or macOS). See [compatibility limits](#compatibility-limits) before migrating startup options beyond those shown here.
-
-## 4. Use the Playwright protocol — planned (Phase 4)
-
-With a compatible Bloodwright Playwright-protocol server, Playwright Test (JS/TS) would use `PW_TEST_CONNECT_WS_ENDPOINT="$ws_url" npx playwright test` without a test-code change. Set `ws_url` to the server's WebSocket endpoint. Other clients would replace their launch with the appropriate stock Playwright call:
-
-| Binding | Startup line |
-| --- | --- |
-| JS/TS | `const browser = await chromium.connect(wsUrl);` |
-| Python (sync) | `browser = p.chromium.connect(ws_url)` |
-| Java | `Browser browser = playwright.chromium().connect(wsUrl);` |
-| .NET | `var browser = await playwright.Chromium.ConnectAsync(wsUrl);` |
-
-The Playwright-protocol endpoint is **not** a CDP URL. Match the Playwright client and server protocol versions; this repository does not yet ship a server.
-
-## Run raw CDP without Playwright
+## Raw CDP without Playwright
 
 Use these clients when you need protocol commands rather than Playwright APIs such as locators. Both support a local launch or an attach; a direct attach accepts a WebSocket or HTTP discovery URL. The direct clients do not accept custom request headers.
 
@@ -88,6 +104,22 @@ with connect_direct(cdp_url) as cdp:
 ```
 
 For local launch, use `launchDirect` / `launch_direct` with the same browser selection options. The JavaScript client emits `event` for CDP events. The synchronous Python client queues events received while waiting for a command. Both Python entry points accept `max_events` (default 256); when the queue fills, it keeps the newest events and increments `client.dropped_events`. Set `max_events=0` to count events without retaining them.
+
+<details>
+<summary>Playwright protocol — planned (Phase 4)</summary>
+
+Bloodwright does not yet ship a Playwright-protocol server. With a compatible server, Playwright Test (JS/TS) would use `PW_TEST_CONNECT_WS_ENDPOINT="$ws_url" npx playwright test` without a test-code change. Set `ws_url` to the server's WebSocket endpoint. Other clients would use the stock Playwright calls:
+
+| Binding | Startup line |
+| --- | --- |
+| JS/TS | `const browser = await chromium.connect(wsUrl);` |
+| Python (sync) | `browser = p.chromium.connect(ws_url)` |
+| Java | `Browser browser = playwright.chromium().connect(wsUrl);` |
+| .NET | `var browser = await playwright.Chromium.ConnectAsync(wsUrl);` |
+
+The Playwright-protocol endpoint is **not** a CDP URL. Match the Playwright client and server protocol versions.
+
+</details>
 
 ## Compatibility limits
 
