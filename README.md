@@ -8,6 +8,8 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/bloodwright-core"><img alt="npm: bloodwright-core" src="https://img.shields.io/npm/v/bloodwright-core?label=bloodwright-core"></a>
   <a href="https://pypi.org/project/bloodwright/"><img alt="PyPI: bloodwright" src="https://img.shields.io/pypi/v/bloodwright?label=bloodwright"></a>
+  <a href="https://pepy.tech/projects/bloodwright"><img alt="PyPI downloads: bloodwright" src="https://static.pepy.tech/badge/bloodwright"></a>
+  <a href="https://www.npmjs.com/package/bloodwright-core"><img alt="npm downloads/month: bloodwright-core" src="https://img.shields.io/npm/dm/bloodwright-core"></a>
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
   <img alt="Pre-alpha status" src="https://img.shields.io/badge/status-pre--alpha-b4233c">
   <img alt="Node.js 22.4+" src="https://img.shields.io/badge/Node.js-22.4%2B-3c873a">
@@ -45,7 +47,7 @@ await browser.close();
 
 ### Python
 
-For Python 3.10+, [Bloodwright is available on PyPI](https://pypi.org/project/bloodwright/) (first release: `0.1.0a0`). Install it with the optional Playwright adapter:
+For Python 3.10+, [Bloodwright `0.1.0a2` is available on PyPI](https://pypi.org/project/bloodwright/). Install it with the optional Playwright adapter:
 
 ```sh
 pip install 'bloodwright[playwright]'
@@ -66,13 +68,22 @@ with sync_playwright() as p:
 
 If you only need raw CDP, use `pip install bloodwright` or `uv add bloodwright` without the extra. See the [Python package guide](python/README.md) for a direct CDP example and the [migration guide](docs/MIGRATION.md#swap-the-import) for async Playwright.
 
+## What's new in `0.1.0-alpha.2`
+
+- **Playwright Test:** Swap your import to [`bloodwright-core/test`](packages/bloodwright/README.md#playwright-test) to keep the `@playwright/test` runner and use Bloodwright's Chromium fixture. Firefox and WebKit stay on stock Playwright.
+- **JS/TS launch options:** Managed launches now support [`slowMo`, `channel`, `chromiumSandbox`, `ignoreDefaultArgs`, `proxy`, and `downloadsPath`](packages/bloodwright/README.md#launch-options).
+- **Stateful CLI and MCP:** A local daemon keeps named sessions across CLI invocations. Use `bloodwright snapshot --diff` or set `diff: true` on the stdio MCP server's snapshot tool to return only ARIA changes since the previous snapshot of that tab. See the [agent setup guide](docs/AGENTS.md) and [CLI/MCP benchmark](benchmarks/README.md#stateful-cli-and-mcp-comparison).
+- **Context parity ([#17](https://github.com/raihankhan-rk/bloodwright/issues/17)):** Managed launches without a startup page hide the implicit CDP context from `browser.contexts()` in JS/TS and `browser.contexts` in Python, matching stock Playwright. Attaching to an existing browser still exposes its contexts.
+
 ## How it works
 
 ![Playwright JS/TS, Python sync/async, or direct CDP → Bloodwright launcher or attach → the CDP browser you choose](docs/assets/architecture.png)
 
-The adapters reuse Playwright over Chrome DevTools Protocol (CDP), so your locators and assertions still come from Playwright. Compatibility depends on what your browser implements in CDP and on the web platform.
+**Pair it with Blood Browser.** [Blood Browser](https://github.com/context-dot-dev/blood-browser) is the optional lightweight browser engine; Bloodwright is the browser-agnostic launcher and adapter. The pairing is where the biggest measured speed and memory gains come from. You can point the same automation code at Chrome, Chromium, or another CDP browser without switching APIs. Compatibility still depends on what the browser implements in CDP and on the web platform.
 
-- **Auto-detect:** Omit `engine` to prefer [Blood Browser](https://github.com/context-dot-dev/blood-browser) when installed, then fall back to Chrome, Chromium, Edge, or Brave.
+**Keep Playwright or go direct.** The drop-in adapter reuses Playwright over CDP. For supported workflows, a one-line import change keeps your existing APIs, locators, auto-waiting, assertions, and `@playwright/test` suites instead of making you rewrite them for another tool. When you only need protocol commands, use `bloodwright-core/direct` in JS/TS or `connect_direct` and `launch_direct` from `bloodwright` in Python (no `[playwright]` extra). Direct CDP gives you protocol-level control without running the Playwright driver.
+
+- **Auto-detect:** Omit `engine` to prefer Blood Browser when installed, then fall back to Chrome, Chromium, Edge, or Brave.
 - **Launch a specific binary:** Set `executablePath` / `executable_path`. Local Chromium-family launches use low-memory flags by default.
 - **Attach to a running browser:** Pass `cdpUrl` / `cdp_url` to connect without launching anything.
 
