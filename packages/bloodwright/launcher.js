@@ -14,7 +14,14 @@ const chromiumNames = [
 const chromiumLowMemoryFlags = [
   '--disable-background-networking', '--disable-component-update', '--disable-sync',
   '--disable-component-extensions-with-background-pages', '--disable-field-trial-config',
+  // Also a Playwright default; cached previous pages otherwise stay resident.
+  '--disable-back-forward-cache',
+  // Chrome preloads an omnibox popup renderer that automation never shows.
+  '--disable-features=WebUIOmniboxPopup,WebUIOmniboxAimPopup',
+  // Saves a process. Linux only: elsewhere the separate network service is what gets sandboxed.
+  ...(process.platform === 'linux' ? ['--enable-features=NetworkServiceInProcess2'] : []),
 ];
+const featureSwitch = /^--(?:enable|disable)-features=/;
 const managedFlags = new Set([
   '--remote-debugging-port', '--remote-debugging-address', '--remote-debugging-pipe',
   '--user-data-dir', '--headless', '--host', '--port', '--remote-allow-origins',
@@ -124,6 +131,28 @@ function opensPage(args = []) {
   });
 }
 
+function features(flags, kind) {
+  const prefix = '--' + kind + '-features=';
+  return flags.filter(flag => flag.startsWith(prefix)).flatMap(flag => flag.slice(prefix.length).split(',')).filter(Boolean);
+}
+
+// Drops the field trial and parameters from `Name<Trial:key/value`.
+function featureName(feature) {
+  return feature.split(/[:<]/, 1)[0];
+}
+
+// Chromium reads only the last --enable-features and --disable-features, so pass each once.
+function mergeFeatures(defaults, args) {
+  const enabled = features(args, 'enable');
+  const overridden = new Set(enabled.map(featureName));
+  const merged = Object.entries({
+    enable: [...features(defaults, 'enable'), ...enabled],
+    disable: [...features(defaults, 'disable').filter(name => !overridden.has(featureName(name))), ...features(args, 'disable')],
+  }).flatMap(([kind, names]) => names.length ? ['--' + kind + '-features=' + [...new Map(names.map(name => [featureName(name), name])).values()].join(',')] : []);
+  const others = flags => flags.filter(flag => !featureSwitch.test(flag));
+  return [...others(defaults), ...merged, ...others(args)];
+}
+
 export function launchArgs(engine, profile, {
   headless = true, args = [], lowMemory = true, chromiumSandbox, ignoreDefaultArgs = false, proxy,
 } = {}) {
@@ -144,15 +173,13 @@ export function launchArgs(engine, profile, {
     '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', '--user-data-dir=' + profile,
     ...(chromiumSandbox === false ? ['--no-sandbox'] : []),
     ...(proxy ? proxyArgs(proxy) : []),
-    ...defaults(engine !== 'chromium' ? [] : [
+    ...(engine !== 'chromium' ? [...args, ...defaults(['about:blank'])] : mergeFeatures(defaults([
       ...(headless ? ['--headless=new'] : []),
       '--no-first-run', '--no-default-browser-check',
       ...(opensPage(args) ? [] : ['--no-startup-window']),
       '--disable-dev-shm-usage', '--enable-features=CDPScreenshotNewSurface',
       ...(lowMemory ? chromiumLowMemoryFlags : []),
-    ]),
-    ...args,
-    ...defaults(engine === 'chromium' ? [] : ['about:blank']),
+    ]), args)),
   ];
 }
 

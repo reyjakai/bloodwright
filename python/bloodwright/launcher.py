@@ -5,6 +5,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
@@ -27,7 +28,14 @@ _NAMES = {
 _LOW_MEMORY = (
     "--disable-background-networking", "--disable-component-update", "--disable-sync",
     "--disable-component-extensions-with-background-pages", "--disable-field-trial-config",
+    # Also a Playwright default; cached previous pages otherwise stay resident.
+    "--disable-back-forward-cache",
+    # Chrome preloads an omnibox popup renderer that automation never shows.
+    "--disable-features=WebUIOmniboxPopup,WebUIOmniboxAimPopup",
+    # Saves a process. Linux only: elsewhere the separate network service is what gets sandboxed.
+    *(("--enable-features=NetworkServiceInProcess2",) if sys.platform.startswith("linux") else ()),
 )
+_FEATURE_SWITCH = re.compile(r"--(?:enable|disable)-features=")
 _MANAGED = {
     "--remote-debugging-port", "--remote-debugging-address", "--remote-debugging-pipe",
     "--user-data-dir", "--headless", "--host", "--port", "--remote-allow-origins",
@@ -88,6 +96,33 @@ def opens_page(args: Sequence[str] | None) -> bool:
     return any(_opens_page(arg.strip()) for arg in args or ())
 
 
+def _features(flags: Sequence[str], kind: str) -> list[str]:
+    prefix = f"--{kind}-features="
+    return [name for flag in flags if flag.startswith(prefix) for name in flag[len(prefix):].split(",") if name]
+
+
+def _feature_name(feature: str) -> str:
+    """Drop the field trial and parameters from `Name<Trial:key/value`."""
+    return re.split(r"[:<]", feature, maxsplit=1)[0]
+
+
+def _merge_features(defaults: Sequence[str], args: Sequence[str]) -> list[str]:
+    """Chromium reads only the last --enable-features and --disable-features, so pass each once."""
+    enabled = _features(args, "enable")
+    overridden = {_feature_name(name) for name in enabled}
+    merged = {
+        "enable": [*_features(defaults, "enable"), *enabled],
+        "disable": [*(name for name in _features(defaults, "disable") if _feature_name(name) not in overridden),
+                    *_features(args, "disable")],
+    }
+    return [
+        *(flag for flag in defaults if not _FEATURE_SWITCH.match(flag)),
+        *(f"--{kind}-features={','.join({_feature_name(name): name for name in names}.values())}"
+          for kind, names in merged.items() if names),
+        *(flag for flag in args if not _FEATURE_SWITCH.match(flag)),
+    ]
+
+
 def launch_args(
     engine: BrowserEngine,
     profile: str,
@@ -105,17 +140,16 @@ def launch_args(
             raise ValueError("Browser arguments must not override managed CDP, profile, or headless flags")
     flags = ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", f"--user-data-dir={profile}"]
     if engine == "chromium":
-        if headless:
-            flags.append("--headless=new")
-        flags.extend((
+        defaults = ["--headless=new"] if headless else []
+        defaults.extend((
             "--no-first-run", "--no-default-browser-check",
             "--disable-dev-shm-usage", "--enable-features=CDPScreenshotNewSurface",
         ))
         if not opens_page(args):
-            flags.append("--no-startup-window")
+            defaults.append("--no-startup-window")
         if low_memory:
-            flags.extend(_LOW_MEMORY)
-        return [*flags, *args]
+            defaults.extend(_LOW_MEMORY)
+        return [*flags, *_merge_features(defaults, args)]
     return [*flags, *args, "about:blank"]
 
 

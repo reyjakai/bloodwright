@@ -73,6 +73,40 @@ test('builds isolated launch flags with opt-out memory flags and rejects conflic
   }
 });
 
+test('passes each Chromium feature switch once, with caller features taking part', () => {
+  const switches = (flags, kind) => flags.filter(flag => flag.startsWith('--' + kind + '-features='));
+  const flags = launchArgs('chromium', '/tmp/profile', {
+    args: ['--enable-features=Caller,WebUIOmniboxPopup', '--disable-features=Translate'],
+  });
+  const [enabled, ...extraEnabled] = switches(flags, 'enable');
+  const [disabled, ...extraDisabled] = switches(flags, 'disable');
+  assert.deepEqual([extraEnabled, extraDisabled], [[], []]);
+  assert.match(enabled, /CDPScreenshotNewSurface.*Caller,WebUIOmniboxPopup$/);
+  assert.equal(disabled, '--disable-features=WebUIOmniboxAimPopup,Translate');
+
+  const stock = launchArgs('chromium', '/tmp/profile', { lowMemory: false });
+  assert.deepEqual(switches(stock, 'enable'), ['--enable-features=CDPScreenshotNewSurface']);
+  assert.deepEqual(switches(stock, 'disable'), []);
+  assert.ok(!stock.includes('--disable-back-forward-cache'));
+  assert.deepEqual(switches(launchArgs('blood', '/tmp/profile'), 'disable'), []);
+});
+
+test('matches Chromium features by name when they carry trials or parameters', () => {
+  const flags = launchArgs('chromium', '/tmp/profile', {
+    args: [
+      '--enable-features=WebUIOmniboxPopup:param/val,Caller:a/1,CDPScreenshotNewSurface<Trial',
+      '--enable-features=Caller<Study.Group:a/2',
+      '--disable-features=Translate<Trial,Translate',
+    ],
+  });
+  assert.deepEqual(flags.filter(flag => /^--(?:enable|disable)-features=/.test(flag)), [
+    '--enable-features=CDPScreenshotNewSurface<Trial,'
+      + (process.platform === 'linux' ? 'NetworkServiceInProcess2,' : '')
+      + 'WebUIOmniboxPopup:param/val,Caller<Study.Group:a/2',
+    '--disable-features=WebUIOmniboxAimPopup,Translate',
+  ]);
+});
+
 test('reports invalid and unavailable direct endpoints', async (t) => {
   await assert.rejects(connectDirect('file:///tmp/browser'), /CDP URL/);
   const server = createServer((_, response) => response.writeHead(404).end());
