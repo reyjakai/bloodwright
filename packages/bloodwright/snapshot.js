@@ -20,6 +20,24 @@ export function formatAriaTree(nodes, { interactive = false } = {}) {
   const lines = [];
   const refs = new Map();
   const visited = new Set();
+  const textChildren = (node) => {
+    const texts = [];
+    for (const id of children.get(node.nodeId)) {
+      const child = byId.get(id);
+      if (!child) continue;
+      const role = child.role?.value ?? 'none';
+      if (role === 'StaticText' && !child.ignored) {
+        texts.push(child);
+        continue;
+      }
+      if (!child.ignored && !structuralRoles.has(role) && (role !== 'generic' || child.name?.value)) return null;
+      const nested = textChildren(child);
+      if (!nested) return null;
+      texts.push(...nested);
+    }
+    return texts;
+  };
+  const rawTextOf = nodes => nodes.map(node => node.name?.value ?? '').join('');
   const roots = nodes.filter(node => !childIds.has(node.nodeId));
   const pending = [...roots].reverse().map(node => [node, 0]);
   while (pending.length) {
@@ -34,7 +52,17 @@ export function formatAriaTree(nodes, { interactive = false } = {}) {
     const identifiable = actionable || identifiableRoles.has(role);
     const canReference = identifiable && node.backendDOMNodeId !== undefined;
     const emit = !node.ignored && !structuralRoles.has(role) && (role !== 'generic' || name)
-      && (!interactive || (actionable && canReference));
+      && (role !== 'StaticText' || /\S|\n/.test(name)) && (!interactive || (actionable && canReference));
+
+    const texts = emit && !interactive && role !== 'StaticText' ? textChildren(node) : null;
+    const value = node.value?.value;
+    const rawText = texts?.length ? rawTextOf(texts) : '';
+    const text = normalizeText(rawText);
+    const inline = !name && value == null && text && texts.every(child => children.get(node.nodeId).has(child.nodeId));
+    const inlineText = inline ? rawText : '';
+    if (texts?.length && (inlineText || text === normalizeText(name) || text === normalizeText(String(value ?? '')))) {
+      for (const child of texts) visited.add(child.nodeId);
+    }
 
     if (emit) {
       let line = '  '.repeat(depth) + '- ' + role + (name ? ' ' + JSON.stringify(name) : '');
@@ -44,11 +72,12 @@ export function formatAriaTree(nodes, { interactive = false } = {}) {
         line += ' [ref=' + ref + ']';
       }
       for (const state of ['focused', 'checked', 'disabled', 'expanded', 'selected', 'pressed']) {
-        const value = properties.get(state);
-        if (value === true || value === 'true') line += ' [' + state + ']';
-        else if (value === 'mixed') line += ' [' + state + '=mixed]';
+        const flag = properties.get(state);
+        if (flag === true || flag === 'true') line += ' [' + state + ']';
+        else if (flag === 'mixed') line += ' [' + state + '=mixed]';
       }
-      if (node.value?.value != null) line += ' value=' + JSON.stringify(String(node.value.value));
+      if (value != null) line += ' value=' + JSON.stringify(String(value));
+      if (inlineText) line += ': ' + JSON.stringify(inlineText);
       lines.push(line);
     }
 
@@ -58,6 +87,10 @@ export function formatAriaTree(nodes, { interactive = false } = {}) {
     }
   }
   return { text: lines.join('\n'), lines, refs };
+}
+
+function normalizeText(text) {
+  return text.replace(/\s+/g, ' ').trim();
 }
 
 export function diffSnapshots(previousLines, currentLines) {
