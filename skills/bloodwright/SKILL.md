@@ -24,7 +24,7 @@ Do not run `npx bloodwright`: the unscoped `bloodwright` package on npm is a dif
 
 1. Open a page. `--engine chromium` avoids auto-selecting Blood Browser.
 2. Take an interactive snapshot to get element refs (`e1`, `e2`, ...).
-3. Act on a ref or a Playwright selector.
+3. Act on a ref or a CSS selector. Playwright-specific selectors require the optional `playwright` package.
 4. Check the result with `snapshot --diff`.
 5. Close the session when done.
 

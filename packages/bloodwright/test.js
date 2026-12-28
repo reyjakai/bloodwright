@@ -1,7 +1,11 @@
-import { chromium as testChromium, test as base } from '@playwright/test';
 import { launch, withBloodwright } from './launch.js';
+import { loadPeer } from './playwright-peer.js';
 
-export * from '@playwright/test';
+const { chromium: testChromium, test: base, ...runner } = loadPeer('@playwright/test');
+export const {
+  _android, _baseTest, _electron, _utilityTest, defineConfig, devices, errors, expect,
+  firefox, mergeExpects, mergeTests, request, selectors, webkit,
+} = runner;
 export const chromium = withBloodwright(testChromium);
 
 // Launches through the runner's own `playwright` so tracing, screenshots, and `use` options keep applying.

@@ -35,7 +35,7 @@ Install a CDP-compatible browser. With Chrome or Chromium on your PATH, `engine:
 **JavaScript / TypeScript**
 
 ```sh
-npm install bloodwright-core
+npm install bloodwright-core playwright
 ```
 
 ```ts
@@ -44,6 +44,8 @@ const browser = await chromium.launch({ engine: 'chromium' });
 // Run your Playwright code here.
 await browser.close();
 ```
+
+For direct CDP, the `bloodwright` CLI, or the MCP server, install `bloodwright-core` alone. Without Playwright, the CLI and MCP accept snapshot refs and CSS selectors; Playwright-specific selectors require the optional `playwright` peer.
 
 ### Python
 

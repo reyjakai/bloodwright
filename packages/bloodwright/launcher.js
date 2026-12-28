@@ -4,6 +4,7 @@ import { access, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { loadPeer } from './playwright-peer.js';
 
 const windows = process.platform === 'win32';
 const bloodNames = ['blood-browser'];
@@ -69,7 +70,7 @@ const channels = Object.fromEntries([
 async function findChannel(channel, env) {
   let candidates;
   if (channel === 'chromium') {
-    const { chromium } = await import('playwright');
+    const { chromium } = loadPeer('playwright');
     candidates = [chromium.executablePath()];
   } else {
     if (!Object.hasOwn(channels, channel)) throw new Error('Unknown browser channel: ' + channel);

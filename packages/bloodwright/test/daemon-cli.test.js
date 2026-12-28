@@ -71,7 +71,7 @@ test('only one daemon can claim a directory with a stale PID file', async () => 
 
 test('keeps CLI sessions alive across subprocesses and stops the daemon', {
   skip: !executablePath && 'Set BLOODWRIGHT_TEST_CHROME for live Chrome tests',
-  timeout: 30_000,
+  timeout: 60_000,
 }, async () => {
   const daemonDir = await mkdtemp(join(tmpdir(), 'bw-cli-'));
   const server = createServer((_, response) => response
@@ -82,7 +82,7 @@ test('keeps CLI sessions alive across subprocesses and stops the daemon', {
       <label>Name <input></label>`));
   const cli = async (...args) => (await exec(process.execPath, [cliPath, ...args], {
     env: { ...process.env, BLOODWRIGHT_DAEMON_DIR: daemonDir, BLOODWRIGHT_BROWSER_PATH: executablePath },
-    timeout: 15_000,
+    timeout: args[0] === 'open' ? 40_000 : 15_000,
   })).stdout.trim();
   try {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));

@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium } from './index.js';
+import { launchDirectSession } from './direct-session.js';
+import { withBloodwright } from './launch.js';
 import { operationTimeout } from './launcher.js';
+import { loadPeer } from './playwright-peer.js';
 import { diffSnapshots, formatAriaTree, parseRef } from './snapshot.js';
 
 const selectionOptions = ['engine', 'executablePath', 'cdpUrl', 'headless'];
 
 async function pageInfo(page, tabIndex) {
-  return { url: page.url(), title: await page.title(), tabIndex };
+  const title = await page.title();
+  return { url: page.url(), title, tabIndex };
 }
 
 class BrowserSession {
@@ -92,7 +95,10 @@ export class SessionManager {
     }
     if (queue.closed) throw new Error('Session closed: ' + session);
 
-    const browser = await chromium.launch(options);
+    const playwright = loadPeer('playwright', { optional: true });
+    const browser = playwright
+      ? await withBloodwright(playwright.chromium).launch(options)
+      : await launchDirectSession(options);
     try {
       if (queue.closed) throw new Error('Session closed: ' + session);
       const context = await browser.newContext();
@@ -154,6 +160,7 @@ export class SessionManager {
       if (!ref) return operation(page.locator(target), false);
       const entry = session.state(page).refs.get(ref);
       if (!entry) throw new Error('Unknown ref: ' + ref + '; take a snapshot first');
+      if (page.withRef) return page.withRef(entry.backendDOMNodeId, operation);
       const cdp = await session.cdp(page);
       const slot = 'bloodwright:' + randomUUID();
       let handle;

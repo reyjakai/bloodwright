@@ -67,6 +67,8 @@
     "index.d.ts",
     "direct.js",
     "direct.d.ts",
+    "direct-session.js",
+    "playwright-peer.js",
     "test.js",
     "test.d.ts",
     "launch.js",
@@ -89,20 +91,22 @@
     "test": "node --test --test-concurrency=1 test/*.test.js",
     "typecheck": "tsc --strict --noEmit --module nodenext typecheck.mts"
   },
-  "dependencies": {
-    "playwright": "^1.66.1"
-  },
   "peerDependencies": {
-    "@playwright/test": "^1.66.1"
+    "@playwright/test": "^1.66.1",
+    "playwright": "^1.66.1"
   },
   "peerDependenciesMeta": {
     "@playwright/test": {
+      "optional": true
+    },
+    "playwright": {
       "optional": true
     }
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",
     "@types/node": "^22.0.0",
+    "playwright": "^1.66.1",
     "typescript": "~5.9.3"
   }
 }

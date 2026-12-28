@@ -22,7 +22,8 @@ const help = `Usage: bloodwright [global options] <command>
   daemon start | stop | status
   mcp [--engine auto|blood|chromium] [--headed] [--cdp-url <url>]
 
-Targets can be snapshot refs (@e1 or e1) or Playwright selectors. Tab indexes are zero-based.
+Targets can be snapshot refs (@e1 or e1) or CSS selectors.
+Playwright-specific selectors require the optional playwright package. Tab indexes are zero-based.
 Global options: --session, -s <name>  --json  --timeout <ms>  --daemon-dir <dir>
                 --help, -h            --version, -v`;
 

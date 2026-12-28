@@ -15,7 +15,7 @@ If you don't need Playwright APIs, jump to [Raw CDP without Playwright](#raw-cdp
 Install the JavaScript / TypeScript package from npm (Node.js 22.4+):
 
 ```sh
-npm install bloodwright-core
+npm install bloodwright-core playwright
 ```
 
 Install [`bloodwright` from PyPI](https://pypi.org/project/bloodwright/) (Python 3.10+). For the Playwright adapter, install the `playwright` extra:

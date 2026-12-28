@@ -8,9 +8,13 @@ Browser-agnostic, low-resource Playwright drop-in for Chrome, Chromium, Edge, Br
 
 Requires Node.js 22.4+ and an installed CDP-compatible browser.
 
+For the Playwright drop-in adapter:
+
 ```sh
-npm install bloodwright-core
+npm install bloodwright-core playwright
 ```
+
+For `bloodwright-core/direct`, the `bloodwright` CLI, or `bloodwright mcp`, run `npm install bloodwright-core`. Playwright is an optional peer: CLI and MCP use direct CDP when it is absent and accept snapshot refs (such as `@e1`) and CSS selectors. Install `playwright` for Playwright-specific selectors.
 
 ## Use
 
