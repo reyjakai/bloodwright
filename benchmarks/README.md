@@ -95,3 +95,27 @@ action responses, including any automatic page updates it returns.
 
 Three runs are descriptive, not enough to establish a general performance
 ranking. Results are specific to the fixtures, host, and tool versions.
+
+## Real Playwright Test suites
+
+`suite.mjs` times a whole test suite under several configurations, so you can check
+a speed or memory claim on your own app. Each configuration is a shell command; runs
+alternate the order (A B C, then C B A) and each run's process group is stopped
+before the next, so leftover dev servers can't leak into it. It reports elapsed
+time, peak PSS of the browser processes the command started, and Playwright's
+passed/failed/flaky counts plus `Test timeout of …ms exceeded` errors.
+
+```sh
+node benchmarks/suite.mjs --runs 5 --cwd /path/to/app \
+  --config 'playwright=npx playwright test' \
+  --config 'bloodwright-chromium=cd ../app-bloodwright && npx playwright test' \
+  --json suite.json --markdown suite.md --logs suite-logs
+```
+
+For the Bloodwright configurations, use a second checkout of the app with
+`@playwright/test` imports swapped for `bloodwright-core/test`, and pass
+`bloodwright: { engine: 'chromium' }` (or `executablePath`) in `use` so auto-detect
+can't pick Blood Browser. A test that times out is still counted once as failed, so
+compare elapsed time only when both configurations pass the same tests. Record the
+app commit, Node, browser builds and paths, `bloodwright-core` version, worker
+count, CPU count and RAM with the results.

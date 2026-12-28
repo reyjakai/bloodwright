@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from ._compat import hide_default_context, playwright_api
-from .launcher import BrowserProcess, Engine, launch_browser, opens_page
+from .launcher import BrowserProcess, Engine, discover_browser, launch_browser, opens_page, pipe_launch_options
 
 if TYPE_CHECKING:
     from playwright.sync_api import Browser, Playwright
@@ -23,6 +23,7 @@ class _PlaywrightContext:
     def __enter__(self) -> "Playwright":
         playwright = self._manager.__enter__()
         connect = playwright.chromium.connect_over_cdp
+        native = playwright.chromium.launch
 
         def release(local: BrowserProcess) -> None:
             try:
@@ -47,6 +48,12 @@ class _PlaywrightContext:
         ) -> "Browser":
             if cdp_url is not None:
                 return connect(cdp_url, timeout=timeout, slow_mo=slow_mo, headers=headers)
+            executable_path, engine = discover_browser(engine=engine, executable_path=executable_path, env=env)
+            # A page opened by `args` lives in the default context, which only CDP attachment exposes.
+            if engine == "chromium" and not opens_page(args):
+                return native(**pipe_launch_options(
+                    executable_path, headless=headless, args=args, low_memory=low_memory, autoplay=autoplay,
+                    mute_audio=mute_audio, env=env, timeout=timeout, slow_mo=slow_mo))
             local = launch_browser(engine=engine, executable_path=executable_path, headless=headless,
                                    args=args, low_memory=low_memory, autoplay=autoplay,
                                    mute_audio=mute_audio, env=env, timeout=timeout)

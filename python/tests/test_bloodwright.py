@@ -16,11 +16,20 @@ from unittest.mock import Mock, patch
 from bloodwright import CDPClient, CDPError, connect_direct, launch_direct
 from bloodwright.async_api import async_playwright
 from bloodwright.cdp import _WebSocket, _websocket_url
-from bloodwright.launcher import _spawn, _stderr_endpoint, discover_browser, launch_args, launch_browser
+from bloodwright.launcher import (
+    _spawn, _stderr_endpoint, discover_browser, launch_args, launch_browser, pipe_launch_options,
+)
 from bloodwright.sync_api import sync_playwright
 
 
 CHROME = os.environ.get("BLOODWRIGHT_TEST_CHROME")
+PLAYWRIGHT_DISABLED = (
+    "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,"
+    "HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,"
+    "ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,"
+    "NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch,TcpPortRandomizationWin,msForceBrowserSignIn,"
+    "msEdgeUpdateLaunchServicesPreferredVersion"
+)
 CHROME_OPTIONS = {"engine": "chromium", "executable_path": CHROME, "timeout": 10_000}
 CLIP = Path(__file__).resolve().parents[2] / "packages/bloodwright/test/fixtures/clip.webm"
 
@@ -106,10 +115,11 @@ class LauncherTests(unittest.TestCase):
                             args=["--enable-features=Caller,WebUIOmniboxPopup", "--disable-features=Translate"])
         [enabled] = switches(flags, "enable")
         self.assertRegex(enabled, r"CDPScreenshotNewSurface.*Caller,WebUIOmniboxPopup$")
-        self.assertEqual(switches(flags, "disable"), ["--disable-features=WebUIOmniboxAimPopup,Translate"])
+        self.assertEqual(switches(flags, "disable"), [PLAYWRIGHT_DISABLED + ",WebUIOmniboxAimPopup,Translate"])
         stock = launch_args("chromium", "/tmp/profile", low_memory=False)
-        self.assertEqual(switches(stock, "enable"), ["--enable-features=CDPScreenshotNewSurface"])
-        self.assertEqual(switches(stock, "disable"), [])
+        self.assertEqual(switches(stock, "enable"),
+                         ["--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies"])
+        self.assertEqual(switches(stock, "disable"), [PLAYWRIGHT_DISABLED])
 
     def test_features_match_by_name_with_trials_or_parameters(self):
         flags = launch_args("chromium", "/tmp/profile", args=[
@@ -119,10 +129,33 @@ class LauncherTests(unittest.TestCase):
         ])
         network = "NetworkServiceInProcess2," if sys.platform.startswith("linux") else ""
         self.assertEqual([flag for flag in flags if "-features=" in flag], [
-            f"--enable-features=CDPScreenshotNewSurface<Trial,{network}WebUIOmniboxPopup:param/val,"
+            f"--enable-features=CDPScreenshotNewSurface<Trial,SkipListAccountsWithoutGaiaCookies,{network}"
+            "WebUIOmniboxPopup:param/val,"
             "Caller<Study.Group:a/2",
-            "--disable-features=WebUIOmniboxAimPopup,Translate",
+            PLAYWRIGHT_DISABLED + ",WebUIOmniboxAimPopup,Translate",
         ])
+
+    def test_pipe_launch_leaves_transport_profile_and_headless_to_playwright(self):
+        options = pipe_launch_options("/usr/bin/chrome", env={"A": "1"}, timeout=5000)
+        self.assertFalse([flag for flag in options["args"]
+                          if flag.startswith(("--remote-debugging", "--user-data-dir", "--headless"))])
+        self.assertIn("--disable-renderer-backgrounding", options["args"])
+        self.assertEqual(options["ignore_default_args"], ["--mute-audio"])
+        self.assertEqual(pipe_launch_options("/usr/bin/chrome", mute_audio=True)["ignore_default_args"], [])
+        self.assertEqual(pipe_launch_options("/usr/bin/chrome", mute_audio=True, low_memory=False)["ignore_default_args"],
+                         ["--disable-back-forward-cache"])
+        self.assertTrue(options["chromium_sandbox"])
+        self.assertEqual((options["env"]["A"], options["timeout"]), ("1", 5000))
+
+    def test_playwright_automation_switches(self):
+        headless = launch_args("chromium", "/tmp/profile")
+        for flag in ("--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+                     "--disable-backgrounding-occluded-windows", "--hide-scrollbars"):
+            self.assertIn(flag, headless)
+        headed = launch_args("chromium", "/tmp/profile", headless=False, low_memory=False)
+        self.assertIn("--disable-renderer-backgrounding", headed)
+        self.assertNotIn("--hide-scrollbars", headed)
+        self.assertNotIn("--disable-renderer-backgrounding", launch_args("blood", "/tmp/profile"))
 
     def test_startup_failure(self):
         with self.assertRaisesRegex(RuntimeError, "exited .* before"):

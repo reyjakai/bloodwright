@@ -35,6 +35,29 @@ _LOW_MEMORY = (
     # Saves a process. Linux only: elsewhere the separate network service is what gets sandboxed.
     *(("--enable-features=NetworkServiceInProcess2",) if sys.platform.startswith("linux") else ()),
 )
+# Playwright's own Chromium switches (playwright-core chromiumSwitches.ts), so tests that pass
+# under stock Playwright see the same timers, focus, paint, and input behavior here.
+_AUTOMATION = (
+    "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding", "--disable-ipc-flooding-protection", "--disable-hang-monitor",
+    "--disable-breakpad", "--disable-default-apps", "--disable-extensions", "--disable-popup-blocking",
+    "--disable-prompt-on-repost", "--disable-search-engine-choice-screen", "--disable-infobars",
+    "--allow-pre-commit-input", "--force-color-profile=srgb", "--metrics-recording-only",
+    "--password-store=basic", "--use-mock-keychain", "--no-service-autorun",
+    "--disable-features=" + ",".join((
+        "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "HttpsUpgrades",
+        "HttpsFirstBalancedModeAutoEnable", "LensOverlay", "MediaRouter", "PaintHolding",
+        "SuppressFullscreenFromUnfocusedView", "ThirdPartyStoragePartitioning",
+        "AvoidCorsURLLoaderRestartOnRedirect", "OptimizationHints", "NetworkTimeServiceQuerying",
+        "AimEnabled", "PreconnectToSearch", "TcpPortRandomizationWin", "msForceBrowserSignIn",
+        "msEdgeUpdateLaunchServicesPreferredVersion",
+    )),
+)
+# Playwright's headless extras: no overlay scrollbars, and a mouse-like hover/pointer.
+_HEADLESS = (
+    "--hide-scrollbars",
+    "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+)
 _FEATURE_SWITCH = re.compile(r"--(?:enable|disable)-features=")
 _MANAGED = {
     "--remote-debugging-port", "--remote-debugging-address", "--remote-debugging-pipe",
@@ -142,10 +165,10 @@ def launch_args(
             raise ValueError("Browser arguments must not override managed CDP, profile, or headless flags")
     flags = ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", f"--user-data-dir={profile}"]
     if engine == "chromium":
-        defaults = ["--headless=new"] if headless else []
+        defaults = ["--headless=new", *_HEADLESS] if headless else []
         defaults.extend((
-            "--no-first-run", "--no-default-browser-check",
-            "--disable-dev-shm-usage", "--enable-features=CDPScreenshotNewSurface",
+            "--no-first-run", "--no-default-browser-check", *_AUTOMATION,
+            "--disable-dev-shm-usage", "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
         ))
         if not opens_page(args):
             defaults.append("--no-startup-window")
@@ -157,6 +180,44 @@ def launch_args(
             flags.append("--mute-audio")
         return [*flags, *_merge_features(defaults, args)]
     return [*flags, *args, "about:blank"]
+
+
+# Flags Playwright's own launch sets: the pipe transport, profile, headless mode, and startup window.
+_PIPE_MANAGED = re.compile(r"--(?:remote-debugging-(?:address|port)|user-data-dir|headless|no-startup-window)(?:=|$)")
+
+
+def pipe_launch_options(
+    executable_path: str,
+    *,
+    headless: bool = True,
+    args: Sequence[str] | None = None,
+    low_memory: bool = True,
+    autoplay: bool = False,
+    mute_audio: bool = False,
+    env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+    slow_mo: float | None = None,
+) -> dict:
+    """Playwright launch options with Bloodwright's flags.
+
+    Playwright's own launch talks CDP over a pipe. Attaching over a WebSocket made Chromium page loads
+    with hundreds of ES modules ~1.5x slower.
+    """
+    flags = launch_args("chromium", "", headless=headless, args=args, low_memory=low_memory,
+                        autoplay=autoplay, mute_audio=mute_audio)
+    return {
+        "executable_path": executable_path,
+        "headless": headless,
+        "args": [flag for flag in flags if not _PIPE_MANAGED.match(flag)],
+        # Playwright mutes headless audio and disables the back/forward cache, which Bloodwright leaves
+        # to `mute_audio` and `low_memory`.
+        "ignore_default_args": ([] if mute_audio else ["--mute-audio"])
+        + ([] if low_memory else ["--disable-back-forward-cache"]),
+        "chromium_sandbox": True,
+        "env": {**os.environ, **(env or {})},
+        "timeout": timeout,
+        "slow_mo": slow_mo,
+    }
 
 
 def timeout_seconds(timeout: float | None) -> float | None:

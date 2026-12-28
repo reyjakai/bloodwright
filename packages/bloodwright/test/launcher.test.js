@@ -73,6 +73,12 @@ test('builds isolated launch flags with opt-out memory flags and rejects conflic
   }
 });
 
+const playwrightDisabled = '--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,'
+  + 'HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,'
+  + 'SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,'
+  + 'OptimizationHints,NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch,TcpPortRandomizationWin,'
+  + 'msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion';
+
 test('passes each Chromium feature switch once, with caller features taking part', () => {
   const switches = (flags, kind) => flags.filter(flag => flag.startsWith('--' + kind + '-features='));
   const flags = launchArgs('chromium', '/tmp/profile', {
@@ -82,11 +88,11 @@ test('passes each Chromium feature switch once, with caller features taking part
   const [disabled, ...extraDisabled] = switches(flags, 'disable');
   assert.deepEqual([extraEnabled, extraDisabled], [[], []]);
   assert.match(enabled, /CDPScreenshotNewSurface.*Caller,WebUIOmniboxPopup$/);
-  assert.equal(disabled, '--disable-features=WebUIOmniboxAimPopup,Translate');
+  assert.match(disabled, /^--disable-features=\w.*PaintHolding,.*,WebUIOmniboxAimPopup,Translate$/);
 
   const stock = launchArgs('chromium', '/tmp/profile', { lowMemory: false });
-  assert.deepEqual(switches(stock, 'enable'), ['--enable-features=CDPScreenshotNewSurface']);
-  assert.deepEqual(switches(stock, 'disable'), []);
+  assert.deepEqual(switches(stock, 'enable'), ['--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies']);
+  assert.deepEqual(switches(stock, 'disable'), [playwrightDisabled]);
   assert.ok(!stock.includes('--disable-back-forward-cache'));
   assert.deepEqual(switches(launchArgs('blood', '/tmp/profile'), 'disable'), []);
 });
@@ -100,11 +106,27 @@ test('matches Chromium features by name when they carry trials or parameters', (
     ],
   });
   assert.deepEqual(flags.filter(flag => /^--(?:enable|disable)-features=/.test(flag)), [
-    '--enable-features=CDPScreenshotNewSurface<Trial,'
+    '--enable-features=CDPScreenshotNewSurface<Trial,SkipListAccountsWithoutGaiaCookies,'
       + (process.platform === 'linux' ? 'NetworkServiceInProcess2,' : '')
       + 'WebUIOmniboxPopup:param/val,Caller<Study.Group:a/2',
-    '--disable-features=WebUIOmniboxAimPopup,Translate',
+    playwrightDisabled + ',WebUIOmniboxAimPopup,Translate',
   ]);
+});
+
+test('passes Playwright automation switches so pages are not throttled or backgrounded', () => {
+  const headless = launchArgs('chromium', '/tmp/profile');
+  for (const flag of [
+    '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
+    '--disable-backgrounding-occluded-windows', '--hide-scrollbars',
+    '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
+  ]) assert.ok(headless.includes(flag), flag);
+  const headed = launchArgs('chromium', '/tmp/profile', { headless: false, lowMemory: false });
+  assert.ok(headed.includes('--disable-renderer-backgrounding'));
+  assert.ok(!headed.includes('--hide-scrollbars'));
+  assert.ok(!launchArgs('blood', '/tmp/profile').includes('--disable-renderer-backgrounding'));
+  const kept = launchArgs('chromium', '/tmp/profile', { ignoreDefaultArgs: ['--hide-scrollbars'] });
+  assert.ok(!kept.includes('--hide-scrollbars') && kept.includes('--disable-renderer-backgrounding'));
+  assert.ok(!launchArgs('chromium', '/tmp/profile', { ignoreDefaultArgs: true }).includes('--disable-renderer-backgrounding'));
 });
 
 test('reports invalid and unavailable direct endpoints', async (t) => {

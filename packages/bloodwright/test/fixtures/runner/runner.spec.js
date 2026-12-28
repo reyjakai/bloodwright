@@ -6,7 +6,7 @@ test('runs fixtures against a Bloodwright-launched browser', async ({ browser, p
   if (process.platform === 'linux') {
     const { readFile } = await import('node:fs/promises');
     const pid = processInfo.find(entry => entry.type === 'browser').id;
-    expect(await readFile('/proc/' + pid + '/cmdline', 'utf8')).toMatch(/--user-data-dir=[^\0]*bloodwright-[^]*--lang=en-US/);
+    expect(await readFile('/proc/' + pid + '/cmdline', 'utf8')).toMatch(/--disable-sync[^]*--lang=en-US/);
   }
   await page.goto('/');
   await expect(page.getByRole('heading')).toHaveText('Runner');

@@ -21,6 +21,29 @@ const chromiumLowMemoryFlags = [
   // Saves a process. Linux only: elsewhere the separate network service is what gets sandboxed.
   ...(process.platform === 'linux' ? ['--enable-features=NetworkServiceInProcess2'] : []),
 ];
+// Playwright's own Chromium switches (playwright-core chromiumSwitches.ts), so tests that pass
+// under `@playwright/test` see the same timers, focus, paint, and input behavior here.
+const chromiumAutomationFlags = [
+  '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
+  '--disable-renderer-backgrounding', '--disable-ipc-flooding-protection', '--disable-hang-monitor',
+  '--disable-breakpad', '--disable-default-apps', '--disable-extensions', '--disable-popup-blocking',
+  '--disable-prompt-on-repost', '--disable-search-engine-choice-screen', '--disable-infobars',
+  '--allow-pre-commit-input', '--force-color-profile=srgb', '--metrics-recording-only',
+  '--password-store=basic', '--use-mock-keychain', '--no-service-autorun',
+  '--disable-features=' + [
+    'AvoidUnnecessaryBeforeUnloadCheckSync', 'DestroyProfileOnBrowserClose', 'HttpsUpgrades',
+    'HttpsFirstBalancedModeAutoEnable', 'LensOverlay', 'MediaRouter', 'PaintHolding',
+    'SuppressFullscreenFromUnfocusedView', 'ThirdPartyStoragePartitioning',
+    'AvoidCorsURLLoaderRestartOnRedirect', 'OptimizationHints', 'NetworkTimeServiceQuerying',
+    'AimEnabled', 'PreconnectToSearch', 'TcpPortRandomizationWin', 'msForceBrowserSignIn',
+    'msEdgeUpdateLaunchServicesPreferredVersion',
+  ].join(','),
+];
+// Playwright's headless extras: no overlay scrollbars, and a mouse-like hover/pointer.
+const chromiumHeadlessFlags = [
+  '--hide-scrollbars',
+  '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
+];
 const featureSwitch = /^--(?:enable|disable)-features=/;
 const managedFlags = new Set([
   '--remote-debugging-port', '--remote-debugging-address', '--remote-debugging-pipe',
@@ -131,7 +154,7 @@ function mediaArgs(autoplay, muteAudio) {
   ];
 }
 
-function opensPage(args = []) {
+export function opensPage(args = []) {
   return args.some((arg) => {
     const value = arg.trim();
     return /^--?app=/.test(value) || (value !== '' && !value.startsWith('-') && !(windows && value.startsWith('/')));
@@ -183,10 +206,11 @@ export function launchArgs(engine, profile, {
     ...(proxy ? proxyArgs(proxy) : []),
     ...(engine === 'chromium' ? mediaArgs(autoplay, muteAudio) : []),
     ...(engine !== 'chromium' ? [...args, ...defaults(['about:blank'])] : mergeFeatures(defaults([
-      ...(headless ? ['--headless=new'] : []),
+      ...(headless ? ['--headless=new', ...chromiumHeadlessFlags] : []),
       '--no-first-run', '--no-default-browser-check',
+      ...chromiumAutomationFlags,
       ...(opensPage(args) ? [] : ['--no-startup-window']),
-      '--disable-dev-shm-usage', '--enable-features=CDPScreenshotNewSurface',
+      '--disable-dev-shm-usage', '--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies',
       ...(lowMemory ? chromiumLowMemoryFlags : []),
     ]), args)),
   ];

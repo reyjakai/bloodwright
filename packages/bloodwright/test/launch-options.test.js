@@ -141,3 +141,18 @@ test('keeps the default context when attaching over cdpUrl', chromeTest, async (
   t.after(() => browser.close());
   assert.equal(browser.contexts().length, 1);
 });
+
+test('local Chromium launches through Playwright over a pipe with Bloodwright flags', async () => {
+  const { launch } = await import('../launch.js');
+  const options = await launch({ launch: async (options) => options }, {
+    executablePath: process.execPath, engine: 'chromium', ignoreDefaultArgs: ['--disable-sync'], env: { A: '1' },
+  });
+  assert.equal(options.executablePath, process.execPath);
+  assert.deepEqual(options.args.filter(flag => /^--(?:remote-debugging|user-data-dir|headless|no-startup-window)/.test(flag)), []);
+  assert.ok(options.args.includes('--disable-renderer-backgrounding') && !options.args.includes('--disable-sync'));
+  assert.deepEqual(options.ignoreDefaultArgs, ['--disable-sync', '--mute-audio']);
+  assert.equal(options.chromiumSandbox, true);
+  assert.equal(options.env.A, '1');
+  const full = await launch({ launch: async (options) => options }, { executablePath: process.execPath, engine: 'chromium', lowMemory: false });
+  assert.ok(full.ignoreDefaultArgs.includes('--disable-back-forward-cache'));
+});
