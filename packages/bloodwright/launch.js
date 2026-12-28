@@ -4,7 +4,7 @@ import { launchBrowser } from './launcher.js';
 
 const supportedOptions = new Set([
   'engine', 'executablePath', 'channel', 'cdpUrl', 'headless', 'args', 'ignoreDefaultArgs', 'chromiumSandbox',
-  'lowMemory', 'env', 'timeout', 'slowMo', 'headers', 'proxy', 'downloadsPath',
+  'lowMemory', 'autoplay', 'muteAudio', 'env', 'timeout', 'slowMo', 'headers', 'proxy', 'downloadsPath',
 ]);
 
 // Chromium only takes proxy credentials per context, never from the command line.

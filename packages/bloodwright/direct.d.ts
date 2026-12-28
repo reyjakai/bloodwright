@@ -19,6 +19,10 @@ export interface LaunchOptions extends ConnectOptions {
   /** `false` adds --no-sandbox; the sandbox is on by default. */
   chromiumSandbox?: boolean;
   lowMemory?: boolean;
+  /** Let audio and video play without a user gesture. Chromium only; ignored with `cdpUrl`. */
+  autoplay?: boolean;
+  /** Silence the audio output; media still plays. Chromium only; ignored with `cdpUrl`. */
+  muteAudio?: boolean;
   env?: Record<string, string>;
 }
 

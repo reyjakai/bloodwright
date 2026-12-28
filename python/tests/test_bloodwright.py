@@ -22,6 +22,7 @@ from bloodwright.sync_api import sync_playwright
 
 CHROME = os.environ.get("BLOODWRIGHT_TEST_CHROME")
 CHROME_OPTIONS = {"engine": "chromium", "executable_path": CHROME, "timeout": 10_000}
+CLIP = Path(__file__).resolve().parents[2] / "packages/bloodwright/test/fixtures/clip.webm"
 
 
 def profile_argument(pid):
@@ -90,6 +91,12 @@ class LauncherTests(unittest.TestCase):
         for flag in ("-user-data-dir", " /HEADLESS ", "--remote-allow-origins"):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "override"):
                 launch_args("chromium", "/tmp/profile", args=[flag])
+
+    def test_media_flags_are_opt_in(self):
+        flags = {"--autoplay-policy=no-user-gesture-required", "--mute-audio"}
+        self.assertFalse(flags & set(launch_args("chromium", "/tmp/profile")))
+        self.assertTrue(flags <= set(launch_args("chromium", "/tmp/profile", autoplay=True, mute_audio=True)))
+        self.assertFalse(flags & set(launch_args("blood", "/tmp/profile", autoplay=True, mute_audio=True)))
 
     def test_feature_switches_are_passed_once(self):
         def switches(flags, kind):
@@ -397,6 +404,46 @@ class ChromeTests(BrowserProcessChecks, unittest.TestCase):
                 await browser.close()
 
         asyncio.run(exercise())
+
+    def test_autoplay_plays_html5_audio_and_video(self):
+        # The page starts playback itself: Playwright's `evaluate` would count as a user gesture.
+        html = f"""<video src="data:video/webm;base64,{base64.b64encode(CLIP.read_bytes()).decode()}"></video><script>
+            const video = document.querySelector('video');
+            video.onended = () => document.title = [
+              video.currentTime > 0.9, video.webkitAudioDecodedByteCount > 0,
+              video.getVideoPlaybackQuality().totalVideoFrames > 0].join();
+            video.play().catch(error => document.title = error.name);
+        </script>"""
+        url = "data:text/html;base64," + base64.b64encode(html.encode()).decode()
+
+        def title(browser):
+            page = browser.new_page()
+            page.goto(url)
+            page.wait_for_function("document.title")
+            return page.title()
+
+        async def async_title():
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(**CHROME_OPTIONS, autoplay=True, mute_audio=True)
+                page = await browser.new_page()
+                await page.goto(url)
+                await page.wait_for_function("document.title")
+                return await page.title()
+
+        with sync_playwright() as playwright:
+            for options, expected in (({}, "NotAllowedError"), ({"autoplay": True}, "true,true,true")):
+                with self.subTest(options=options):
+                    browser = playwright.chromium.launch(**CHROME_OPTIONS, **options)
+                    self.assertEqual(title(browser), expected)
+                    browser.close()
+        self.assertEqual(asyncio.run(async_title()), "true,true,true")
+
+    @unittest.skipUnless(sys.platform == "linux", "Requires Linux /proc")
+    def test_direct_launch_applies_media_flags(self):
+        with launch_direct(**CHROME_OPTIONS, autoplay=True, mute_audio=True) as cdp:
+            arguments = Path(f"/proc/{cdp.pid}/cmdline").read_bytes().decode().split("\x00")
+            self.assertIn("--autoplay-policy=no-user-gesture-required", arguments)
+            self.assertIn("--mute-audio", arguments)
 
     def test_sync_close_stops_owned_browser(self):
         from bloodwright.sync_api import Error

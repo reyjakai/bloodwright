@@ -27,13 +27,17 @@ Omit `engine` to auto-detect a browser (Blood Browser first, then Chrome, Chromi
 
 ### Launch options
 
-`chromium.launch` also accepts these Playwright options; others throw.
+`chromium.launch` also accepts these options; others throw.
 
 - `channel`: run an installed `chrome`, `msedge` (and their `-beta`, `-dev`, `-canary` builds), or `chromium` (from `npx playwright install chromium`). `executablePath` takes precedence.
 - `chromiumSandbox`: `false` adds `--no-sandbox`. Unlike Playwright, the sandbox is on by default.
 - `ignoreDefaultArgs`: `true` or a list of flags to drop from Bloodwright's defaults. The CDP and profile flags it needs are always kept.
 - `proxy`: `{ server, bypass, username, password }`. Credentials apply to contexts created with `browser.newContext` or `browser.newPage`, not the browser's default context.
 - `downloadsPath`: directory for downloaded files. Playwright also keeps its temporary artifacts there.
+- `autoplay`: `true` lets audio and video play without a user gesture.
+- `muteAudio`: `true` silences audio output; media still plays.
+
+`autoplay` and `muteAudio` are Bloodwright options for Chromium-family launches. See [audio and video](https://github.com/raihankhan-rk/bloodwright/blob/main/docs/MIGRATION.md#audio-and-video).
 
 ## Playwright Test
 

@@ -59,6 +59,8 @@ class _PlaywrightContext:
             headless: bool = True,
             args: Sequence[str] | None = None,
             low_memory: bool = True,
+            autoplay: bool = False,
+            mute_audio: bool = False,
             env: Mapping[str, str] | None = None,
             timeout: float | None = None,
             slow_mo: float | None = None,
@@ -67,7 +69,8 @@ class _PlaywrightContext:
             if cdp_url is not None:
                 return await connect(cdp_url, timeout=timeout, slow_mo=slow_mo, headers=headers)
             local = await _start_browser(engine=engine, executable_path=executable_path, headless=headless,
-                                         args=args, low_memory=low_memory, env=env, timeout=timeout)
+                                         args=args, low_memory=low_memory, autoplay=autoplay,
+                                         mute_audio=mute_audio, env=env, timeout=timeout)
             self._browsers.add(local)
             try:
                 browser = await connect(local.endpoint, timeout=timeout, slow_mo=slow_mo, headers=headers)

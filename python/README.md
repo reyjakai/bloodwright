@@ -30,6 +30,16 @@ with sync_playwright() as p:
     browser.close()
 ```
 
+## Audio and video
+
+Chrome blocks unmuted autoplay until the user interacts with the page. Pass `autoplay=True` to test media without that gesture, and `mute_audio=True` to silence output:
+
+```python
+browser = p.chromium.launch(engine="chromium", autoplay=True, mute_audio=True)
+```
+
+See [audio and video](https://github.com/raihankhan-rk/bloodwright/blob/main/docs/MIGRATION.md#audio-and-video) for codec and browser limits.
+
 ## Direct CDP quickstart
 
 For raw CDP without Playwright, install the base package:

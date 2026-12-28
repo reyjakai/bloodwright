@@ -130,6 +130,8 @@ def launch_args(
     headless: bool = True,
     args: Sequence[str] | None = None,
     low_memory: bool = True,
+    autoplay: bool = False,
+    mute_audio: bool = False,
 ) -> list[str]:
     if engine == "blood" and not headless:
         raise ValueError("Blood Browser only supports headless launch")
@@ -149,6 +151,10 @@ def launch_args(
             defaults.append("--no-startup-window")
         if low_memory:
             defaults.extend(_LOW_MEMORY)
+        if autoplay:
+            flags.append("--autoplay-policy=no-user-gesture-required")
+        if mute_audio:
+            flags.append("--mute-audio")
         return [*flags, *_merge_features(defaults, args)]
     return [*flags, *args, "about:blank"]
 
@@ -342,6 +348,8 @@ def launch_browser(
     headless: bool = True,
     args: Sequence[str] | None = None,
     low_memory: bool = True,
+    autoplay: bool = False,
+    mute_audio: bool = False,
     env: Mapping[str, str] | None = None,
     timeout: float | None = None,
     _cancel: Event | None = None,
@@ -351,7 +359,8 @@ def launch_browser(
     profile = tempfile.TemporaryDirectory(prefix="bloodwright-")
     start_new_session = os.name == "posix"
     try:
-        flags = launch_args(kind, profile.name, headless=headless, args=args, low_memory=low_memory)
+        flags = launch_args(kind, profile.name, headless=headless, args=args, low_memory=low_memory,
+                            autoplay=autoplay, mute_audio=mute_audio)
         process, pipe = _spawn(
             [executable, *flags], kind == "chromium", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, env={**os.environ, **(env or {})}, start_new_session=start_new_session,

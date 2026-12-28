@@ -80,6 +80,8 @@ Java and .NET use the stock bindings: [attach](#attach-over-cdp) or [override th
 | `executablePath` / `executable_path` | Select a binary explicitly. You can also set `BLOODWRIGHT_BROWSER_PATH`. |
 | `cdpUrl` / `cdp_url` | Attach instead of launching. Closing the connection doesn't shut down the remote browser. |
 | `lowMemory` / `low_memory` | Local Chromium-family launches default to low-memory flags. Set `lowMemory: false` / `low_memory=False` to opt out. |
+| `autoplay` | `true` lets audio and video play without a user gesture. Off by default, as in stock Playwright. Chromium-family launches only. |
+| `muteAudio` / `mute_audio` | `true` silences audio output; media still plays. Chromium-family launches only. |
 
 Low-memory flags disable background networking, component updates, sync, built-in component extensions, Chromium's field-trial test config, the back/forward cache, and the preloaded omnibox popup. On Linux they also run the network service inside the browser process. Extensions loaded through `args` are unaffected. Your `--enable-features` and `--disable-features` values are merged with the defaults.
 
@@ -88,6 +90,20 @@ A browser Bloodwright launches uses a temporary profile and stops when closed. A
 Also as in stock Playwright, `browser.contexts()` (`browser.contexts` in Python) on a managed launch lists only the contexts you create. It includes the browser's default context when `args` opens a page or `ignoreDefaultArgs` removes `--no-startup-window`, and when you attach with `cdpUrl` or `connectOverCDP`.
 
 See [compatibility limits](#compatibility-limits) before migrating other launch options.
+
+## Audio and video
+
+Bloodwright doesn't mute Chrome. By default, Chrome's autoplay policy rejects unmuted `play()` calls and keeps an `AudioContext` suspended until the user interacts with the page. Launch with `autoplay` to test media without that gesture:
+
+```ts
+const browser = await chromium.launch({ engine: 'chromium', autoplay: true });
+```
+
+```python
+browser = p.chromium.launch(engine="chromium", autoplay=True)
+```
+
+Sound goes to the machine's audio output, also when headless; add `muteAudio` / `mute_audio` to silence it. Pass `headless: false` / `headless=False` to watch the page (this needs a display). Codec support depends on the browser build: open-source Chromium builds usually lack H.264 and AAC, which Google Chrome includes. These options don't apply to `cdpUrl`; start that browser with `--autoplay-policy=no-user-gesture-required` yourself. Blood Browser ignores them, and its media support depends on upstream.
 
 ## Attach over CDP
 
