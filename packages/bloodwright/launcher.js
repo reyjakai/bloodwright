@@ -7,6 +7,16 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { loadPeer } from './playwright-peer.js';
 
 const windows = process.platform === 'win32';
+const sensitiveEnv = /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|PRIVATE|COOKIE|SESSION_ID)(?:$|_)|^(?:AWS_|OPENAI_|ANTHROPIC_|GEMINI_|GITHUB_|PYPI_|DATABASE_URL$)/i;
+
+/** @param {NodeJS.ProcessEnv} overrides */
+export function browserEnvironment(overrides = {}) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !sensitiveEnv.test(name)));
+  if (!windows) return { ...env, ...overrides };
+  return Object.fromEntries([...Object.entries(env), ...Object.entries(overrides)]
+    .map(([name, value]) => [name.toUpperCase(), value]));
+}
+
 const bloodNames = ['blood-browser'];
 const chromiumNames = [
   'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser',
@@ -301,7 +311,7 @@ export async function launchBrowser(options = {}) {
     // Blood Browser's own `about:blank` does not count; only a page the caller asked for does.
     startupPage = pipe ? !flags.includes('--no-startup-window') : opensPage(options.args);
     child = spawn(browser.executablePath, pipe ? ['--remote-debugging-pipe', ...flags] : flags, {
-      env: { ...process.env, ...options.env },
+      env: browserEnvironment(options.env),
       stdio: ['ignore', 'ignore', 'pipe', ...(pipe ? ['pipe', 'pipe'] : [])],
       detached: !windows,
       windowsHide: true,

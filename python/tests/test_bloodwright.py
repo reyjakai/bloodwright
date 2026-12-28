@@ -57,6 +57,31 @@ class BrowserProcessChecks:
 
 
 class LauncherTests(unittest.TestCase):
+    def test_sanitizes_inherited_environment_for_both_launchers(self):
+        preserved = {
+            "DISPLAY": ":99", "LANG": "C.UTF-8", "PATH": "/bin", "HTTP_PROXY": "http://example.org",
+            "XDG_RUNTIME_DIR": "/tmp/runtime", "CHROME_LOG_FILE": "/tmp/chrome.log",
+        }
+        sensitive = {
+            name: "inherited-fixture" for name in (
+                "APP_TOKEN", "API_KEY", "APP_PASSWORD", "APP_PASSWD", "APP_AUTH", "APP_PRIVATE",
+                "APP_COOKIE", "APP_SESSION_ID", "GOOGLE_APPLICATION_CREDENTIALS", "AWS_REGION", "OPENAI_ORG",
+                "ANTHROPIC_MODEL", "GEMINI_MODEL", "GITHUB_ACTOR", "GH_TOKEN", "NPM_TOKEN",
+                "PYPI_USERNAME", "DATABASE_URL", "APP_SECRET",
+            )
+        }
+        overrides = {"APP_TOKEN": "explicit-fixture", "LANG": "C"}
+        expected = {**preserved, **overrides}
+        with patch.dict(os.environ, {**preserved, **sensitive}, clear=True):
+            self.assertEqual(pipe_launch_options("/fixture/chrome")["env"], preserved)
+            self.assertEqual(pipe_launch_options("/fixture/chrome", env=overrides)["env"], expected)
+            with patch("bloodwright.launcher.discover_browser", return_value=("/fixture/chrome", "chromium")), \
+                 patch("bloodwright.launcher._spawn", side_effect=OSError("fixture")) as spawn:
+                with self.assertRaisesRegex(OSError, "fixture"):
+                    launch_browser(env=overrides)
+                self.assertEqual(spawn.call_args.kwargs["env"], expected)
+            self.assertEqual(dict(os.environ), {**preserved, **sensitive})
+
     def test_discovery_priority_overrides_and_missing_binaries(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
             blood, chrome = (Path(directory) / name for name in ("blood-browser", "google-chrome"))

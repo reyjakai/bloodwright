@@ -1,13 +1,19 @@
-import { createInterface } from 'node:readline';
+import { lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import manifest from './package.json' with { type: 'json' };
 import { SessionManager } from './session.js';
 
 const protocolVersions = ['2024-11-05', '2025-03-26'];
-const string = { type: 'string' };
+const maxLineBytes = 1_048_576;
+const maxBatchSize = 32;
+const maxInFlight = 16;
+const string = { type: 'string', maxLength: 65_536 };
+const url = { ...string, maxLength: 8_192 };
+const path = { ...string, maxLength: 4_096 };
 const boolean = { type: 'boolean' };
 const index = { type: 'integer', minimum: 0, description: 'Zero-based tab index.' };
 const timeout = { type: 'integer', minimum: 0, maximum: 2_147_483_647, description: 'Milliseconds; 0 disables the timeout.' };
-const selector = { ...string, description: 'A snapshot ref such as @e1, or a Playwright selector.' };
+const selector = { ...string, maxLength: 8_192, description: 'A snapshot ref such as @e1, or a Playwright selector.' };
 
 function tool(name, method, description, properties = {}, required = []) {
   return {
@@ -17,7 +23,7 @@ function tool(name, method, description, properties = {}, required = []) {
       description,
       inputSchema: {
         type: 'object',
-        properties: { ...properties, session: { ...string, description: 'Named browser session.' } },
+        properties: { ...properties, session: { ...string, maxLength: 256, description: 'Named browser session.' } },
         ...(required.length ? { required } : {}),
         additionalProperties: false,
       },
@@ -27,9 +33,9 @@ function tool(name, method, description, properties = {}, required = []) {
 
 const tools = [
   tool('open', 'open', 'Open a URL in a new or existing browser session.', {
-    url: string,
+    url,
     engine: { ...string, enum: ['auto', 'blood', 'chromium'] },
-    executablePath: string, cdpUrl: string, headless: boolean, lowMemory: boolean, timeout,
+    executablePath: path, cdpUrl: url, headless: boolean, lowMemory: boolean, timeout,
   }, ['url']),
   tool('snapshot', 'snapshot', 'Read an ARIA snapshot. Use refs such as @e1 in later actions.', {
     diff: { ...boolean, description: 'Return only changes since the last snapshot of this tab.' },
@@ -43,9 +49,9 @@ const tools = [
   tool('select', 'select', 'Select an option by value.', { target: selector, value: string }, ['target', 'value']),
   tool('text', 'text', 'Read visible text from an element or the page.', { target: selector }),
   tool('eval', 'eval', 'Evaluate a JavaScript expression in the active page.', { expression: string }, ['expression']),
-  tool('screenshot', 'screenshot', 'Capture the active page as a PNG or save it to a path.', { path: string, fullPage: boolean }),
+  tool('screenshot', 'screenshot', 'Capture the active page as a PNG or save it to a path.', { path, fullPage: boolean }),
   tool('tabs', 'tabs', 'List tabs in a browser session.'),
-  tool('new_tab', 'newTab', 'Open and activate a new tab.', { url: string }),
+  tool('new_tab', 'newTab', 'Open and activate a new tab.', { url }),
   tool('switch_tab', 'switchTab', 'Activate a tab by its zero-based index.', { index }, ['index']),
   tool('close_tab', 'closeTab', 'Close a tab by index, or close the active tab.', { index }),
   tool('back', 'back', 'Navigate back in the active tab.'),
@@ -67,7 +73,50 @@ function matches(value, schema) {
   if (schema.type === 'integer') {
     return Number.isSafeInteger(value) && value >= schema.minimum && value <= (schema.maximum ?? Infinity);
   }
+  if (typeof value === 'string' && schema.maxLength !== undefined && value.length > schema.maxLength) return false;
   return typeof value === schema.type && (!schema.enum || schema.enum.includes(value));
+}
+
+function validateUrl(value, field, allowUnsafeUrls) {
+  const parsed = URL.parse(value);
+  if (!parsed) throw new Error('Invalid URL for tool argument: ' + field);
+  if (allowUnsafeUrls || parsed.protocol === 'http:' || parsed.protocol === 'https:') return;
+  const isCdp = field === 'cdpUrl';
+  if (isCdp ? parsed.protocol === 'ws:' || parsed.protocol === 'wss:' : parsed.href === 'about:blank') return;
+  const schemes = isCdp ? 'http:, https:, ws:, or wss:' : 'http:, https:, or about:blank';
+  throw new Error('URL scheme not allowed for ' + field + ': use ' + schemes);
+}
+
+function inside(root, path) {
+  const subpath = relative(root, path);
+  return subpath !== '..' && !subpath.startsWith('..' + sep) && !isAbsolute(subpath);
+}
+
+function canonicalPath(path) {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    if (error.code !== 'ENOENT' || dirname(path) === path || lstatSync(path, { throwIfNoEntry: false })) throw error;
+    return join(canonicalPath(dirname(path)), basename(path));
+  }
+}
+
+function screenshotPath(path, root) {
+  const target = resolve(root, path);
+  const parts = path.split(process.platform === 'win32' ? /[\\/]/ : '/');
+  const validParts = process.platform !== 'win32' || relative(root, target).split(sep)
+    .every(part => !/[:<>"|?*]|[. ]$/.test(part) && !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part));
+  const message = 'Screenshot path must be a file inside the MCP output directory';
+  if (!path || path.includes('\0') || parts.includes('..') || !validParts || target === root || !inside(root, target)) {
+    throw new Error(message);
+  }
+  const canonicalRoot = canonicalPath(root);
+  const parent = canonicalPath(dirname(target));
+  if (!inside(canonicalRoot, parent)) throw new Error(message);
+  const output = join(parent, basename(target));
+  const existing = lstatSync(output, { throwIfNoEntry: false });
+  if (existing && (!existing.isFile() || existing.nlink > 1)) throw new Error(message);
+  return output;
 }
 
 function validateArguments(args, schema) {
@@ -98,14 +147,17 @@ function textResult(text) {
   return { content: [{ type: 'text', text }] };
 }
 
-async function callTool(manager, defaults, params) {
+async function callTool(manager, defaults, policy, params) {
   try {
     const entry = toolsByName.get(params?.name);
     if (!entry) throw new Error('Unknown tool: ' + (typeof params?.name === 'string' ? params.name : '(missing name)'));
     const { method, definition } = entry;
     const args = params.arguments === undefined ? {} : params.arguments;
     validateArguments(args, definition.inputSchema);
+    if (args.url !== undefined) validateUrl(args.url, 'url', policy.allowUnsafeUrls);
+    if (args.cdpUrl !== undefined) validateUrl(args.cdpUrl, 'cdpUrl', policy.allowUnsafeUrls);
     const options = { session: defaults.defaultSession, timeout: defaults.defaultTimeout, ...args };
+    if (args.path !== undefined) options.path = screenshotPath(args.path, policy.outputDir);
     if (method === 'open') {
       options.engine ??= defaults.defaultEngine;
       options.headless ??= defaults.defaultHeadless;
@@ -129,13 +181,13 @@ function rpcError(id, code, message) {
   return { jsonrpc: '2.0', id, error: { code, message } };
 }
 
-async function dispatch(request, manager, defaults) {
-  if (!isRecord(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string'
-    || (Object.hasOwn(request, 'id') && typeof request.id !== 'string' && typeof request.id !== 'number')) {
-    return rpcError(null, -32600, 'Invalid Request');
-  }
+function isRequest(request) {
+  return isRecord(request) && request.jsonrpc === '2.0' && typeof request.method === 'string'
+    && (!Object.hasOwn(request, 'id') || typeof request.id === 'string' || typeof request.id === 'number');
+}
+
+function dispatch(request, manager, defaults, policy) {
   const { id, method, params } = request;
-  if (id === undefined) return;
   let result;
   switch (method) {
     case 'initialize':
@@ -153,8 +205,7 @@ async function dispatch(request, manager, defaults) {
       result = { tools: tools.map(entry => entry.definition) };
       break;
     case 'tools/call':
-      result = await callTool(manager, defaults, params);
-      break;
+      return callTool(manager, defaults, policy, params).then(result => ({ jsonrpc: '2.0', id, result }));
     default:
       return rpcError(id, -32601, 'Method not found');
   }
@@ -164,8 +215,16 @@ async function dispatch(request, manager, defaults) {
 export function createMcpServer({
   sessionManager = new SessionManager(), defaults = {}, input = process.stdin, output = process.stdout,
 } = {}) {
-  const lines = createInterface({ input, terminal: false, crlfDelay: Infinity });
-  const { promise: closed, resolve, reject } = Promise.withResolvers();
+  const policy = {
+    allowUnsafeUrls: process.env.BLOODWRIGHT_MCP_ALLOW_UNSAFE_URLS === '1',
+    outputDir: resolve(process.env.BLOODWRIGHT_MCP_OUTPUT_DIR || process.cwd()),
+  };
+  const { promise: closed, resolve: markClosed, reject } = Promise.withResolvers();
+  const buffer = Buffer.allocUnsafe(maxLineBytes);
+  let buffered = 0;
+  let discarding = false;
+  let afterCR = false;
+  let inFlight = 0;
   let closing = false;
   let finished = false;
   let failure;
@@ -173,15 +232,19 @@ export function createMcpServer({
   function close() {
     if (closing) return closed;
     closing = true;
-    lines.close();
+    input.pause();
+    input.off('data', read);
+    input.off('end', end);
+    output.off('drain', resume);
     void Promise.resolve().then(() => sessionManager.closeAll()).catch(error => {
       failure ??= error;
-    }).then(() => {
+    }).then(() => new Promise(setImmediate)).then(() => {
       finished = true;
       input.off('close', close);
+      input.off('error', fail);
       output.off('error', fail);
       if (failure) reject(failure);
-      else resolve();
+      else markClosed();
     });
     return closed;
   }
@@ -191,6 +254,26 @@ export function createMcpServer({
     close();
   }
 
+  function write(response) {
+    if (response && !finished && !output.write(JSON.stringify(response) + '\n')) input.pause();
+  }
+
+  function resume() {
+    if (!closing) input.resume();
+  }
+
+  function run(request) {
+    if (!isRequest(request)) return rpcError(null, -32600, 'Invalid Request');
+    if (request.id === undefined) return;
+    if (inFlight === maxInFlight) {
+      return rpcError(request.id, -32000, 'Too many concurrent requests');
+    }
+    const response = dispatch(request, sessionManager, defaults, policy);
+    if (!(response instanceof Promise)) return response;
+    inFlight++;
+    return response.finally(() => { inFlight--; });
+  }
+
   async function handle(line) {
     let request;
     try {
@@ -198,21 +281,57 @@ export function createMcpServer({
     } catch {
       return rpcError(null, -32700, 'Parse error');
     }
-    if (!Array.isArray(request)) return dispatch(request, sessionManager, defaults);
+    if (!Array.isArray(request)) return run(request);
     if (!request.length) return rpcError(null, -32600, 'Invalid Request');
-    const responses = (await Promise.all(request.map(item => dispatch(item, sessionManager, defaults)))).filter(Boolean);
+    if (request.length > maxBatchSize) return rpcError(null, -32600, 'Batch exceeds ' + maxBatchSize + ' requests');
+    const responses = (await Promise.all(request.map(run))).filter(Boolean);
     if (responses.length) return responses;
   }
 
-  lines.on('line', line => {
-    if (closing) return;
-    void handle(line).then(response => {
-      if (response && !finished) output.write(JSON.stringify(response) + '\n');
-    }).catch(fail);
-  });
-  lines.once('close', close);
-  lines.on('error', fail);
+  function line() {
+    if (!discarding) void handle(buffer.toString('utf8', 0, buffered)).then(write).catch(fail);
+    buffered = 0;
+    discarding = false;
+  }
+
+  function read(chunk) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    let start = 0;
+    for (let offset = 0; offset < bytes.length; offset++) {
+      const byte = bytes[offset];
+      if (byte === 13 || byte === 10) {
+        append(bytes, start, offset);
+        if (!(afterCR && byte === 10)) line();
+        start = offset + 1;
+      }
+      afterCR = byte === 13;
+    }
+    append(bytes, start, bytes.length);
+  }
+
+  function append(bytes, start, end) {
+    if (discarding) return;
+    const length = end - start;
+    if (buffered + length > maxLineBytes) {
+      discarding = true;
+      buffered = 0;
+      write(rpcError(null, -32600, 'JSON-RPC line exceeds 1 MiB'));
+      return;
+    }
+    bytes.copy(buffer, buffered, start, end);
+    buffered += length;
+  }
+
+  function end() {
+    if (buffered) line();
+    close();
+  }
+
+  input.on('data', read);
+  input.once('end', end);
+  input.on('error', fail);
   input.once('close', close);
+  output.on('drain', resume);
   output.on('error', fail);
   return { closed, close };
 }

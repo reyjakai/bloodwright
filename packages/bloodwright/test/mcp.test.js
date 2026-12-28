@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
@@ -122,11 +122,191 @@ test('applies configurable defaults, preserves overrides, and closes sessions on
   const evaluated = await rpc.call('browser_eval', { expression: 'fixture' });
   assert.deepEqual(JSON.parse(evaluated.content[0].text), { value: { count: '12345678901234567890', self: '[Circular]' } });
   assert.deepEqual(await rpc.call('browser_screenshot', { path: 'fixture.png' }),
-    { content: [{ type: 'text', text: 'Saved screenshot to fixture.png' }] });
+    { content: [{ type: 'text', text: 'Saved screenshot to ' + join(await realpath(process.cwd()), 'fixture.png') }] });
   input.destroy();
   await server.closed;
   await server.close();
   assert.equal(closed, 1);
+});
+
+function mockServer(t, sessionManager) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const server = createMcpServer({ input, output, sessionManager: { closeAll() {}, ...sessionManager } });
+  t.after(async () => {
+    input.destroy();
+    await server.close();
+    output.destroy();
+  });
+  return { input, rpc: client(input, output) };
+}
+
+async function rejectsTool(rpc, name, args, message) {
+  const result = await rpc.call('browser_' + name, args);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, message);
+}
+
+test('validates all MCP URLs and string lengths before dispatch', { timeout: 5_000 }, async (t) => {
+  const calls = [];
+  const record = options => { calls.push(options); };
+  const { rpc } = mockServer(t, { open: record, newTab: record });
+  for (const url of ['http://example.org', 'https://example.org', 'about:blank']) {
+    assert.equal((await rpc.call('browser_open', { url })).isError, undefined);
+  }
+  assert.equal((await rpc.call('browser_new_tab')).isError, undefined);
+  for (const url of ['file:///fixture', 'javascript:void(0)', 'data:,fixture', 'chrome://version', 'about:config']) {
+    await rejectsTool(rpc, 'new_tab', { url }, /URL scheme not allowed/);
+  }
+  await rejectsTool(rpc, 'open', { url: 'about:blank', cdpUrl: 'file:///fixture' }, /URL scheme not allowed for cdpUrl/);
+  await rejectsTool(rpc, 'open', { url: 'not a URL' }, /Invalid URL/);
+  await rejectsTool(rpc, 'open', { url: 'https://example.org/' + 'a'.repeat(8192) }, /Invalid tool argument: url/);
+  await rejectsTool(rpc, 'wait', { target: 'a'.repeat(8193) }, /Invalid tool argument: target/);
+  await rejectsTool(rpc, 'eval', { expression: 'a'.repeat(65_537) }, /Invalid tool argument: expression/);
+  await rejectsTool(rpc, 'tabs', { session: 'a'.repeat(257) }, /Invalid tool argument: session/);
+  assert.equal(calls.length, 4);
+});
+
+test('accepts WebSocket CDP endpoints without allowing WebSocket navigation', { timeout: 5_000 }, async (t) => {
+  const endpoints = [];
+  const { rpc } = mockServer(t, { open: ({ cdpUrl }) => { endpoints.push(cdpUrl); } });
+  const urls = ['ws://127.0.0.1:9222/devtools/browser/fixture', 'wss://example.org/devtools/browser/fixture'];
+  for (const cdpUrl of urls) {
+    assert.equal((await rpc.call('browser_open', { url: 'about:blank', cdpUrl })).isError, undefined);
+    await rejectsTool(rpc, 'open', { url: cdpUrl }, /URL scheme not allowed for url/);
+  }
+  await rejectsTool(rpc, 'open', { url: 'about:blank', cdpUrl: 'about:blank' }, /URL scheme not allowed for cdpUrl/);
+  assert.deepEqual(endpoints, urls);
+});
+
+test('allows extra MCP URL schemes only with an explicit server environment opt-in', { timeout: 5_000 }, async (t) => {
+  const key = 'BLOODWRIGHT_MCP_ALLOW_UNSAFE_URLS';
+  const original = process.env[key];
+  try {
+    process.env[key] = '1';
+    const { rpc } = mockServer(t, { newTab: ({ url }) => ({ url }) });
+    assert.deepEqual(JSON.parse((await rpc.call('browser_new_tab', { url: 'file:///fixture' })).content[0].text),
+      { url: 'file:///fixture' });
+  } finally {
+    if (original === undefined) delete process.env[key];
+    else process.env[key] = original;
+  }
+});
+
+test('contains MCP screenshot paths inside the configured directory', { timeout: 5_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bw-mcp-paths-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, 'output');
+  await mkdir(root);
+  const key = 'BLOODWRIGHT_MCP_OUTPUT_DIR';
+  const original = process.env[key];
+  let rpc;
+  try {
+    process.env[key] = root;
+    ({ rpc } = mockServer(t, { screenshot: ({ path }) => ({ path }) }));
+  } finally {
+    if (original === undefined) delete process.env[key];
+    else process.env[key] = original;
+  }
+  const canonical = await realpath(root);
+  const save = async (path, expected) => {
+    assert.deepEqual(await rpc.call('browser_screenshot', { path: resolve(root, path) }),
+      { content: [{ type: 'text', text: 'Saved screenshot to ' + expected }] });
+  };
+  await save('new/nested/screenshot.png', join(canonical, 'new', 'nested', 'screenshot.png'));
+  assert.deepEqual(await rpc.call('browser_screenshot', { path: 'fixture.png' }),
+    { content: [{ type: 'text', text: 'Saved screenshot to ' + join(canonical, 'fixture.png') }] });
+  for (const path of ['', '../outside.png', join(dir, 'outside.png'), root]) {
+    await rejectsTool(rpc, 'screenshot', { path }, /inside the MCP output directory/);
+  }
+  if (process.platform !== 'win32') {
+    const outside = join(dir, 'outside.png');
+    await writeFile(outside, '');
+    await symlink(dir, join(root, 'outside'));
+    await symlink(outside, join(root, 'leaf.png'));
+    await link(outside, join(root, 'hard-link.png'));
+    await mkdir(join(root, 'inside'));
+    await symlink(join(root, 'inside'), join(root, 'alias'));
+    for (const path of ['outside/missing/shot.png', 'leaf.png', 'hard-link.png']) {
+      await rejectsTool(rpc, 'screenshot', { path }, /inside the MCP output directory/);
+    }
+    await save('alias/screenshot.png', join(canonical, 'inside', 'screenshot.png'));
+  }
+});
+
+test('queues a screenshot with an output path before a later tab switch in the batch', { timeout: 5_000 }, async (t) => {
+  let activeTab = 0;
+  let capturedTab;
+  const { input, rpc } = mockServer(t, {
+    screenshot({ path }) { capturedTab = activeTab; return { path }; },
+    switchTab({ index }) { activeTab = index; },
+  });
+  const call = (id, name, args) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+  input.write(JSON.stringify([
+    call('shot', 'browser_screenshot', { path: 'fixture.png' }),
+    call('switch', 'browser_switch_tab', { index: 1 }),
+  ]) + '\n');
+  const responses = await rpc.read();
+  assert.deepEqual(responses.map(({ id }) => id), ['shot', 'switch']);
+  assert.equal(responses.some(({ result }) => result?.isError), false);
+  assert.equal(capturedTab, 0);
+  assert.equal(activeTab, 1);
+});
+
+test('limits JSON-RPC lines by bytes and recovers after discarding oversized input', { timeout: 5_000 }, async (t) => {
+  const { input, rpc } = mockServer(t);
+  const ping = JSON.stringify({ jsonrpc: '2.0', id: 'limit', method: 'ping' });
+  const limit = 1_048_576;
+  input.write(ping.padEnd(limit) + '\r');
+  assert.equal((await rpc.read()).id, 'limit');
+  input.write('\n');
+  input.write(Buffer.from('é'.repeat(limit / 2)));
+  input.write('é');
+  assert.deepEqual(await rpc.read(), { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'JSON-RPC line exceeds 1 MiB' } });
+  input.write('ignored until newline\r');
+  input.write('\n');
+  const unicode = Buffer.from(ping.replace('limit', 'é') + '\n');
+  const splitAt = unicode.indexOf(0xc3) + 1;
+  input.write(unicode.subarray(0, splitAt));
+  input.write(unicode.subarray(splitAt));
+  assert.equal((await rpc.read()).id, 'é');
+  input.end(ping);
+  assert.equal((await rpc.read()).id, 'limit');
+});
+
+test('rejects excess JSON-RPC batch items without dispatching them', { timeout: 5_000 }, async (t) => {
+  let calls = 0;
+  const { input, rpc } = mockServer(t, { tabs() { calls++; } });
+  const send = batch => input.write(JSON.stringify(batch) + '\n');
+  const request = { jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'browser_tabs' } };
+  const ping = { jsonrpc: '2.0', id: 'ping', method: 'ping' };
+  send([]);
+  assert.equal((await rpc.read()).error.code, -32600);
+  send([request, ...Array(32).fill(ping)]);
+  assert.match((await rpc.read()).error.message, /Batch exceeds 32/);
+  assert.equal(calls, 0);
+  send([request, ...Array(31).fill(ping)]);
+  assert.equal((await rpc.read()).length, 32);
+  assert.equal(calls, 1);
+});
+
+test('caps in-flight JSON-RPC requests across standalone lines and batches', { timeout: 5_000 }, async (t) => {
+  const { promise: hold, resolve: release } = Promise.withResolvers();
+  let calls = 0;
+  const { input, rpc } = mockServer(t, { async tabs() { calls++; await hold; } });
+  const request = { jsonrpc: '2.0', method: 'tools/call', params: { name: 'browser_tabs' } };
+  const batch = Array.from({ length: 17 }, (_, id) => ({ ...request, id }));
+  input.write(JSON.stringify(batch) + '\n');
+  const overloaded = await rpc.request('tools/call', request.params);
+  assert.deepEqual(overloaded.error, { code: -32000, message: 'Too many concurrent requests' });
+  assert.equal(calls, 16);
+  release();
+  const responses = await rpc.read();
+  assert.equal(responses.length, 17);
+  assert.equal(responses.filter(response => response.result).length, 16);
+  assert.deepEqual(responses[16], { ...overloaded, id: 16 });
+  assert.equal((await rpc.call('browser_tabs')).isError, undefined);
+  assert.equal(calls, 17);
 });
 
 test('runs real Chrome MCP tools over CLI stdio and exits cleanly', {

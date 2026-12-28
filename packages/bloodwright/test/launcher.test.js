@@ -9,7 +9,8 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, devices } from 'bloodwright-core';
 import { CDPClient, connectDirect, launchDirect } from 'bloodwright-core/direct';
-import { discoverBrowser, launchArgs, launchBrowser, linuxGroupHasLiveProcesses } from '../launcher.js';
+import { launch } from '../launch.js';
+import { browserEnvironment, discoverBrowser, launchArgs, launchBrowser, linuxGroupHasLiveProcesses } from '../launcher.js';
 
 const executablePath = process.env.BLOODWRIGHT_TEST_CHROME;
 const chromeTest = { skip: !executablePath && 'Set BLOODWRIGHT_TEST_CHROME for live Chrome tests', timeout: 30_000 };
@@ -28,6 +29,37 @@ async function assertExited(pid, profile) {
   const cmdlines = await Promise.all(pids.map(name => readFile('/proc/' + name + '/cmdline', 'utf8').catch(() => '')));
   assert.equal(cmdlines.some(cmdline => cmdline.split('\0').includes(profile)), false, 'no browser worker still uses the profile');
 }
+
+test('sanitizes inherited browser variables and preserves explicit overrides', async (t) => {
+  const preserved = {
+    DISPLAY: ':99', LANG: 'C.UTF-8', PATH: '/bin', HTTP_PROXY: 'http://example.org',
+    XDG_RUNTIME_DIR: '/tmp/runtime', CHROME_LOG_FILE: '/tmp/chrome.log',
+  };
+  const names = [
+    'APP_TOKEN', 'API_KEY', 'APP_PASSWORD', 'APP_PASSWD', 'APP_AUTH', 'APP_PRIVATE', 'APP_COOKIE',
+    'APP_SESSION_ID', 'GOOGLE_APPLICATION_CREDENTIALS', 'AWS_REGION', 'OPENAI_ORG', 'ANTHROPIC_MODEL',
+    'GEMINI_MODEL', 'GITHUB_ACTOR', 'GH_TOKEN', 'NPM_TOKEN', 'PYPI_USERNAME', 'DATABASE_URL', 'APP_SECRET',
+  ];
+  const synthetic = { ...preserved, ...Object.fromEntries(names.map(name => [name, 'inherited-fixture'])) };
+  const originals = Object.fromEntries(Object.keys(synthetic).map(name => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(originals)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  Object.assign(process.env, synthetic);
+  const sanitized = browserEnvironment();
+  for (const [name, value] of Object.entries(preserved)) assert.equal(sanitized[name], value);
+  for (const name of names) assert.equal(Object.hasOwn(sanitized, name), false);
+
+  const overrides = { APP_TOKEN: 'explicit-fixture', LANG: 'C' };
+  const env = await launch({ launch: options => options.env }, {
+    executablePath: process.execPath, engine: 'chromium', env: overrides,
+  });
+  assert.deepEqual(env, { ...sanitized, ...overrides });
+  for (const [name, value] of Object.entries(synthetic)) assert.equal(process.env[name], value);
+});
 
 test('discovers Blood first, supports Chromium and explicit overrides, rejects missing paths', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'bloodwright-unit-'));

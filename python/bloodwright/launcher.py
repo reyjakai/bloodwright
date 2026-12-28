@@ -18,6 +18,11 @@ from urllib.parse import urlsplit
 
 Engine = Literal["auto", "blood", "chromium"]
 BrowserEngine = Literal["blood", "chromium"]
+_SENSITIVE_ENV = re.compile(
+    r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|PRIVATE|COOKIE|SESSION_ID)(?:$|_)"
+    r"|^(?:AWS_|OPENAI_|ANTHROPIC_|GEMINI_|GITHUB_|PYPI_|DATABASE_URL$)",
+    re.IGNORECASE | re.ASCII,
+)
 _NAMES = {
     "blood": ("blood-browser",),
     "chromium": (
@@ -182,6 +187,15 @@ def launch_args(
     return [*flags, *args, "about:blank"]
 
 
+def _browser_environment(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = {name: value for name, value in os.environ.items() if not _SENSITIVE_ENV.search(name)}
+    if os.name == "nt":
+        env.update((name.upper(), value) for name, value in (overrides or {}).items())
+    else:
+        env.update(overrides or {})
+    return env
+
+
 # Flags Playwright's own launch sets: the pipe transport, profile, headless mode, and startup window.
 _PIPE_MANAGED = re.compile(r"--(?:remote-debugging-(?:address|port)|user-data-dir|headless|no-startup-window)(?:=|$)")
 
@@ -214,7 +228,7 @@ def pipe_launch_options(
         "ignore_default_args": ([] if mute_audio else ["--mute-audio"])
         + ([] if low_memory else ["--disable-back-forward-cache"]),
         "chromium_sandbox": True,
-        "env": {**os.environ, **(env or {})},
+        "env": _browser_environment(env),
         "timeout": timeout,
         "slow_mo": slow_mo,
     }
@@ -424,7 +438,7 @@ def launch_browser(
                             autoplay=autoplay, mute_audio=mute_audio)
         process, pipe = _spawn(
             [executable, *flags], kind == "chromium", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE, env={**os.environ, **(env or {})}, start_new_session=start_new_session,
+            stderr=subprocess.PIPE, env=_browser_environment(env), start_new_session=start_new_session,
         )
     except BaseException:
         profile.cleanup()

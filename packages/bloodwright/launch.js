@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { discoverBrowser, launchArgs, launchBrowser, operationTimeout, opensPage } from './launcher.js';
+import { browserEnvironment, discoverBrowser, launchArgs, launchBrowser, operationTimeout, opensPage } from './launcher.js';
 
 const supportedOptions = new Set([
   'engine', 'executablePath', 'channel', 'cdpUrl', 'headless', 'args', 'ignoreDefaultArgs', 'chromiumSandbox',
@@ -44,7 +44,7 @@ function pipeOptions(executablePath, options) {
       ...(lowMemory ? [] : ['--disable-back-forward-cache']),
     ],
     chromiumSandbox: chromiumSandbox !== false,
-    env: { ...process.env, ...options.env },
+    env: browserEnvironment(options.env),
     timeout: operationTimeout(options.timeout),
     slowMo: options.slowMo,
     proxy: options.proxy,
