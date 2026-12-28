@@ -57,7 +57,7 @@ async function runCase(browser, test, category, origin) {
 async function evaluate(engine) {
   const fixtures = await startFixtureServer();
   try {
-    const browser = await chromium.launch({ engine, timeout: 10_000 });
+    const browser = await chromium.launch({ engine, timeout: 30_000 });
     try {
       /** @type {Result[]} */
       const results = [];

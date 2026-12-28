@@ -316,7 +316,21 @@ while [ ! -f "$RELEASE" ]; do sleep 0.05; done
   while (running() && performance.now() < deadline) await delay(25);
   assert.equal(running(), false, 'wrapper should exit before close');
   assert.doesNotThrow(() => process.kill(-local.pid, 0), 'the wrapper left a child in its process group');
+  let sawTransientError = false;
+  if (process.platform === 'darwin') {
+    const kill = process.kill;
+    t.mock.method(process, 'kill', (pid, signal) => {
+      if (pid === -local.pid && signal === 0 && !sawTransientError) {
+        sawTransientError = true;
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      }
+      return kill(pid, signal);
+    });
+  }
   await local.close();
   if (process.platform === 'linux') assert.equal(await linuxGroupHasLiveProcesses(local.pid), false);
-  else assert.throws(() => process.kill(-local.pid, 0), { code: 'ESRCH' });
+  else {
+    assert.equal(sawTransientError, true);
+    assert.throws(() => process.kill(-local.pid, 0), { code: 'ESRCH' });
+  }
 });

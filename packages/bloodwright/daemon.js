@@ -1,15 +1,17 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { operationTimeout } from './launcher.js';
 import { SessionManager } from './session.js';
 
 const windows = process.platform === 'win32';
+const exec = promisify(execFile);
 const daemonFile = fileURLToPath(import.meta.url);
 const sessionMethods = new Set([
   'open', 'snapshot', 'click', 'fill', 'type', 'press', 'hover', 'select', 'text', 'eval',
@@ -27,6 +29,37 @@ async function checkDirectory(path) {
   if (!info.isDirectory() || (!windows && (info.uid !== process.getuid() || (info.mode & 0o077)))) {
     throw new Error('Daemon directory must be a private directory owned by the current user: ' + path);
   }
+}
+
+async function restrictWindowsAccess(path, directory) {
+  const system = join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+  const powershell = join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $path = $env:BLOODWRIGHT_ACL_PATH
+    & $env:BLOODWRIGHT_ICACLS $path /setowner ('*' + $sid.Value) | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not set daemon path owner' }
+    if ($env:BLOODWRIGHT_ACL_DIRECTORY -eq '1') {
+      $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+      $inherit = 'ContainerInherit, ObjectInherit'
+    } else {
+      $acl = [System.Security.AccessControl.FileSecurity]::new()
+      $inherit = 'None'
+    }
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+      $sid, 'FullControl', $inherit, 'None', 'Allow'))
+    Set-Acl -LiteralPath $path -AclObject $acl
+  `], {
+    env: {
+      ...process.env,
+      BLOODWRIGHT_ACL_PATH: path,
+      BLOODWRIGHT_ACL_DIRECTORY: directory ? '1' : '0',
+      BLOODWRIGHT_ICACLS: join(system, 'icacls.exe'),
+    },
+    windowsHide: true,
+  });
 }
 
 function unavailable(error) {
@@ -127,6 +160,14 @@ async function removeDirectories(paths) {
 
 async function chromiumProfilesInUse(profiles) {
   const inUse = new Set();
+  if (process.platform === 'darwin') {
+    const { stdout } = await exec('/bin/ps', ['-wwax', '-o', 'command='], { maxBuffer: 16 * 1024 * 1024 });
+    for (const [arg, profile] of profiles) {
+      const escaped = arg.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+      if (new RegExp('(?:^|[^\\S\\n])' + escaped + '(?=[^\\S\\n]|$)', 'm').test(stdout)) inUse.add(profile);
+    }
+    return inUse;
+  }
   const pids = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
   for (let i = 0; i < pids.length; i += 64) {
     const cmdlines = await Promise.all(pids.slice(i, i + 64)
@@ -145,7 +186,7 @@ async function chromiumProfilesInUse(profiles) {
 
 async function cleanupProfiles(profileDir) {
   const stale = await deadDirectories(profileDir, /^chromium-(\d+)-[\da-z]{6}$/i);
-  if (stale.length && process.platform === 'linux') {
+  if (stale.length && ['linux', 'darwin'].includes(process.platform)) {
     // Pipe EOF stops Chrome asynchronously. Removing a profile while Chrome still uses it can leave new files behind.
     const profiles = new Map(stale.map(path => ['--user-data-dir=' + join(path, 'profile'), path]));
     const deadline = performance.now() + 4_000;
@@ -186,6 +227,7 @@ export async function startDaemonServer({ daemonDir, idleTimeoutMs = 900_000 } =
   const dir = directory(daemonDir);
   await mkdir(dir, { mode: 0o700, recursive: true });
   await checkDirectory(dir);
+  if (windows) await restrictWindowsAccess(dir, true);
   const pidFile = join(dir, 'daemon.pid');
   const socketPath = join(dir, 'daemon.sock');
   const metadata = join(dir, 'daemon.json');
@@ -305,12 +347,26 @@ export async function startDaemonServer({ daemonDir, idleTimeoutMs = 900_000 } =
   try {
     await mkdir(profileDir, { mode: 0o700, recursive: true });
     await checkDirectory(profileDir);
+    if (windows) await restrictWindowsAccess(profileDir, true);
     await cleanupProfiles(profileDir);
     await removeDirectories(await deadDirectories(dir, /^daemon\.claim-(\d+)-[\da-f-]{36}$/));
     if (!windows) await rm(socketPath, { force: true });
     await listen(server, windows ? { host: '127.0.0.1', port: 0 } : { path: socketPath });
     if (windows) {
-      await writeFile(metadata, JSON.stringify({ port: server.address().port, token }), { mode: 0o600 });
+      await rm(metadata, { force: true });
+      const pending = join(dir, 'daemon-' + randomUUID() + '.json');
+      const file = await open(pending, 'wx');
+      try {
+        try {
+          await restrictWindowsAccess(pending, false);
+          await file.writeFile(JSON.stringify({ port: server.address().port, token }));
+        } finally {
+          await file.close();
+        }
+        await rename(pending, metadata);
+      } finally {
+        await rm(pending, { force: true });
+      }
     } else {
       await chmod(socketPath, 0o600);
     }
@@ -383,7 +439,7 @@ export async function ensureDaemon({ daemonDir, idleTimeoutMs } = {}) {
   let spawnError;
   child.on('error', error => { spawnError = error; });
   child.unref();
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + (windows ? 15_000 : 5_000);
   do {
     if (spawnError) throw spawnError;
     await delay(30);

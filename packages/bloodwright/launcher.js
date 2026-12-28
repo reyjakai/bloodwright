@@ -270,6 +270,8 @@ async function groupAlive(pid) {
   try {
     process.kill(-pid, 0);
   } catch (error) {
+    // Darwin can report EPERM while the last process in the group is exiting.
+    if (error.code === 'EPERM' && process.platform === 'darwin') return true;
     if (error.code !== 'ESRCH') throw error;
     return false;
   }

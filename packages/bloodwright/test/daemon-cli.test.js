@@ -62,6 +62,64 @@ test('serves local RPC errors and cleans up an idle daemon', async () => {
   }
 });
 
+test('restricts Windows daemon ACLs and requires the current token', {
+  skip: process.platform !== 'win32' && 'Requires Windows ACLs',
+  timeout: 30_000,
+}, async () => {
+  const daemonDir = await mkdtemp(join(tmpdir(), 'bw ACL [test]-'));
+  const profileDir = join(daemonDir, 'profiles');
+  const metadataPath = join(daemonDir, 'daemon.json');
+  const system = join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+  const powershell = join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  let server;
+  try {
+    await mkdir(profileDir);
+    await writeFile(metadataPath, '{}');
+    for (const path of [daemonDir, profileDir, metadataPath]) {
+      await exec(join(system, 'icacls.exe'), [path, '/grant', '*S-1-1-0:R']);
+    }
+    server = await startDaemonServer({ daemonDir });
+    await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+      $dir = $env:BLOODWRIGHT_TEST_ACL_PATH
+      foreach ($path in @($dir, (Join-Path $dir 'profiles'), (Join-Path $dir 'daemon.json'))) {
+        $acl = Get-Acl -LiteralPath $path
+        $rules = @($acl.GetAccessRules($true, $true, $sid.GetType()))
+        $inherit = 'None'
+        if (Test-Path -LiteralPath $path -PathType Container) { $inherit = 'ContainerInherit, ObjectInherit' }
+        if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner($sid.GetType()) -ne $sid -or
+            $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
+            $rules[0].FileSystemRights -ne 'FullControl' -or $rules[0].AccessControlType -ne 'Allow' -or
+            $rules[0].IsInherited -or
+            $rules[0].InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]$inherit) {
+          throw "Unexpected daemon ACL on $path"
+        }
+      }
+    `], { env: { ...process.env, BLOODWRIGHT_TEST_ACL_PATH: daemonDir } });
+    const { port } = JSON.parse(await readFile(metadataPath, 'utf8'));
+    const socket = createConnection({ host: '127.0.0.1', port });
+    try {
+      await once(socket, 'connect');
+      socket.write(JSON.stringify({ id: 1, method: 'daemonStatus', token: 'invalid' }) + '\n');
+      let reply = '';
+      for await (const chunk of socket) {
+        reply += chunk;
+        if (reply.includes('\n')) break;
+      }
+      assert.equal(JSON.parse(reply).error.message, 'Unauthorized daemon request');
+    } finally {
+      socket.destroy();
+    }
+    assert.equal((await getDaemonStatus({ daemonDir })).running, true);
+    await server.stop();
+    await assert.rejects(stat(metadataPath), { code: 'ENOENT' });
+  } finally {
+    await server?.stop();
+    await rm(daemonDir, { recursive: true, force: true });
+  }
+});
+
 test('only one daemon can claim a directory with a stale PID file', async () => {
   const daemonDir = await mkdtemp(join(tmpdir(), 'bw-claim-'));
   const pidFile = join(daemonDir, 'daemon.pid');
@@ -115,10 +173,10 @@ test('recovers stale claims, but preserves profiles with live owners', async () 
 });
 
 test('starts the daemon while preserving an old profile still in use', {
-  skip: process.platform !== 'linux' && 'Requires Linux /proc',
+  skip: !['linux', 'darwin'].includes(process.platform) && 'Requires Linux or macOS process listing',
   timeout: 15_000,
 }, async () => {
-  const daemonDir = await mkdtemp(join(tmpdir(), 'bw-retained-'));
+  const daemonDir = await mkdtemp(join(tmpdir(), 'bw retained-'));
   const profiles = join(daemonDir, 'profiles');
   const held = 'chromium-0-ABC123';
   const unused = 'chromium-0-DEF456';
@@ -153,6 +211,7 @@ test('starts the daemon while preserving an old profile still in use', {
 
 test('cancels timed-out queued and running work and handles client disconnects', {
   ...live, skip: live.skip || (process.platform === 'win32' && 'Requires a Unix socket'),
+  timeout: 90_000,
 }, async () => {
   const daemonDir = await mkdtemp(join(tmpdir(), 'bw-abort-'));
   const { promise: evaluating, resolve: markEvaluating } = Promise.withResolvers();
@@ -169,7 +228,7 @@ test('cancels timed-out queued and running work and handles client disconnects',
     daemon = await startDaemonServer({ daemonDir });
     const request = (method, params, timeout = 5_000) =>
       sendDaemonRequest(method, params, { daemonDir, autoStart: false, timeout });
-    const open = () => request('open', { url, executablePath, engine: 'chromium' });
+    const open = () => request('open', { url, executablePath, engine: 'chromium' }, 30_000);
     await open();
 
     // Put eval behind a wait on the same connection, with a shorter server-side deadline.
