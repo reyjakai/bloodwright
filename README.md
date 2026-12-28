@@ -49,7 +49,7 @@ For direct CDP, the `bloodwright` CLI, or the MCP server, install `bloodwright-c
 
 ### Python
 
-For Python 3.10+, [Bloodwright `0.1.0a3` is available on PyPI](https://pypi.org/project/bloodwright/0.1.0a3/). Install it with the optional Playwright adapter:
+For Python 3.10+, install [Bloodwright from PyPI](https://pypi.org/project/bloodwright/) with the optional Playwright adapter:
 
 ```sh
 pip install 'bloodwright[playwright]'
@@ -70,7 +70,13 @@ with sync_playwright() as p:
 
 If you only need raw CDP, use `pip install bloodwright` or `uv add bloodwright` without the extra. See the [Python package guide](python/README.md) for a direct CDP example and the [migration guide](docs/MIGRATION.md#swap-the-import) for async Playwright.
 
-## What's new in `0.1.0-alpha.3` / `0.1.0a3`
+## What's new in `0.1.0-alpha.4` / `0.1.0a4`
+
+- **Playwright is optional in JS/TS:** Direct CDP, the CLI, and MCP run without Playwright. Install `playwright` for the drop-in adapter or `@playwright/test` for the runner adapter.
+- **Shorter ARIA snapshots:** CLI and MCP snapshots omit text that repeats its parent's accessible name.
+- **Local Chromium uses Playwright's pipe:** The JS and Python Playwright adapters launch local Chromium-family browsers through Playwright's pipe for most managed launches, while Blood Browser and remote CDP connections still use WebSockets. See the [migration guide](docs/MIGRATION.md).
+
+### Also in alpha.3
 
 - **Lower memory on Chrome and Chromium:** Managed launches disable the back/forward cache and the preloaded omnibox popup in low-memory mode. On Linux they also run the network service in the browser process. See the [benchmarks](#benchmarks) and [launch options](docs/MIGRATION.md#swap-the-import).
 - **Opt-in audio and video:** On managed Chrome/Chromium launches, set `autoplay: true` (Python: `autoplay=True`) to allow media to play without a user gesture. Set `muteAudio: true` (Python: `mute_audio=True`) to silence output without stopping playback. Both are off by default. See [audio and video](docs/MIGRATION.md#audio-and-video) for examples.
