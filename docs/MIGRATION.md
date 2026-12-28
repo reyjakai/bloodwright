@@ -166,9 +166,27 @@ The Playwright-protocol endpoint is **not** a CDP URL. Match the Playwright clie
 
 </details>
 
+## WebDriver BiDi browsers
+
+Bloodwright's own launcher, direct client, CLI, and MCP server speak CDP. Browsers that speak only [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/), such as [Hemoglobin](https://github.com/G-man3207/Hemoglobin), run through the stock Playwright `firefox` export with the `moz-firefox` channel:
+
+```ts
+import { firefox } from 'bloodwright-core';
+const browser = await firefox.launch({ channel: 'moz-firefox', executablePath: '/path/to/hemo' });
+```
+
+```python
+from bloodwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.firefox.launch(channel="moz-firefox", executable_path="/path/to/hemo")
+```
+
+These launches get no Bloodwright flags, discovery, or `cdpUrl` attach. Playwright's BiDi support is incomplete whatever the browser; check the browser's own list of what is missing over BiDi. Set `BLOODWRIGHT_TEST_BIDI` to a BiDi browser's executable to run the live checks.
+
 ## Compatibility limits
 
-- The managed launcher supports `headless`, `args`, `env`, `timeout`, and the browser selection options above. In JS/TS it also supports `slowMo`, `channel`, `chromiumSandbox`, `ignoreDefaultArgs`, `proxy`, and `downloadsPath` ([details](../packages/bloodwright/README.md#launch-options)). Other Playwright-specific launch options and persistent contexts are not managed by Bloodwright. Playwright's JavaScript Firefox and WebKit exports (and Python binding equivalents) remain stock Playwright.
+- The managed launcher supports `headless`, `args`, `env`, `timeout`, and the browser selection options above. In JS/TS it also supports `slowMo`, `channel`, `chromiumSandbox`, `ignoreDefaultArgs`, `proxy`, and `downloadsPath` ([details](../packages/bloodwright/README.md#launch-options)). Other Playwright-specific launch options and persistent contexts are not managed by Bloodwright. Playwright's JavaScript Firefox and WebKit exports (and Python binding equivalents) remain stock Playwright, including [WebDriver BiDi browsers](#webdriver-bidi-browsers).
 - CDP attachment (Blood Browser, `cdpUrl`, startup pages) is slower on busy pages and has lower fidelity than Playwright's native protocol. Stock Playwright supplies the locator, waiting, and assertion logic, but results still depend on the chosen browser's behavior and CDP coverage. Live CI exercises Chrome; validate your own flows on other browsers before switching.
 - Blood Browser `0.1.12` loads at most 1,024 ES modules per page, so large unbundled apps (such as Vite dev servers) can fail to load lazy routes. Run those suites on Chrome or Chromium.
 - Review the [security limitations](../SECURITY.md) and [parity roadmap](ARCHITECTURE.md).

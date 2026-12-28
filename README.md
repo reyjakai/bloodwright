@@ -99,6 +99,7 @@ If you only need raw CDP, use `pip install bloodwright` or `uv add bloodwright` 
 - **Auto-detect:** Omit `engine` to prefer Blood Browser when installed, then fall back to Chrome, Chromium, Edge, or Brave. Set `engine: 'chromium'` when you compare against stock Playwright so both runs use a Chromium-family browser.
 - **Launch a specific binary:** Set `executablePath` / `executable_path`. Local Chromium-family launches use low-memory flags by default.
 - **Attach to a running browser:** Pass `cdpUrl` / `cdp_url` to connect without launching anything.
+- **WebDriver BiDi browsers:** The re-exported `firefox` is stock Playwright, so it can launch browsers that speak [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/), such as [Hemoglobin](https://github.com/G-man3207/Hemoglobin), with `channel: 'moz-firefox'` and `executablePath`. See [BiDi browsers](docs/MIGRATION.md#webdriver-bidi-browsers).
 
 The [migration guide](docs/MIGRATION.md) also covers Python async, stock Java and .NET clients, and raw CDP without the Playwright driver.
 
@@ -137,7 +138,7 @@ The default adapter still uses Playwright's driver. It launches local Chrome and
 - **Low-memory tradeoffs:** The defaults change browser behavior, including disabling the back/forward cache. Use `lowMemory: false` / `low_memory=False` if your tests depend on behavior changed by those flags.
 - **Media and codecs:** `autoplay` and `muteAudio` / `mute_audio` apply only when Bloodwright launches a Chromium-family browser, not when it attaches to an existing CDP endpoint. Codec availability depends on the browser build. Blood Browser ignores these options; its media playback and codec support depend on the upstream browser.
 - **Agent CLI and MCP server:** The CLI daemon and the stdio MCP server run in their own process. On a short scripted task, that adds startup time and memory compared with calling stock Playwright in-process. The [CLI/MCP benchmark](benchmarks/README.md#stateful-cli-and-mcp-comparison) compares them with other agent tools, such as `@playwright/mcp`. Diff snapshots shrink output only between snapshots of the same page. After a navigation, the next snapshot is a full snapshot with new refs.
-- **Persistent contexts and other engines:** `launchPersistentContext` (`launch_persistent_context` in Python), Firefox, and WebKit still use stock Playwright.
+- **Persistent contexts and other engines:** `launchPersistentContext` (`launch_persistent_context` in Python), Firefox, WebKit, and WebDriver BiDi browsers still use stock Playwright. Bloodwright's launcher, direct client, CLI, and MCP server speak CDP only.
 - **Protocol fidelity:** CDP attachment (Blood Browser, `cdpUrl`) is slower on busy pages and has lower fidelity than Playwright's native protocol. Bloodwright does not ship a Playwright-protocol server, and a CDP URL is not a Playwright Test `connect` endpoint.
 - **Direct CDP:** You get protocol commands, not Playwright locators, auto-waiting, or assertions.
 

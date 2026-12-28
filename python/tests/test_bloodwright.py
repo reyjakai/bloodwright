@@ -23,6 +23,7 @@ from bloodwright.sync_api import sync_playwright
 
 
 CHROME = os.environ.get("BLOODWRIGHT_TEST_CHROME")
+BIDI = os.environ.get("BLOODWRIGHT_TEST_BIDI")
 PLAYWRIGHT_DISABLED = (
     "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,"
     "HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,"
@@ -331,6 +332,21 @@ class EventQueueTests(unittest.TestCase):
     def test_rejects_negative_capacity_before_connecting(self):
         with self.assertRaisesRegex(ValueError, "max_events"):
             connect_direct("ws://127.0.0.1:9222", max_events=-1)
+
+
+@unittest.skipUnless(BIDI, "Set BLOODWRIGHT_TEST_BIDI to a WebDriver BiDi browser for live BiDi tests")
+class BidiTests(unittest.TestCase):
+    def test_firefox_launches_a_webdriver_bidi_browser(self):
+        with sync_playwright() as p:
+            browser = p.firefox.launch(channel="moz-firefox", executable_path=BIDI)
+            try:
+                page = browser.new_page()
+                page.set_content("<title>BiDi</title><input aria-label=Name>")
+                page.get_by_label("Name").fill("Ada")
+                self.assertEqual(page.title(), "BiDi")
+                self.assertEqual(page.get_by_label("Name").input_value(), "Ada")
+            finally:
+                browser.close()
 
 
 @unittest.skipUnless(CHROME, "Set BLOODWRIGHT_TEST_CHROME for live Chrome tests")
