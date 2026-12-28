@@ -37,20 +37,28 @@ async function restrictWindowsAccess(path, directory) {
   await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', `
     $ErrorActionPreference = 'Stop'
     $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $sidType = [System.Security.Principal.SecurityIdentifier]
     $path = $env:BLOODWRIGHT_ACL_PATH
-    & $env:BLOODWRIGHT_ICACLS $path /setowner ('*' + $sid.Value) | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not set daemon path owner' }
     if ($env:BLOODWRIGHT_ACL_DIRECTORY -eq '1') {
-      $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+      $fileSystem = [System.IO.Directory]
       $inherit = 'ContainerInherit, ObjectInherit'
     } else {
-      $acl = [System.Security.AccessControl.FileSecurity]::new()
+      $fileSystem = [System.IO.File]
       $inherit = 'None'
     }
+    $owner = $fileSystem::GetAccessControl($path, 'Owner').GetOwner($sidType)
+    if ($owner -ne $sid) {
+      $null = & $env:BLOODWRIGHT_ICACLS $path /setowner ('*' + $sid.Value)
+      if ($LASTEXITCODE -ne 0) { throw 'Could not set daemon path owner' }
+    }
+    $acl = $fileSystem::GetAccessControl($path, 'Access')
     $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in $acl.GetAccessRules($true, $false, $sidType)) {
+      $acl.RemoveAccessRuleSpecific($rule)
+    }
     $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
       $sid, 'FullControl', $inherit, 'None', 'Allow'))
-    Set-Acl -LiteralPath $path -AclObject $acl
+    $fileSystem::SetAccessControl($path, $acl)
   `], {
     env: {
       ...process.env,

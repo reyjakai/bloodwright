@@ -83,11 +83,15 @@ test('restricts Windows daemon ACLs and requires the current token', {
       $ErrorActionPreference = 'Stop'
       $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
       $dir = $env:BLOODWRIGHT_TEST_ACL_PATH
-      foreach ($path in @($dir, (Join-Path $dir 'profiles'), (Join-Path $dir 'daemon.json'))) {
-        $acl = Get-Acl -LiteralPath $path
+      foreach ($path in @($dir, [IO.Path]::Combine($dir, 'profiles'), [IO.Path]::Combine($dir, 'daemon.json'))) {
+        if ([IO.Directory]::Exists($path)) {
+          $acl = [IO.Directory]::GetAccessControl($path, 'Access, Owner')
+          $inherit = 'ContainerInherit, ObjectInherit'
+        } else {
+          $acl = [IO.File]::GetAccessControl($path, 'Access, Owner')
+          $inherit = 'None'
+        }
         $rules = @($acl.GetAccessRules($true, $true, $sid.GetType()))
-        $inherit = 'None'
-        if (Test-Path -LiteralPath $path -PathType Container) { $inherit = 'ContainerInherit, ObjectInherit' }
         if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner($sid.GetType()) -ne $sid -or
             $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
             $rules[0].FileSystemRights -ne 'FullControl' -or $rules[0].AccessControlType -ne 'Allow' -or
