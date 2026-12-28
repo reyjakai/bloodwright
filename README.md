@@ -22,7 +22,7 @@
   <a href="#how-it-works">How it works</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/MIGRATION.md">Migration</a> ·
-  <a href="#where-bloodwright-loses">Tradeoffs</a> ·
+  <a href="#limitations-and-caveats">Limitations</a> ·
   <a href="#contribute">Contribute</a>
 </p>
 
@@ -47,7 +47,7 @@ await browser.close();
 
 ### Python
 
-For Python 3.10+, [Bloodwright `0.1.0a2` is available on PyPI](https://pypi.org/project/bloodwright/). Install it with the optional Playwright adapter:
+For Python 3.10+, [Bloodwright `0.1.0a3` is available on PyPI](https://pypi.org/project/bloodwright/0.1.0a3/). Install it with the optional Playwright adapter:
 
 ```sh
 pip install 'bloodwright[playwright]'
@@ -68,7 +68,12 @@ with sync_playwright() as p:
 
 If you only need raw CDP, use `pip install bloodwright` or `uv add bloodwright` without the extra. See the [Python package guide](python/README.md) for a direct CDP example and the [migration guide](docs/MIGRATION.md#swap-the-import) for async Playwright.
 
-## What's new in `0.1.0-alpha.2`
+## What's new in `0.1.0-alpha.3` / `0.1.0a3`
+
+- **Lower memory on Chrome and Chromium:** Managed launches disable the back/forward cache and the preloaded omnibox popup in low-memory mode. On Linux they also run the network service in the browser process. See the [benchmarks](#benchmarks) and [launch options](docs/MIGRATION.md#swap-the-import).
+- **Opt-in audio and video:** On managed Chrome/Chromium launches, set `autoplay: true` (Python: `autoplay=True`) to allow media to play without a user gesture. Set `muteAudio: true` (Python: `mute_audio=True`) to silence output without stopping playback. Both are off by default. See [audio and video](docs/MIGRATION.md#audio-and-video) for examples.
+
+### Also in alpha.2
 
 - **Playwright Test:** Swap your import to [`bloodwright-core/test`](packages/bloodwright/README.md#playwright-test) to keep the `@playwright/test` runner and use Bloodwright's Chromium fixture. Firefox and WebKit stay on stock Playwright.
 - **JS/TS launch options:** Managed launches now support [`slowMo`, `channel`, `chromiumSandbox`, `ignoreDefaultArgs`, `proxy`, and `downloadsPath`](packages/bloodwright/README.md#launch-options).
@@ -91,29 +96,36 @@ The [migration guide](docs/MIGRATION.md) also covers Python async, stock Java an
 
 ## Benchmarks
 
-![Same Chrome from source: Playwright adapter adds time and PSS; direct CDP reduces both. Blood Browser results change both the browser and automation setup.](docs/assets/benchmarks.png)
+**On the same stock Chrome or Chromium binary, the JS/TS direct CDP path was faster and used less memory than stock Playwright in all three Linux workloads on both browsers.** The default Playwright-compatible adapter used **8–17% less memory** across the same rows (16–17% on Chrome, 8–12% on Chromium), but it was faster in some workloads and slower in others.
 
-From source, on Chrome `156.0.8078.47` (Linux, Node 22, medians of five runs of the [benchmark harness](benchmarks/README.md)), against stock Playwright `1.66.1`:
+### Linux: Chrome 156 and Chromium 161
 
-| Bloodwright path | Time vs. stock Playwright | Total peak PSS vs. stock Playwright |
-| --- | --- | --- |
-| Playwright adapter | 6–26% slower | 5–7% more |
-| Direct CDP | 6–47% less | 17–19% less |
+The [PR #20 results](https://github.com/raihankhan-rk/bloodwright/pull/20) are from the source checkout with the launcher changes shipped in `0.1.0-alpha.3`, before the package version was bumped from `0.1.0-alpha.2`. Each cell shows median elapsed time in ms / browser-plus-Node memory in MiB PSS, from nine runs. PSS apportions shared memory across processes. Memory is steady PSS except where marked as peak.
 
-These improvements are not in `0.1.0-alpha.0`. In a verified clean npm project, `bloodwright-core@0.1.0-alpha.0` was compared with stock Playwright `1.66.1` using the **same Chrome `156.0.8078.47` binary**. PSS (proportional set size) apportions shared memory across processes.
+| Browser | Workload | Stock Playwright `1.66.1` | `bloodwright-core` adapter | `bloodwright-core/direct` |
+| --- | --- | ---: | ---: | ---: |
+| Chrome for Testing `156.0.8078.47` | Blank tab | 409.3 / 308.6 | 412.7 / 260.5 | 176.3 / 203.6 |
+| Chrome for Testing `156.0.8078.47` | SPA navigation | 71.1 / 341.3 | 48.0 / 282.4 | 39.8 / 221.5 |
+| Chrome for Testing `156.0.8078.47` | Computer-use loop | 232.3 / 349.2 | 234.9 / 291.9 | 142.7 / 221.8 |
+| Playwright Chromium `161.0.8219.4` | Blank tab | 400.7 / 408.6 | 396.7 / 360.5 | 165.6 / 301.8 |
+| Playwright Chromium `161.0.8219.4` | SPA navigation (peak PSS) | 42.5 / 424.5 | 56.3 / 389.6 | 37.7 / 323.1 |
+| Playwright Chromium `161.0.8219.4` | Computer-use loop (peak PSS) | 206.3 / 435.5 | 233.8 / 397.4 | 195.0 / 325.9 |
 
-| Bloodwright path | Latency vs. stock Playwright | Memory vs. stock Playwright |
-| --- | --- | --- |
-| Playwright adapter | 19–50% slower | 47–58% more PSS |
-| Direct CDP | 29% faster for the blank-tab workload | 26–30% more PSS |
+### macOS: headless stock browser
 
-The separate **8.7× faster / 5.4× lower RAM** figures come from pairing Bloodwright with **Blood Browser**, not stock Chrome. That comparison changes the browser as well as the automation setup; it is not a speed or memory gain you should expect when keeping Chrome. See the [benchmark harness](benchmarks/README.md) for workloads and measurement details.
+A separate headless stock Chrome/Chromium comparison reported wins in **5 of 5 runs** for `bloodwright-core/direct` versus stock Playwright: **1.41 s vs. 1.82 s** and **783 vs. 1,040 MiB RSS** (direct vs. stock). PR #20 does not specify the macOS browser build or package versions. RSS counts shared memory differently from Linux PSS, so don't compare the memory totals across these benchmarks.
 
-## Where Bloodwright loses
+These are end-to-end comparisons, not driver-only measurements: Playwright's default launch flags differ from Bloodwright's low-memory defaults. Results depend on the browser build, workload, and host. Benchmarks that pair Bloodwright with Blood Browser change both the browser and the automation setup; they don't predict gains on stock Chrome. See the [benchmark harness](benchmarks/README.md) for workloads and measurement details.
 
-If you already use stock Playwright with Chrome and don't need Bloodwright's browser selection, stick with stock Playwright. The JS/TS adapter still wraps `playwright-core` via `playwright` and attaches over CDP. It adds overhead on Chrome rather than replacing Playwright's driver.
+<a id="where-bloodwright-loses"></a>
+
+## Limitations and caveats
+
+The default adapter still uses Playwright's driver and attaches over CDP. It is not the direct CDP path, and a memory win does not guarantee a speedup. Stick with stock Playwright if you need its native protocol or don't need Bloodwright's browser selection and launch controls.
 
 - **Launch options:** Managed `chromium.launch` rejects Playwright options it does not handle, such as `firefoxUserPrefs` or `tracesDir`. The Python package does not support `downloads_path` or `proxy`.
+- **Low-memory tradeoffs:** The defaults change browser behavior, including disabling the back/forward cache. Use `lowMemory: false` / `low_memory=False` if your tests depend on behavior changed by those flags.
+- **Media and codecs:** `autoplay` and `muteAudio` / `mute_audio` apply only when Bloodwright launches a Chromium-family browser, not when it attaches to an existing CDP endpoint. Codec availability depends on the browser build. Blood Browser ignores these options; its media playback and codec support depend on the upstream browser.
 - **Persistent contexts and other engines:** `launchPersistentContext` (`launch_persistent_context` in Python), Firefox, and WebKit still use stock Playwright.
 - **Protocol fidelity:** CDP attachment has lower fidelity than Playwright's native protocol. Bloodwright does not ship a Playwright-protocol server, and a CDP URL is not a Playwright Test `connect` endpoint.
 - **Direct CDP:** You get protocol commands, not Playwright locators, auto-waiting, or assertions.
