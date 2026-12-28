@@ -16,6 +16,13 @@ function defaultContextProxy(browser, proxy, useProxy) {
   }
 }
 
+// CDP attachment exposes the browser's default context, which Playwright's own launch does not.
+function hideDefaultContext(browser) {
+  const [defaultContext] = browser.contexts();
+  const contexts = browser.contexts.bind(browser);
+  browser.contexts = () => contexts().filter(context => context !== defaultContext);
+}
+
 export async function launch(browserType, options = {}, { useProxy = () => undefined } = {}) {
   for (const key of Object.keys(options)) {
     if (!supportedOptions.has(key)) throw new TypeError('Unsupported Bloodwright launch option: ' + key);
@@ -36,6 +43,8 @@ export async function launch(browserType, options = {}, { useProxy = () => undef
   const local = await launchBrowser(options);
   try {
     const browser = await connect(local.endpoint);
+    // A startup page lives in the default context, so it has to stay reachable.
+    if (!local.startupPage) hideDefaultContext(browser);
     browser.once('disconnected', () => { void local.close().catch(() => {}); });
     const close = browser.close.bind(browser);
     browser.close = async (...args) => {

@@ -117,6 +117,13 @@ function proxyArgs(proxy) {
   ];
 }
 
+function opensPage(args = []) {
+  return args.some((arg) => {
+    const value = arg.trim();
+    return /^--?app=/.test(value) || (value !== '' && !value.startsWith('-') && !(windows && value.startsWith('/')));
+  });
+}
+
 export function launchArgs(engine, profile, {
   headless = true, args = [], lowMemory = true, chromiumSandbox, ignoreDefaultArgs = false, proxy,
 } = {}) {
@@ -133,10 +140,6 @@ export function launchArgs(engine, profile, {
       throw new Error('Browser arguments must not override managed CDP, profile, or headless flags');
     }
   }
-  const opensPage = args.some((arg) => {
-    const value = arg.trim();
-    return /^--?app=/.test(value) || (value !== '' && !value.startsWith('-') && !(windows && value.startsWith('/')));
-  });
   return [
     '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', '--user-data-dir=' + profile,
     ...(chromiumSandbox === false ? ['--no-sandbox'] : []),
@@ -144,7 +147,7 @@ export function launchArgs(engine, profile, {
     ...defaults(engine !== 'chromium' ? [] : [
       ...(headless ? ['--headless=new'] : []),
       '--no-first-run', '--no-default-browser-check',
-      ...(opensPage ? [] : ['--no-startup-window']),
+      ...(opensPage(args) ? [] : ['--no-startup-window']),
       '--disable-dev-shm-usage', '--enable-features=CDPScreenshotNewSurface',
       ...(lowMemory ? chromiumLowMemoryFlags : []),
     ]),
@@ -193,10 +196,13 @@ export async function launchBrowser(options = {}) {
   const browser = await discoverBrowser(options);
   const profile = await mkdtemp(join(tmpdir(), 'bloodwright-'));
   let child;
+  let startupPage;
   try {
     // Chromium exits when this pipe closes, so it cannot outlive a killed or crashed parent.
     const pipe = browser.engine === 'chromium';
     const flags = launchArgs(browser.engine, profile, options);
+    // Blood Browser's own `about:blank` does not count; only a page the caller asked for does.
+    startupPage = pipe ? !flags.includes('--no-startup-window') : opensPage(options.args);
     child = spawn(browser.executablePath, pipe ? ['--remote-debugging-pipe', ...flags] : flags, {
       env: { ...process.env, ...options.env },
       stdio: ['ignore', 'ignore', 'pipe', ...(pipe ? ['pipe', 'pipe'] : [])],
@@ -254,7 +260,7 @@ export async function launchBrowser(options = {}) {
       });
       const [port, path = ''] = activePort.trim().split(/\r?\n/);
       const endpoint = localEndpoint(port, path) ?? advertised;
-      if (endpoint) return { endpoint, pid: child.pid, close };
+      if (endpoint) return { endpoint, pid: child.pid, close, startupPage };
       const poll = new AbortController();
       await Promise.race([
         announced,

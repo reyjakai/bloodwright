@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { chromium } from 'bloodwright-core';
-import { discoverBrowser, launchArgs } from '../launcher.js';
+import { discoverBrowser, launchArgs, launchBrowser } from '../launcher.js';
 import { startProxy } from './fixtures/proxy.js';
 
 const executablePath = process.env.BLOODWRIGHT_TEST_CHROME;
@@ -104,4 +104,40 @@ test('launches with sandbox and default-argument options applied', chromeTest, a
   const cmdline = await readFile('/proc/' + processInfo.find(entry => entry.type === 'browser').id + '/cmdline', 'utf8');
   assert.match(cmdline, /--no-sandbox/);
   assert.doesNotMatch(cmdline, /--disable-sync/);
+});
+
+test('a managed launch lists only the contexts you create', chromeTest, async (t) => {
+  const browser = await chromium.launch(chromeOptions);
+  t.after(() => browser.close());
+  assert.deepEqual(browser.contexts(), []);
+  const context = await browser.newContext();
+  assert.deepEqual(browser.contexts(), [context]);
+  const page = await browser.newPage();
+  assert.deepEqual(browser.contexts(), [context, page.context()]);
+  await context.close();
+  await page.close();
+  assert.deepEqual(browser.contexts(), []);
+});
+
+test('keeps the default context when args open a page', chromeTest, async (t) => {
+  const browser = await chromium.launch({ ...chromeOptions, args: ['about:blank'] });
+  t.after(() => browser.close());
+  assert.equal(browser.contexts().length, 1);
+});
+
+test('keeps the default context when ignoreDefaultArgs restores the startup page', chromeTest, async (t) => {
+  for (const ignoreDefaultArgs of [['--no-startup-window'], ['--disable-sync']]) {
+    const browser = await chromium.launch({ ...chromeOptions, ignoreDefaultArgs });
+    t.after(() => browser.close());
+    assert.equal(browser.contexts().length, ignoreDefaultArgs[0] === '--no-startup-window' ? 1 : 0);
+    await browser.close();
+  }
+});
+
+test('keeps the default context when attaching over cdpUrl', chromeTest, async (t) => {
+  const local = await launchBrowser(chromeOptions);
+  t.after(() => local.close());
+  const browser = await chromium.launch({ cdpUrl: local.endpoint });
+  t.after(() => browser.close());
+  assert.equal(browser.contexts().length, 1);
 });

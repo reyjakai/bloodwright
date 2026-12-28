@@ -4,8 +4,8 @@ from collections.abc import Mapping, Sequence
 from threading import Event
 from typing import TYPE_CHECKING
 
-from ._compat import playwright_api
-from .launcher import BrowserProcess, Engine, launch_browser
+from ._compat import hide_default_context, playwright_api
+from .launcher import BrowserProcess, Engine, launch_browser, opens_page
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, Playwright
@@ -71,6 +71,9 @@ class _PlaywrightContext:
             self._browsers.add(local)
             try:
                 browser = await connect(local.endpoint, timeout=timeout, slow_mo=slow_mo, headers=headers)
+                # A page opened by `args` lives in the default context, so it has to stay reachable.
+                if not opens_page(args):
+                    hide_default_context(browser)
                 browser.once("disconnected", lambda browser: disconnected(browser, local))
                 close = browser.close
 

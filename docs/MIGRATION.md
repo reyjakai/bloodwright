@@ -85,6 +85,8 @@ Low-memory flags disable background networking, component updates, sync, built-i
 
 A browser Bloodwright launches uses a temporary profile and stops when closed. A managed Chromium-family browser also exits if the launching process dies (in Python, this requires `bash` on Linux or macOS). As in stock Playwright, a managed Chromium-family browser starts without a window or page unless `args` includes a URL or `--app=`. Raw CDP clients can create a page with `Target.createTarget`.
 
+Also as in stock Playwright, `browser.contexts()` (`browser.contexts` in Python) on a managed launch lists only the contexts you create. It includes the browser's default context when `args` opens a page or `ignoreDefaultArgs` removes `--no-startup-window`, and when you attach with `cdpUrl` or `connectOverCDP`.
+
 See [compatibility limits](#compatibility-limits) before migrating other launch options.
 
 ## Attach over CDP

@@ -341,11 +341,36 @@ class ChromeTests(BrowserProcessChecks, unittest.TestCase):
         self.assertIsNone(local.process.poll())
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(cdp_url=address)
+            self.assertEqual(len(browser.contexts), 1)
             page = browser.new_page()
             page.goto("data:text/html,<h1>Remote</h1>")
             self.assertEqual(page.get_by_role("heading").inner_text(), "Remote")
             browser.close()
         self.assertIsNone(local.process.poll())
+
+    def test_sync_launch_lists_only_created_contexts(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(**CHROME_OPTIONS)
+            self.assertEqual(browser.contexts, [])
+            context = browser.new_context()
+            self.assertEqual(browser.contexts, [context])
+            context.close()
+            self.assertEqual(browser.contexts, [])
+            browser.close()
+            browser = playwright.chromium.launch(**CHROME_OPTIONS, args=["about:blank"])
+            self.assertEqual(len(browser.contexts), 1)
+            browser.close()
+
+    def test_async_launch_lists_only_created_contexts(self):
+        async def exercise():
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(**CHROME_OPTIONS)
+                self.assertEqual(browser.contexts, [])
+                context = await browser.new_context()
+                self.assertEqual(browser.contexts, [context])
+                await browser.close()
+
+        asyncio.run(exercise())
 
     def test_sync_close_stops_owned_browser(self):
         from bloodwright.sync_api import Error
