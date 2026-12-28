@@ -1,18 +1,35 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { getDaemonStatus, sendDaemonRequest, startDaemonServer, stopDaemon } from 'bloodwright-core/daemon';
+import { ensureDaemon, getDaemonStatus, sendDaemonRequest, startDaemonServer, stopDaemon } from 'bloodwright-core/daemon';
 
 const exec = promisify(execFile);
 const cliPath = fileURLToPath(new URL('../cli.js', import.meta.url));
 const executablePath = process.env.BLOODWRIGHT_TEST_CHROME;
+const live = {
+  skip: !executablePath && 'Set BLOODWRIGHT_TEST_CHROME for live Chrome tests',
+  timeout: 60_000,
+};
+
+async function waitFor(predicate, message) {
+  const deadline = performance.now() + 5_000;
+  while (performance.now() < deadline) {
+    const result = await predicate();
+    if (result) return result;
+    await delay(25);
+  }
+  assert.fail(message);
+}
 
 test('serves local RPC errors and cleans up an idle daemon', async () => {
   const daemonDir = await mkdtemp(join(tmpdir(), 'bw-rpc-'));
@@ -69,6 +86,189 @@ test('only one daemon can claim a directory with a stale PID file', async () => 
   }
 });
 
+test('recovers stale claims, but preserves profiles with live owners', async () => {
+  const daemonDir = await mkdtemp(join(tmpdir(), 'bw-stale-'));
+  const claim = join(daemonDir, 'daemon.claim');
+  const profiles = join(daemonDir, 'profiles');
+  const stale = 'chromium-0-ABC123';
+  const live = 'chromium-' + process.pid + '-ABC123';
+  let server;
+  try {
+    await mkdir(join(claim, '0-' + randomUUID()), { recursive: true, mode: 0o700 });
+    for (const profile of [stale, live, 'unmanaged']) {
+      await mkdir(join(profiles, profile), { recursive: true, mode: 0o700 });
+    }
+    const results = await Promise.allSettled(Array.from({ length: 4 }, () => startDaemonServer({ daemonDir })));
+    const servers = results.filter(result => result.status === 'fulfilled');
+    server = servers[0]?.value;
+    assert.equal(servers.length, 1);
+    assert.deepEqual((await readdir(profiles)).sort(), [live, 'unmanaged']);
+    await server.stop();
+    await mkdir(claim);
+    await utimes(claim, 1, 1);
+    server = await startDaemonServer({ daemonDir });
+    assert.equal(server.running, true);
+  } finally {
+    await server?.stop();
+    await rm(daemonDir, { recursive: true, force: true });
+  }
+});
+
+test('starts the daemon while preserving an old profile still in use', {
+  skip: process.platform !== 'linux' && 'Requires Linux /proc',
+  timeout: 15_000,
+}, async () => {
+  const daemonDir = await mkdtemp(join(tmpdir(), 'bw-retained-'));
+  const profiles = join(daemonDir, 'profiles');
+  const held = 'chromium-0-ABC123';
+  const unused = 'chromium-0-DEF456';
+  const profile = join(profiles, held, 'profile');
+  let server;
+  let processExited;
+  let holder;
+  try {
+    await mkdir(profile, { recursive: true, mode: 0o700 });
+    await mkdir(join(profiles, unused));
+    holder = spawn(process.execPath, [
+      '-e', 'console.log("ready"); setInterval(() => {}, 60_000)', '--', '--user-data-dir=' + profile,
+    ], { stdio: ['ignore', 'pipe', 'inherit'] });
+    processExited = once(holder, 'exit');
+    await once(holder.stdout, 'data');
+    server = await startDaemonServer({ daemonDir });
+    assert.equal((await getDaemonStatus({ daemonDir })).running, true);
+    assert.deepEqual(await readdir(profiles), [held]);
+
+    holder.kill();
+    await processExited;
+    await server.stop();
+    server = await startDaemonServer({ daemonDir });
+    assert.deepEqual(await readdir(profiles), []);
+  } finally {
+    holder?.kill();
+    await processExited;
+    await server?.stop();
+    await rm(daemonDir, { recursive: true, force: true });
+  }
+});
+
+test('cancels timed-out queued and running work and handles client disconnects', {
+  ...live, skip: live.skip || (process.platform === 'win32' && 'Requires a Unix socket'),
+}, async () => {
+  const daemonDir = await mkdtemp(join(tmpdir(), 'bw-abort-'));
+  const { promise: evaluating, resolve: markEvaluating } = Promise.withResolvers();
+  const fixture = createServer((request, response) => {
+    if (request.url === '/evaluating') markEvaluating();
+    response.end('<title>Cancellation fixture</title>');
+  });
+  let daemon;
+  let socket;
+  try {
+    fixture.listen(0, '127.0.0.1');
+    await once(fixture, 'listening');
+    const url = 'http://127.0.0.1:' + fixture.address().port;
+    daemon = await startDaemonServer({ daemonDir });
+    const request = (method, params, timeout = 5_000) =>
+      sendDaemonRequest(method, params, { daemonDir, autoStart: false, timeout });
+    const open = () => request('open', { url, executablePath, engine: 'chromium' });
+    await open();
+
+    // Put eval behind a wait on the same connection, with a shorter server-side deadline.
+    socket = createConnection(join(daemonDir, 'daemon.sock'));
+    await once(socket, 'connect');
+    const wait = { id: 'wait', method: 'wait', params: { target: 15_000 }, timeout: 1_000 };
+    const queued = { id: 'queued', method: 'eval', params: { expression: 'window.ran = true' }, timeout: 50 };
+    let replies = '';
+    socket.setEncoding('utf8').on('data', data => { replies += data; });
+    socket.write(JSON.stringify(wait) + '\n' + JSON.stringify(queued) + '\n');
+    await waitFor(() => replies.includes('"id":"queued"'), 'queued request should time out');
+    assert.equal(replies.includes('"id":"wait"'), false, 'queued cancellation must respond before the running wait');
+    assert.deepEqual(await request('eval', { expression: 'window.ran === true' }, 2_000), { value: false });
+    assert.match(replies, /"id":"wait".*"error"/);
+
+    await assert.rejects(request('wait', { target: 15_000 }, 50), /timed out/i);
+    assert.equal((await request('status', {}, 1_000)).open, true, 'a cancellable timer keeps the session warm');
+
+    socket.write(JSON.stringify({
+      id: 'stuck', method: 'eval',
+      params: { expression: 'fetch("/evaluating").then(() => new Promise(() => {}))' },
+    }) + '\n');
+    await evaluating;
+    socket.destroy();
+    await waitFor(async () => (await request('listSessions')).length === 0, 'disconnect should retire the stuck session');
+    assert.equal((await open()).title, 'Cancellation fixture');
+  } finally {
+    socket?.destroy();
+    await daemon?.stop();
+    fixture.close();
+    await rm(daemonDir, { recursive: true, force: true });
+  }
+});
+
+test('recovers a crashed Chromium and removes orphaned profiles after daemon SIGKILL', {
+  ...live, skip: live.skip || (process.platform !== 'linux' && 'Requires Linux /proc'),
+}, async () => {
+  const daemonDir = await mkdtemp(join(tmpdir(), 'bw-profile-'));
+  const profiles = join(daemonDir, 'profiles');
+  const daemonFile = fileURLToPath(new URL('../daemon.js', import.meta.url));
+  const child = spawn(process.execPath, [daemonFile, '--serve', daemonDir], { stdio: 'ignore' });
+  const exited = once(child, 'exit');
+  const request = (method, params) => sendDaemonRequest(method, params, { daemonDir, autoStart: false, timeout: 10_000 });
+  const open = session => request('open', { url: 'about:blank', session, executablePath, engine: 'chromium' });
+  const processes = async () => {
+    const pids = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
+    const args = await Promise.all(pids.map(pid => readFile('/proc/' + pid + '/cmdline', 'utf8').catch(() => '')));
+    return args.flatMap((line, index) => line.includes('--user-data-dir=' + profiles + '/')
+      ? [{ pid: Number(pids[index]), line }] : []);
+  };
+  try {
+    await waitFor(async () => (await getDaemonStatus({ daemonDir })).running, 'daemon did not start');
+    await open('crash');
+    const browser = (await processes()).find(({ line }) => !line.includes('--type='));
+    assert.ok(browser, 'Chrome uses a profile under the daemon runtime directory');
+    assert.match(browser.line, /--remote-debugging-pipe/);
+    process.kill(browser.pid, 'SIGKILL');
+    await waitFor(async () => (await request('listSessions', {})).length === 0, 'crashed Chromium session should disappear');
+    await open('crash');
+    const active = (await processes()).find(({ line }) => !line.includes('--type='));
+    assert.ok(active);
+    const profile = active.line.split('\0').find(arg => arg.startsWith('--user-data-dir='));
+    const orphaned = basename(dirname(profile.slice('--user-data-dir='.length)));
+    assert.match(orphaned, new RegExp('^chromium-' + child.pid + '-'));
+    assert.equal((await stat(join(profiles, orphaned))).mode & 0o777, 0o700);
+    process.kill(active.pid, 'SIGSTOP');
+    let starting;
+    let restarted;
+    try {
+      assert.ok(child.kill('SIGKILL'));
+      await exited;
+      assert.ok((await readdir(profiles)).includes(orphaned), 'SIGKILL prevented graceful profile cleanup');
+      starting = ensureDaemon({ daemonDir });
+      void starting.catch(() => {});
+      await waitFor(async () => {
+        const owner = Number(await readFile(join(daemonDir, 'daemon.pid'), 'utf8').catch(() => ''));
+        return owner && owner !== child.pid;
+      }, 'new daemon did not claim the directory');
+      await delay(100);
+      assert.equal((await getDaemonStatus({ daemonDir })).running, false, 'startup waits for the old browser to exit');
+      assert.ok((await readdir(profiles)).includes(orphaned), 'do not remove an active Chromium profile');
+    } finally {
+      process.kill(active.pid, 'SIGCONT');
+      restarted = await starting;
+    }
+    assert.notEqual(restarted.pid, child.pid);
+    assert.deepEqual(await readdir(profiles), []);
+    await waitFor(async () => !(await processes()).length, 'daemon-owned Chromium processes should exit');
+    await open('restarted');
+    await request('close', { session: 'restarted' });
+    assert.deepEqual(await readdir(profiles), []);
+  } finally {
+    child.kill('SIGKILL');
+    await exited;
+    await stopDaemon({ daemonDir });
+    await rm(daemonDir, { recursive: true, force: true });
+  }
+});
+
 test('keeps CLI sessions alive across subprocesses and stops the daemon', {
   skip: !executablePath && 'Set BLOODWRIGHT_TEST_CHROME for live Chrome tests',
   timeout: 60_000,
@@ -107,6 +307,11 @@ test('keeps CLI sessions alive across subprocesses and stops the daemon', {
     assert.match(diff.text, /\+ .*value="Jo"/);
     assert.equal(await cli('text', 'output', '-s', 'fixture'), 'Updated');
     assert.equal(await cli('snapshot', '-i', '-d', '-s', 'fixture'), '(no changes)');
+    await cli('tab', 'new', url, '-s', 'fixture');
+    await assert.rejects(cli('wait', '.never-present', '--timeout', '150', '-s', 'fixture'), {
+      code: 1, stderr: /locator\.waitFor: Timeout 150ms exceeded/,
+    });
+    assert.equal(JSON.parse(await cli('tabs', '-s', 'fixture', '--json')).tabs.length, 2);
     assert.equal(await cli('sessions'), 'fixture');
     await assert.rejects(cli('click', '@e999', '-s', 'fixture'), { code: 1, stderr: /Unknown ref/ });
     assert.equal(JSON.parse(await cli('daemon', 'status', '--json')).running, true);

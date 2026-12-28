@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -39,25 +39,61 @@ function processAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (error) {
+    if (error.code === 'EPERM') return true;
     if (error.code !== 'ESRCH') throw error;
     return false;
   }
 }
 
+async function removeEmptyClaim(lock) {
+  try {
+    await rmdir(lock);
+  } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+  }
+}
+
+async function recoverClaim(lock) {
+  const owners = await readdir(lock).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!owners) return true;
+  if (!owners.length) {
+    const info = await lstat(lock).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!info || Date.now() - info.mtimeMs < 1_000) return !info;
+  } else {
+    const owner = owners.length === 1 && owners[0];
+    const pid = owner && /^(\d+)-[\da-f-]{36}$/.exec(owner)?.[1];
+    if (!pid || processAlive(Number(pid))) return false;
+    await removeEmptyClaim(join(lock, owner));
+  }
+  await removeEmptyClaim(lock);
+  return true;
+}
+
 async function claim(dir, pidFile) {
   const lock = join(dir, 'daemon.claim');
-  const deadline = Date.now() + 1_000;
-  for (;;) {
-    try {
-      await mkdir(lock, { mode: 0o700 });
-      break;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+  const owner = process.pid + '-' + randomUUID();
+  const candidate = join(dir, 'daemon.claim-' + owner);
+  const deadline = Date.now() + 3_000;
+  await mkdir(candidate, { mode: 0o700 });
+  try {
+    await mkdir(join(candidate, owner), { mode: 0o700 });
+    for (;;) {
+      if (await recoverClaim(lock)) {
+        try {
+          // A claim is first published with its unique owner already inside it.
+          await rename(candidate, lock);
+          break;
+        } catch (error) {
+          if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error.code)) throw error;
+        }
+      }
       if (Date.now() >= deadline) throw new Error('Timed out claiming daemon directory: ' + dir);
       await delay(20);
     }
-  }
-  try {
     try {
       if (processAlive(Number(await readFile(pidFile, 'utf8')))) {
         throw new Error('Daemon already running in ' + dir);
@@ -68,8 +104,59 @@ async function claim(dir, pidFile) {
     }
     await writeFile(pidFile, String(process.pid), { mode: 0o600, flag: 'wx' });
   } finally {
-    await rmdir(lock);
+    await rm(candidate, { force: true, recursive: true });
+    await removeEmptyClaim(join(lock, owner));
+    await removeEmptyClaim(lock);
   }
+}
+
+async function deadDirectories(dir, owners) {
+  const stale = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const pid = owners.exec(entry.name)?.[1];
+    if (entry.isDirectory() && pid && !processAlive(Number(pid))) {
+      stale.push(join(dir, entry.name));
+    }
+  }
+  return stale;
+}
+
+async function removeDirectories(paths) {
+  for (const path of paths) await rm(path, { recursive: true, force: true, maxRetries: 3 });
+}
+
+async function chromiumProfilesInUse(profiles) {
+  const inUse = new Set();
+  const pids = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
+  for (let i = 0; i < pids.length; i += 64) {
+    const cmdlines = await Promise.all(pids.slice(i, i + 64)
+      .map(pid => readFile('/proc/' + pid + '/cmdline', 'utf8').catch(error => {
+        if (!['ENOENT', 'ESRCH', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+        return '';
+      })));
+    for (const cmdline of cmdlines) {
+      for (const arg of cmdline.split('\0')) {
+        if (profiles.has(arg)) inUse.add(profiles.get(arg));
+      }
+    }
+  }
+  return inUse;
+}
+
+async function cleanupProfiles(profileDir) {
+  const stale = await deadDirectories(profileDir, /^chromium-(\d+)-[\da-z]{6}$/i);
+  if (stale.length && process.platform === 'linux') {
+    // Pipe EOF stops Chrome asynchronously. Removing a profile while Chrome still uses it can leave new files behind.
+    const profiles = new Map(stale.map(path => ['--user-data-dir=' + join(path, 'profile'), path]));
+    const deadline = performance.now() + 4_000;
+    let inUse = await chromiumProfilesInUse(profiles);
+    while (inUse.size && performance.now() < deadline) {
+      await delay(50);
+      inUse = await chromiumProfilesInUse(profiles);
+    }
+    return removeDirectories(stale.filter(path => !inUse.has(path)));
+  }
+  await removeDirectories(stale);
 }
 
 function serializeResponse(response) {
@@ -102,9 +189,10 @@ export async function startDaemonServer({ daemonDir, idleTimeoutMs = 900_000 } =
   const pidFile = join(dir, 'daemon.pid');
   const socketPath = join(dir, 'daemon.sock');
   const metadata = join(dir, 'daemon.json');
+  const profileDir = join(dir, 'profiles');
   await claim(dir, pidFile);
 
-  const manager = new SessionManager();
+  const manager = new SessionManager({ profileDir });
   const token = windows ? randomUUID() : undefined;
   const sockets = new Set();
   let finished;
@@ -146,7 +234,7 @@ export async function startDaemonServer({ daemonDir, idleTimeoutMs = 900_000 } =
     }
   }
 
-  async function reply(socket, line) {
+  async function reply(socket, line, disconnected) {
     let id = null;
     let stopRequested = false;
     active++;
@@ -154,13 +242,16 @@ export async function startDaemonServer({ daemonDir, idleTimeoutMs = 900_000 } =
     try {
       const request = JSON.parse(line);
       id = request?.id ?? null;
-      const { method, params = {} } = request;
+      const { method, params = {}, timeout } = request;
       if ((typeof id !== 'string' && typeof id !== 'number') || typeof method !== 'string'
         || !params || typeof params !== 'object' || Array.isArray(params)) {
         throw new Error('Invalid daemon request');
       }
       if (windows && request.token !== token) throw new Error('Unauthorized daemon request');
       if (shutdown) throw new Error('Daemon is stopping');
+      const deadline = timeout === undefined ? 0 : operationTimeout(timeout);
+      const signal = deadline ? AbortSignal.any([disconnected, AbortSignal.timeout(deadline)]) : disconnected;
+      signal.throwIfAborted();
       let result;
       if (method === 'daemonStatus') {
         result = status;
@@ -169,13 +260,13 @@ export async function startDaemonServer({ daemonDir, idleTimeoutMs = 900_000 } =
         await closeSessions();
         result = { running: false };
       } else if (sessionMethods.has(method)) {
-        result = await manager[method](params);
+        result = await manager[method]({ ...params, signal });
       } else {
         throw new Error('Unknown daemon method: ' + method);
       }
-      socket.write(serializeResponse({ id, result: result ?? null }) + '\n');
+      if (!socket.destroyed) socket.write(serializeResponse({ id, result: result ?? null }) + '\n');
     } catch (error) {
-      socket.write(JSON.stringify({ id, error: { message: error.message } }) + '\n');
+      if (!socket.destroyed) socket.write(JSON.stringify({ id, error: { message: error.message } }) + '\n');
     } finally {
       active--;
       if (stopRequested) {
@@ -189,9 +280,13 @@ export async function startDaemonServer({ daemonDir, idleTimeoutMs = 900_000 } =
   }
 
   const server = createServer((socket) => {
+    const disconnected = new AbortController();
     sockets.add(socket);
     socket.on('error', () => {});
-    socket.once('close', () => sockets.delete(socket));
+    socket.once('close', () => {
+      sockets.delete(socket);
+      disconnected.abort();
+    });
     socket.setEncoding('utf8');
     let buffer = '';
     socket.on('data', (chunk) => {
@@ -201,13 +296,17 @@ export async function startDaemonServer({ daemonDir, idleTimeoutMs = 900_000 } =
         const line = buffer.slice(0, newline);
         buffer = buffer.slice(newline + 1);
         if (line.length > 1_048_576) return socket.destroy();
-        void reply(socket, line);
+        void reply(socket, line, disconnected.signal);
       }
       if (buffer.length > 1_048_576) socket.destroy();
     });
   });
 
   try {
+    await mkdir(profileDir, { mode: 0o700, recursive: true });
+    await checkDirectory(profileDir);
+    await cleanupProfiles(profileDir);
+    await removeDirectories(await deadDirectories(dir, /^daemon\.claim-(\d+)-[\da-f-]{36}$/));
     if (!windows) await rm(socketPath, { force: true });
     await listen(server, windows ? { host: '127.0.0.1', port: 0 } : { path: socketPath });
     if (windows) {
@@ -233,7 +332,7 @@ async function request(dir, method, params, timeout) {
     token = metadata.token;
   }
   const id = randomUUID();
-  const payload = JSON.stringify({ id, method, params, token }) + '\n';
+  const payload = JSON.stringify({ id, method, params, token, timeout }) + '\n';
   return new Promise((done, reject) => {
     const socket = createConnection(options);
     const timer = timeout && setTimeout(() => finish(new Error('Daemon request timed out: ' + method)), timeout);

@@ -2,6 +2,7 @@ import type { LaunchOptions } from './direct.js';
 
 export interface SessionOptions {
   session?: string;
+  signal?: AbortSignal;
 }
 
 interface TimedOptions extends SessionOptions {

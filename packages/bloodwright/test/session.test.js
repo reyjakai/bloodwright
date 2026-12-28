@@ -5,6 +5,19 @@ import { SessionManager } from 'bloodwright-core/session';
 
 const executablePath = process.env.BLOODWRIGHT_TEST_CHROME;
 
+test('skips pre-aborted and queued session requests', async () => {
+  const manager = new SessionManager();
+  const controller = new AbortController();
+  const reason = new Error('Request cancelled');
+  const first = manager.status();
+  const queued = manager.eval({ expression: 'document.title', signal: controller.signal });
+  controller.abort(reason);
+  await assert.rejects(queued, error => error === reason);
+  await assert.rejects(manager.open({ url: 'about:blank', signal: controller.signal }), error => error === reason);
+  assert.equal((await first).open, false);
+  assert.equal((await manager.status()).open, false);
+});
+
 test('uses per-tab refs and snapshots for real browser actions', {
   skip: !executablePath && 'Set BLOODWRIGHT_TEST_CHROME for live Chrome tests',
   timeout: 30_000,

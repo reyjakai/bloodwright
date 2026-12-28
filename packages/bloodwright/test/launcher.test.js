@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, devices } from 'bloodwright-core';
 import { CDPClient, connectDirect, launchDirect } from 'bloodwright-core/direct';
-import { discoverBrowser, launchArgs, launchBrowser } from '../launcher.js';
+import { discoverBrowser, launchArgs, launchBrowser, linuxGroupHasLiveProcesses } from '../launcher.js';
 
 const executablePath = process.env.BLOODWRIGHT_TEST_CHROME;
 const chromeTest = { skip: !executablePath && 'Set BLOODWRIGHT_TEST_CHROME for live Chrome tests', timeout: 30_000 };
@@ -236,4 +236,55 @@ test('managed Chromium exits when its parent process is killed', {
   parent.kill('SIGKILL');
   const running = () => readFile('/proc/' + pid + '/stat', 'utf8').then(stat => !/\) Z /.test(stat), () => false);
   while (await running()) await delay(50);
+});
+
+test('ignores zombies and dead processes in Linux process groups', async (t) => {
+  const proc = await mkdtemp(join(tmpdir(), 'bloodwright-proc-'));
+  t.after(() => rm(proc, { recursive: true, force: true }));
+  const addProcess = async (pid, state, group) => {
+    const path = join(proc, String(pid));
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, 'stat'), `${pid} (browser) renderer) ${state} 1 ${group} 25\n`);
+  };
+  assert.equal(await linuxGroupHasLiveProcesses(42, proc), false);
+  await addProcess(43, 'Z', 42);
+  await addProcess(44, 'X', 42);
+  await addProcess(45, 'S', 45);
+  assert.equal(await linuxGroupHasLiveProcesses(42, proc), false);
+  await addProcess(46, 'S', 42);
+  assert.equal(await linuxGroupHasLiveProcesses(42, proc), true);
+});
+
+test('close reaps a Unix process group even after its launcher wrapper exits', {
+  skip: process.platform === 'win32' && 'Requires POSIX process groups',
+  timeout: 15_000,
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bloodwright-wrapper-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const wrapper = join(dir, 'wrapper');
+  const release = join(dir, 'release');
+  await writeFile(wrapper, `#!/bin/sh
+sleep 60 </dev/null >/dev/null 2>&1 &
+echo 'DevTools listening on ws://127.0.0.1:12345/devtools/browser/fixture' >&2
+while [ ! -f "$RELEASE" ]; do sleep 0.05; done
+`, { mode: 0o700 });
+  const local = await launchBrowser({ executablePath: wrapper, engine: 'chromium', env: { RELEASE: release }, timeout: 5_000 });
+  t.after(() => local.close());
+  await writeFile(release, '');
+  const running = () => {
+    try {
+      process.kill(local.pid, 0);
+      return true;
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+      return false;
+    }
+  };
+  const deadline = performance.now() + 5_000;
+  while (running() && performance.now() < deadline) await delay(25);
+  assert.equal(running(), false, 'wrapper should exit before close');
+  assert.doesNotThrow(() => process.kill(-local.pid, 0), 'the wrapper left a child in its process group');
+  await local.close();
+  if (process.platform === 'linux') assert.equal(await linuxGroupHasLiveProcesses(local.pid), false);
+  else assert.throws(() => process.kill(-local.pid, 0), { code: 'ESRCH' });
 });

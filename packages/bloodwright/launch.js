@@ -1,5 +1,5 @@
-import { mkdir } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { discoverBrowser, launchArgs, launchBrowser, operationTimeout, opensPage } from './launcher.js';
 
 const supportedOptions = new Set([
@@ -28,11 +28,11 @@ const pipeManaged = /^--(?:remote-debugging-(?:address|port)|user-data-dir|headl
 
 // Playwright's own launch talks CDP over a pipe. Attaching over a WebSocket made Chromium page loads with
 // hundreds of ES modules ~1.5x slower, so local Chromium launches go through it with Bloodwright's flags.
-function launchOverPipe(browserType, executablePath, options) {
+function pipeOptions(executablePath, options) {
   const { headless = true, chromiumSandbox, ignoreDefaultArgs, muteAudio = false, lowMemory = true } = options;
   const args = launchArgs('chromium', '', { ...options, chromiumSandbox: true, proxy: undefined })
     .filter(flag => !pipeManaged.test(flag));
-  return browserType.launch({
+  return {
     executablePath,
     headless,
     args,
@@ -49,7 +49,23 @@ function launchOverPipe(browserType, executablePath, options) {
     slowMo: options.slowMo,
     proxy: options.proxy,
     downloadsPath: options.downloadsPath,
-  });
+  };
+}
+
+export async function launchTrackedChromium(browserType, executablePath, options, profileDir) {
+  const directory = await mkdtemp(join(profileDir, 'chromium-' + process.pid + '-'));
+  const remove = () => rm(directory, { recursive: true, force: true, maxRetries: 3 });
+  try {
+    const artifactsDir = join(directory, 'artifacts');
+    await mkdir(artifactsDir, { mode: 0o700 });
+    const context = await browserType.launchPersistentContext(join(directory, 'profile'), {
+      ...pipeOptions(executablePath, options), artifactsDir,
+    });
+    return { context, remove };
+  } catch (error) {
+    await remove();
+    throw error;
+  }
 }
 
 export async function launch(browserType, options = {}, { useProxy = () => undefined } = {}) {
@@ -74,7 +90,7 @@ export async function launch(browserType, options = {}, { useProxy = () => undef
   // A startup page needs the browser's default context, which only CDP attachment exposes.
   const startupPage = opensPage(args) || ignoreDefaultArgs === true
     || (Array.isArray(ignoreDefaultArgs) && ignoreDefaultArgs.includes('--no-startup-window'));
-  if (engine === 'chromium' && !startupPage) return launchOverPipe(browserType, executablePath, options);
+  if (engine === 'chromium' && !startupPage) return browserType.launch(pipeOptions(executablePath, options));
   const local = await launchBrowser({ ...options, executablePath, engine });
   try {
     const browser = await connect(local.endpoint);

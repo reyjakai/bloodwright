@@ -64,6 +64,17 @@ const commandOptions = {
   screenshot: ['full-page'],
 };
 
+const timedCommands = new Set([
+  'open', 'click', 'fill', 'type', 'hover', 'select', 'text', 'screenshot', 'back', 'forward', 'reload',
+]);
+
+function hasCommandTimeout(method, params) {
+  return timedCommands.has(method)
+    || (method === 'press' && params.target !== undefined)
+    || (method === 'wait' && !/^\d+$/.test(params.target))
+    || (method === 'newTab' && params.url !== undefined);
+}
+
 function tabIndex(value) {
   if (value === undefined) return;
   const index = Number(value);
@@ -171,10 +182,17 @@ async function main() {
     case 'daemon start': result = await ensureDaemon({ daemonDir }); break;
     case 'daemon stop': result = await stopDaemon({ daemonDir }); break;
     case 'daemon status': result = await getDaemonStatus({ daemonDir }); break;
-    default:
+    default: {
+      const params = parameters(method, args, values);
+      const timed = hasCommandTimeout(method, params);
+      const commandTimeout = timed ? operationTimeout(timeout) : timeout;
+      // Let the browser report its own timeout before the RPC disconnects and retires the session.
+      const requestTimeout = timed && commandTimeout
+        ? Math.min(2_147_483_647, commandTimeout + 1_000) : timeout;
       result = await sendDaemonRequest(method, {
-        ...parameters(method, args, values), session: values.session, timeout,
-      }, { daemonDir, timeout });
+        ...params, session: values.session, timeout: commandTimeout,
+      }, { daemonDir, timeout: requestTimeout });
+    }
   }
   process.stdout.write((values.json ? JSON.stringify(result) : humanOutput(method, result)) + '\n');
 }

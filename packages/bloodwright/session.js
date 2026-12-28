@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { launchDirectSession } from './direct-session.js';
-import { withBloodwright } from './launch.js';
-import { operationTimeout } from './launcher.js';
+import { launchTrackedChromium, withBloodwright } from './launch.js';
+import { discoverBrowser, operationTimeout } from './launcher.js';
 import { loadPeer } from './playwright-peer.js';
 import { diffSnapshots, formatAriaTree, parseRef } from './snapshot.js';
 
@@ -13,15 +13,31 @@ async function pageInfo(page, tabIndex) {
   return { url: page.url(), title, tabIndex };
 }
 
+function interrupt(result, signal, onAbort) {
+  if (!signal) return result;
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      onAbort();
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    const settle = callback => value => {
+      signal.removeEventListener('abort', abort);
+      callback(value);
+    };
+    result.then(settle(resolve), settle(reject));
+  });
+}
+
 class BrowserSession {
   snapshots = new WeakMap();
   lifetime = new AbortController();
   activePage;
 
-  constructor(browser, context, launchOptions) {
-    this.browser = browser;
+  constructor(context, launchOptions, close) {
     this.context = context;
     this.launchOptions = { ...launchOptions, engine: launchOptions.engine ?? 'auto', headless: launchOptions.headless ?? true };
+    this.close = close;
   }
 
   page() {
@@ -55,22 +71,58 @@ class BrowserSession {
 export class SessionManager {
   #sessions = new Map();
   #operations = new Map();
+  #cleanups = new Set();
+  #profileDir;
 
-  #run(name, operation) {
+  constructor({ profileDir } = {}) {
+    this.#profileDir = profileDir;
+  }
+
+  #trackCleanup(cleanup) {
+    this.#cleanups.add(cleanup);
+    const remove = () => this.#cleanups.delete(cleanup);
+    void cleanup.then(remove, remove);
+  }
+
+  #retire(name) {
+    const current = this.#sessions.get(name);
+    if (current) {
+      this.#sessions.delete(name);
+      current.lifetime.abort();
+      return current.close();
+    }
+  }
+
+  #run(name, operation, signal, cooperative = false) {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     let queue = this.#operations.get(name);
     if (!queue) {
       queue = { pending: Promise.resolve(), opening: undefined, closed: false };
       this.#operations.set(name, queue);
     }
-    const result = queue.pending.then(() => {
+    let running = false;
+    const previous = queue.pending;
+    const result = previous.then(async () => {
+      signal?.throwIfAborted();
       if (queue.closed) throw new Error('Session closed: ' + name);
-      return operation(queue);
+      running = true;
+      try {
+        return await operation(queue);
+      } finally {
+        running = false;
+      }
     });
-    const pending = result.catch(() => {}).finally(() => {
+    const response = interrupt(result, signal, () => {
+      if (!running || cooperative || this.#operations.get(name) !== queue) return;
+      const closing = this.#retire(name);
+      if (closing) this.#trackCleanup(closing);
+      if (queue.opening) this.#trackCleanup(queue.opening.catch(() => {}));
+    });
+    const pending = previous.then(() => response).catch(() => {}).finally(() => {
       if (this.#operations.get(name) === queue && queue.pending === pending) this.#operations.delete(name);
     });
     queue.pending = pending;
-    return result;
+    return response;
   }
 
   #get(name) {
@@ -79,65 +131,84 @@ export class SessionManager {
     return session;
   }
 
-  #withPage(name, operation) {
+  #withPage(name, operation, signal, cooperative) {
     return this.#run(name, () => {
       const session = this.#get(name);
       const page = session.page();
       if (!page) throw new Error('No open tab in session: ' + name);
       return operation(session, page);
-    });
+    }, signal, cooperative);
   }
 
-  async #launch(session, queue, previous, options) {
-    if (previous) {
-      this.#sessions.delete(session);
-      await previous.browser.close();
+  async #launchBrowser(options) {
+    const playwright = loadPeer('playwright', { optional: true });
+    if (!playwright) return { browser: await launchDirectSession(options) };
+    if (this.#profileDir && options.cdpUrl === undefined) {
+      const { executablePath, engine } = await discoverBrowser(options);
+      if (engine === 'chromium') {
+        const { context, remove } = await launchTrackedChromium(playwright.chromium, executablePath, options, this.#profileDir);
+        return { browser: context.browser(), context, remove };
+      }
     }
+    return { browser: await withBloodwright(playwright.chromium).launch(options) };
+  }
+
+  async #launch(session, queue, previous, options, signal) {
+    if (previous) {
+      await this.#retire(session);
+    }
+    signal?.throwIfAborted();
     if (queue.closed) throw new Error('Session closed: ' + session);
 
-    const playwright = loadPeer('playwright', { optional: true });
-    const browser = playwright
-      ? await withBloodwright(playwright.chromium).launch(options)
-      : await launchDirectSession(options);
+    const { browser, context: trackedContext, remove } = await this.#launchBrowser(options);
+    let closing;
+    const close = () => closing ??= (async () => {
+      await browser.close();
+      await remove?.();
+    })();
     try {
+      signal?.throwIfAborted();
       if (queue.closed) throw new Error('Session closed: ' + session);
-      const context = await browser.newContext();
+      const context = trackedContext ?? await browser.newContext();
+      signal?.throwIfAborted();
       if (queue.closed) throw new Error('Session closed: ' + session);
-      const current = new BrowserSession(browser, context, options);
+      const current = new BrowserSession(context, options, close);
       this.#sessions.set(session, current);
       browser.once('disconnected', () => {
         current.lifetime.abort();
         if (this.#sessions.get(session) === current) this.#sessions.delete(session);
+        if (remove) this.#trackCleanup(close());
       });
       return current;
     } catch (error) {
-      await browser.close();
+      await close();
       throw error;
     }
   }
 
-  open({ session = 'default', url, engine, executablePath, cdpUrl, headless, lowMemory, timeout }) {
+  open({ session = 'default', url, engine, executablePath, cdpUrl, headless, lowMemory, timeout, signal }) {
     const options = { engine, executablePath, cdpUrl, headless, lowMemory, timeout };
     return this.#run(session, async (queue) => {
       let current = this.#sessions.get(session);
       if (!current || selectionOptions.some(key => options[key] !== undefined && options[key] !== current.launchOptions[key])) {
-        queue.opening = this.#launch(session, queue, current, options);
+        const opening = queue.opening = this.#launch(session, queue, current, options, signal);
         try {
-          current = await queue.opening;
+          current = await opening;
         } finally {
-          queue.opening = undefined;
+          if (queue.opening === opening) queue.opening = undefined;
         }
       }
+      signal?.throwIfAborted();
       const page = current.page() ?? (current.activePage = await current.context.newPage());
       const state = current.state(page);
       state.lastSnapshotLines = undefined;
       state.refs.clear();
       await page.goto(url, { timeout });
       return { session, ...await current.info(page) };
-    });
+    }, signal);
   }
 
-  snapshot({ session = 'default', diff = false, interactive = false } = {}) {
+  snapshot({ session = 'default', diff = false, interactive = false, signal } = {}) {
     return this.#withPage(session, async (current, page) => {
       const state = current.state(page);
       const cdp = await current.cdp(page);
@@ -151,10 +222,10 @@ export class SessionManager {
       state.refs = snapshot.refs;
       const { url, title } = await current.info(page);
       return { session, url, title, text, isDiff, changed, refsCount: snapshot.refs.size };
-    });
+    }, signal);
   }
 
-  #target(name, target, operation) {
+  #target(name, target, operation, signal) {
     return this.#withPage(name, async (session, page) => {
       const ref = parseRef(target);
       if (!ref) return operation(page.locator(target), false);
@@ -185,72 +256,72 @@ export class SessionManager {
         await handle?.dispose().catch(() => {});
         await cdp.send('Runtime.releaseObjectGroup', { objectGroup: slot }).catch(() => {});
       }
-    });
+    }, signal);
   }
 
-  click({ session = 'default', target, timeout }) {
-    return this.#target(session, target, element => element.click({ timeout }));
+  click({ session = 'default', target, timeout, signal }) {
+    return this.#target(session, target, element => element.click({ timeout }), signal);
   }
 
-  fill({ session = 'default', target, value, timeout }) {
-    return this.#target(session, target, element => element.fill(value, { timeout }));
+  fill({ session = 'default', target, value, timeout, signal }) {
+    return this.#target(session, target, element => element.fill(value, { timeout }), signal);
   }
 
-  type({ session = 'default', target, text, timeout }) {
+  type({ session = 'default', target, text, timeout, signal }) {
     return this.#target(session, target, (element, isRef) => {
       if (!isRef) return element.pressSequentially(text, { timeout });
       return element.type(text, { timeout });
-    });
+    }, signal);
   }
 
-  press({ session = 'default', target, key, timeout }) {
-    if (!target) return this.#withPage(session, (_, page) => page.keyboard.press(key));
-    return this.#target(session, target, element => element.press(key, { timeout }));
+  press({ session = 'default', target, key, timeout, signal }) {
+    if (!target) return this.#withPage(session, (_, page) => page.keyboard.press(key), signal);
+    return this.#target(session, target, element => element.press(key, { timeout }), signal);
   }
 
-  hover({ session = 'default', target, timeout }) {
-    return this.#target(session, target, element => element.hover({ timeout }));
+  hover({ session = 'default', target, timeout, signal }) {
+    return this.#target(session, target, element => element.hover({ timeout }), signal);
   }
 
-  select({ session = 'default', target, value, timeout }) {
-    return this.#target(session, target, element => element.selectOption(value, { timeout }));
+  select({ session = 'default', target, value, timeout, signal }) {
+    return this.#target(session, target, element => element.selectOption(value, { timeout }), signal);
   }
 
-  text({ session = 'default', target = 'body', timeout } = {}) {
-    return this.#target(session, target, async element => ({ text: await element.innerText({ timeout }) }));
+  text({ session = 'default', target = 'body', timeout, signal } = {}) {
+    return this.#target(session, target, async element => ({ text: await element.innerText({ timeout }) }), signal);
   }
 
-  eval({ session = 'default', expression }) {
-    return this.#withPage(session, async (_, page) => ({ value: await page.evaluate(expression) }));
+  eval({ session = 'default', expression, signal }) {
+    return this.#withPage(session, async (_, page) => ({ value: await page.evaluate(expression) }), signal);
   }
 
-  screenshot({ session = 'default', path, fullPage = false, timeout } = {}) {
+  screenshot({ session = 'default', path, fullPage = false, timeout, signal } = {}) {
     return this.#withPage(session, async (_, page) => {
       const png = await page.screenshot({ path, fullPage, timeout, type: 'png' });
       return path === undefined ? { base64: png.toString('base64') } : { path };
-    });
+    }, signal);
   }
 
-  #navigate(session, method, timeout) {
+  #navigate(session, method, timeout, signal) {
     return this.#withPage(session, async (current, page) => {
       await page[method]({ timeout });
       return { session, ...await current.info(page) };
-    });
+    }, signal);
   }
 
-  back({ session = 'default', timeout } = {}) {
-    return this.#navigate(session, 'goBack', timeout);
+  back({ session = 'default', timeout, signal } = {}) {
+    return this.#navigate(session, 'goBack', timeout, signal);
   }
 
-  forward({ session = 'default', timeout } = {}) {
-    return this.#navigate(session, 'goForward', timeout);
+  forward({ session = 'default', timeout, signal } = {}) {
+    return this.#navigate(session, 'goForward', timeout, signal);
   }
 
-  reload({ session = 'default', timeout } = {}) {
-    return this.#navigate(session, 'reload', timeout);
+  reload({ session = 'default', timeout, signal } = {}) {
+    return this.#navigate(session, 'reload', timeout, signal);
   }
 
-  tabs({ session = 'default' } = {}) {
+  tabs({ session = 'default', signal } = {}) {
     return this.#run(session, async () => {
       const current = this.#get(session);
       const active = current.page();
@@ -258,19 +329,19 @@ export class SessionManager {
         ...await pageInfo(page, index), active: page === active,
       })));
       return { session, tabs };
-    });
+    }, signal);
   }
 
-  newTab({ session = 'default', url, timeout } = {}) {
+  newTab({ session = 'default', url, timeout, signal } = {}) {
     return this.#run(session, async () => {
       const current = this.#get(session);
       const page = current.activePage = await current.context.newPage();
       if (url !== undefined) await page.goto(url, { timeout });
       return { session, ...await current.info(page) };
-    });
+    }, signal);
   }
 
-  switchTab({ session = 'default', index }) {
+  switchTab({ session = 'default', index, signal }) {
     return this.#run(session, async () => {
       const current = this.#get(session);
       const page = current.context.pages()[index];
@@ -278,10 +349,10 @@ export class SessionManager {
       await page.bringToFront();
       current.activePage = page;
       return { session, ...await current.info(page) };
-    });
+    }, signal);
   }
 
-  closeTab({ session = 'default', index } = {}) {
+  closeTab({ session = 'default', index, signal } = {}) {
     return this.#run(session, async () => {
       const current = this.#get(session);
       const pages = current.context.pages();
@@ -290,25 +361,28 @@ export class SessionManager {
       if (!page) throw new Error('No tab at index: ' + tabIndex);
       await page.close();
       return { session, tabIndex };
-    });
+    }, signal);
   }
 
-  wait({ session = 'default', target, timeout }) {
+  wait({ session = 'default', target, timeout, signal }) {
     const milliseconds = typeof target === 'number' || /^\d+$/.test(target) ? Number(target) : undefined;
     if (milliseconds !== undefined) {
       return this.#withPage(session, async (current) => {
-        await delay(operationTimeout(milliseconds), undefined, { signal: current.lifetime.signal });
-      });
+        const lifetime = current.lifetime.signal;
+        await delay(operationTimeout(milliseconds), undefined, {
+          signal: signal ? AbortSignal.any([signal, lifetime]) : lifetime,
+        });
+      }, signal, true);
     }
     return this.#target(session, target, (element, isRef) => isRef
-      ? element.waitForElementState('visible', { timeout }) : element.waitFor({ state: 'visible', timeout }));
+      ? element.waitForElementState('visible', { timeout }) : element.waitFor({ state: 'visible', timeout }), signal);
   }
 
   listSessions() {
     return [...this.#sessions.keys()];
   }
 
-  status({ session = 'default' } = {}) {
+  status({ session = 'default', signal } = {}) {
     return this.#run(session, async () => {
       const current = this.#sessions.get(session);
       const page = current?.page();
@@ -316,25 +390,29 @@ export class SessionManager {
         session, open: Boolean(current), tabs: current?.context.pages().length ?? 0,
         ...(page ? await current.info(page) : { url: null, title: null, tabIndex: null }),
       };
-    });
+    }, signal);
   }
 
-  async close({ session = 'default' } = {}) {
+  async close({ session = 'default', signal } = {}) {
+    signal?.throwIfAborted();
     const queue = this.#operations.get(session);
     if (queue) {
       queue.closed = true;
       this.#operations.delete(session);
     }
-    const current = this.#sessions.get(session);
-    this.#sessions.delete(session);
-    if (current) await current.browser.close();
+    const closing = this.#retire(session);
+    if (closing) {
+      this.#trackCleanup(closing);
+      await closing;
+    }
     await queue?.opening?.catch(() => {});
-    return { session, closed: Boolean(current) };
+    return { session, closed: Boolean(closing) };
   }
 
   async closeAll() {
     const names = new Set([...this.#sessions.keys(), ...this.#operations.keys()]);
     const results = await Promise.allSettled([...names].map(session => this.close({ session })));
+    results.push(...await Promise.allSettled(this.#cleanups));
     const failure = results.find(result => result.status === 'rejected');
     if (failure) throw failure.reason;
   }
