@@ -14,8 +14,8 @@ node benchmarks/run.mjs --runs 5 --json results.json --markdown results.md
 
 `--smoke` runs all three workloads once for each of the three Chrome configurations.
 The default is three runs per configuration/workload. The reports use medians of
-successful trials; JSON includes individual timings, PSS, RSS and sampled process
-counts. Failed trials are reported and produce exit status 1; usage/setup errors
+successful trials; JSON includes individual timings, PSS, RSS, private and committed
+memory, and sampled process counts. Failed trials are reported and produce exit status 1; usage/setup errors
 produce status 2.
 
 - **Blank tab:** time to launch the browser and open a configured page, excluding
@@ -39,10 +39,22 @@ run the harness only with trusted local fixtures.
 
 Browser startup PSS samples the browser process tree. Total PSS also includes the
 fresh Node worker (including Playwright's driver when used), not the parent runner
-or fixture server. PSS apportions shared pages; summed RSS counts them per process.
-Exited processes are omitted. Peak is the largest observed total PSS (startup,
-workload samples at roughly 50 ms intervals, and steady); brief spikes or processes
-that reparent between samples can be missed. Steady is sampled after the workload
+or fixture server. Each sample sums four metrics over the process tree:
+
+- **PSS:** resident memory with shared pages apportioned across processes.
+- **RSS:** resident memory with shared pages counted once per process, so it
+  overstates multi-process browsers such as Chrome.
+- **Private:** resident pages no other process maps (USS).
+- **Committed:** `VmData` + `VmStk` from `/proc/<pid>/status`, private writable
+  address space whether or not it is resident. This is the closest per-process
+  Linux analog to Windows commit charge (Private Bytes), not the same counter:
+  Linux overcommits, so allocators that reserve large writable regions upfront
+  score high here even when little of it is touched.
+
+Exited processes are omitted. Each peak column is the largest value of that metric
+across startup, workload samples at roughly 50 ms intervals, and steady, so peaks
+can come from different samples; brief spikes or processes that reparent between
+samples can be missed. Steady is sampled after the workload
 and before cleanup; for a blank tab, startup, peak and steady are the same sample.
 
 Expect browser memory to dominate, with direct CDP potentially reducing client

@@ -120,6 +120,20 @@ The [PR #20 results](https://github.com/raihankhan-rk/bloodwright/pull/20) are f
 | Playwright Chromium `161.0.8219.4` | SPA navigation (peak PSS) | 42.5 / 424.5 | 56.3 / 389.6 | 37.7 / 323.1 |
 | Playwright Chromium `161.0.8219.4` | Computer-use loop (peak PSS) | 206.3 / 435.5 | 233.8 / 397.4 | 195.0 / 325.9 |
 
+### Linux: memory metric matters
+
+Multi-process Chrome looks much bigger in summed RSS than in PSS, because RSS counts each shared page once per process. The computer-use loop below shows every metric the [harness](benchmarks/README.md) reports, as five-run peak medians in MiB for browser plus Node. It ran from the `0.1.0-alpha.4` source checkout with Playwright `1.66.1`, Chrome for Testing `156.0.8078.47` and Blood Browser `0.1.12` on a 4-CPU, 16 GiB Linux VM.
+
+| Configuration | PSS | RSS | Private | Committed |
+| --- | ---: | ---: | ---: | ---: |
+| Stock Playwright + Chrome | 347.8 | 1,064.2 | 205.0 | 3,160.0 |
+| `bloodwright-core` adapter + Chrome | 284.7 | 809.9 | 160.1 | 2,344.2 |
+| `bloodwright-core/direct` + Chrome | 224.2 | 746.0 | 97.5 | 2,266.2 |
+| `bloodwright-core` adapter + Blood Browser | 136.9 | 183.6 | 104.1 | 293.6 |
+| `bloodwright-core/direct` + Blood Browser | 66.5 | 99.8 | 40.5 | 167.2 |
+
+Against stock Playwright + Chrome, the adapter with Blood Browser used 2.5x less PSS but 5.8x less RSS. Committed is Linux's private writable address space, an analog of Windows commit charge rather than the same counter; Blood Browser's Windows build may allocate differently, so check commit on Windows separately.
+
 ### macOS: headless stock browser
 
 A separate headless stock Chrome/Chromium comparison reported wins in **5 of 5 runs** for `bloodwright-core/direct` versus stock Playwright: **1.41 s vs. 1.82 s** and **783 vs. 1,040 MiB RSS** (direct vs. stock). PR #20 does not specify the macOS browser build or package versions. RSS counts shared memory differently from Linux PSS, so don't compare the memory totals across these benchmarks.

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openBrowser } from './browser.mjs';
-import { processChildren, sampleMemory } from './memory.mjs';
+import { maxMemory, processChildren, sampleMemory } from './memory.mjs';
 import { runWorkload } from './workloads.mjs';
 
 /** @typedef {import('./browser.mjs').Configuration} Configuration */
@@ -26,7 +26,7 @@ async function measure({ configuration, workload, origin }) {
     const controller = new AbortController();
     async function sample() {
       const memory = await sampleMemory(process.pid);
-      if (memory.pssMiB > peak.pssMiB) peak = memory;
+      peak = maxMemory(peak, memory);
       return memory;
     }
     const sampling = workload === 'blank-tab' ? Promise.resolve() : (async () => {

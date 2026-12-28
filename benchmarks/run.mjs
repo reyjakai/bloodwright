@@ -63,8 +63,8 @@ function markdown(report) {
   const lines = [
     '# Bloodwright benchmark',
     '',
-    '| Configuration | CDP version | Workload | Passed | Failed | Median ms | Browser startup PSS MiB | Total startup PSS MiB | Total peak PSS MiB | Total steady PSS MiB |',
-    '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Configuration | CDP version | Workload | Passed | Failed | Median ms | Browser startup PSS MiB | Total startup PSS MiB | Total peak PSS MiB | Total steady PSS MiB | Total peak RSS MiB | Total peak private MiB | Total peak committed MiB |',
+    '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
   for (const { name } of report.configurations) {
     for (const workload of workloads) {
@@ -77,6 +77,9 @@ function markdown(report) {
         measurements.map(data => data.startup.pssMiB),
         measurements.map(data => data.peak.pssMiB),
         measurements.map(data => data.steady.pssMiB),
+        measurements.map(data => data.peak.rssMiB),
+        measurements.map(data => data.peak.privateMiB),
+        measurements.map(data => data.peak.committedMiB),
       ];
       lines.push(`| ${[name, versions, workload, measurements.length, rows.length - measurements.length, ...metrics.map(median)].join(' | ')} |`);
     }

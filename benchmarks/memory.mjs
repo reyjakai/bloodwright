@@ -1,6 +1,11 @@
 import { readdir, readFile } from 'node:fs/promises';
 
-/** @typedef {{ pssMiB: number, rssMiB: number, processCount: number }} Memory */
+/**
+ * PSS apportions shared pages; RSS counts them once per process; private is unshared
+ * resident memory (USS). Committed sums VmData + VmStk: private writable address space,
+ * resident or not. It is the closest per-process Linux analog to Windows commit charge.
+ * @typedef {{ pssMiB: number, rssMiB: number, privateMiB: number, committedMiB: number, processCount: number }} Memory
+ */
 
 /** @param {unknown} error */
 function disappeared(error) {
@@ -15,6 +20,21 @@ async function readProcess(pid, file) {
   } catch (error) {
     if (!disappeared(error)) throw error;
   }
+}
+
+/** @param {string} text @param {string} name */
+function field(text, name) {
+  const match = new RegExp(`^${name}:\\s+(\\d+) kB$`, 'm').exec(text);
+  return match ? Number(match[1]) : undefined;
+}
+
+/** @param {Memory} a @param {Memory} b @returns {Memory} */
+export function maxMemory(a, b) {
+  return {
+    pssMiB: Math.max(a.pssMiB, b.pssMiB), rssMiB: Math.max(a.rssMiB, b.rssMiB),
+    privateMiB: Math.max(a.privateMiB, b.privateMiB), committedMiB: Math.max(a.committedMiB, b.committedMiB),
+    processCount: Math.max(a.processCount, b.processCount),
+  };
 }
 
 export async function processChildren() {
@@ -48,16 +68,28 @@ export async function sampleMemory(rootPid, children) {
   }
   let pssKiB = 0;
   let rssKiB = 0;
+  let privateKiB = 0;
+  let committedKiB = 0;
   let processCount = 0;
   await Promise.all([...pids].map(async pid => {
-    const rollup = await readProcess(pid, 'smaps_rollup');
-    if (rollup === undefined) return;
-    const pss = /^Pss:\s+(\d+) kB$/m.exec(rollup);
-    const rss = /^Rss:\s+(\d+) kB$/m.exec(rollup);
-    if (!pss || !rss) throw new Error(`Missing PSS or RSS for PID ${pid}`);
-    pssKiB += Number(pss[1]);
-    rssKiB += Number(rss[1]);
+    const [rollup, status] = await Promise.all([readProcess(pid, 'smaps_rollup'), readProcess(pid, 'status')]);
+    if (rollup === undefined || status === undefined) return;
+    const pss = field(rollup, 'Pss');
+    const rss = field(rollup, 'Rss');
+    const privateClean = field(rollup, 'Private_Clean');
+    const privateDirty = field(rollup, 'Private_Dirty');
+    if ([pss, rss, privateClean, privateDirty].includes(undefined)) {
+      throw new Error(`Missing PSS, RSS or private memory for PID ${pid}`);
+    }
+    // Kernel threads and zombies report no VmData.
+    committedKiB += (field(status, 'VmData') ?? 0) + (field(status, 'VmStk') ?? 0);
+    pssKiB += Number(pss);
+    rssKiB += Number(rss);
+    privateKiB += Number(privateClean) + Number(privateDirty);
     processCount++;
   }));
-  return { pssMiB: pssKiB / 1024, rssMiB: rssKiB / 1024, processCount };
+  return {
+    pssMiB: pssKiB / 1024, rssMiB: rssKiB / 1024, privateMiB: privateKiB / 1024,
+    committedMiB: committedKiB / 1024, processCount,
+  };
 }
