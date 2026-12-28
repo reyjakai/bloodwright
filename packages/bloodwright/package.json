@@ -67,6 +67,7 @@
     "index.d.ts",
     "direct.js",
     "direct.d.ts",
+    "cdp-transport.js",
     "direct-session.js",
     "playwright-peer.js",
     "test.js",

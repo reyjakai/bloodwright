@@ -77,4 +77,6 @@ try {
 }
 ```
 
+Use `launchDirect()` to start a local browser instead. It uses a private CDP pipe on POSIX and WebSocket on Windows. Pass `{ transport: 'websocket' }` to opt into WebSocket locally. Connecting to an existing browser with `cdpUrl` or `connectDirect()` still uses WebSocket.
+
 See the [migration guide](https://github.com/raihankhan-rk/bloodwright/blob/main/docs/MIGRATION.md) and the [repository](https://github.com/raihankhan-rk/bloodwright) for more. Licensed under Apache 2.0.

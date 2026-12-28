@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { launchBrowser, operationTimeout } from './launcher.js';
+import { pipeTransport, webSocketTransport } from './cdp-transport.js';
+import { launchBrowser, launchBrowserPipe, operationTimeout } from './launcher.js';
 
 const maxDiscoveryBytes = 65_536;
 
@@ -93,21 +94,20 @@ async function openWebSocket(url, timeout) {
 }
 
 export class CDPClient extends EventEmitter {
-  #socket;
+  #transport;
   #timeout;
   #pending = new Map();
   #id = 0;
   #finished = false;
   #local;
 
-  constructor(socket, timeout, local) {
+  constructor(transport, timeout, local) {
     super();
-    this.#socket = socket;
+    this.#transport = typeof transport.addEventListener === 'function' ? webSocketTransport(transport) : transport;
     this.#timeout = timeout;
     this.#local = local;
-    socket.addEventListener('message', ({ data }) => this.#handle(data));
-    socket.addEventListener('error', () => this.#finish('CDP WebSocket failed'));
-    socket.addEventListener('close', () => this.#finish('CDP WebSocket closed'));
+    const finish = reason => this.#finish(reason);
+    this.#transport.listen({ message: data => this.#handle(data), error: finish, close: finish });
   }
 
   get pid() {
@@ -122,7 +122,7 @@ export class CDPClient extends EventEmitter {
       reject(new Error(reason));
     }
     this.#pending.clear();
-    this.#socket.close();
+    this.#transport.close();
     if (this.#local) void this.#local.close().catch(() => {});
     this.emit('disconnect');
   }
@@ -155,7 +155,7 @@ export class CDPClient extends EventEmitter {
   }
 
   async send(method, params = {}, sessionId) {
-    if (this.#finished || this.#socket.readyState !== WebSocket.OPEN) throw new Error('CDP client is closed');
+    if (this.#finished || !this.#transport.isOpen()) throw new Error('CDP client is closed');
     const id = ++this.#id;
     const payload = JSON.stringify({ id, method, params, sessionId });
     return new Promise((resolve, reject) => {
@@ -165,7 +165,7 @@ export class CDPClient extends EventEmitter {
       }, this.#timeout) : undefined;
       this.#pending.set(id, { resolve, reject, timer });
       try {
-        this.#socket.send(payload);
+        this.#transport.send(payload);
       } catch (error) {
         this.#pending.delete(id);
         clearTimeout(timer);
@@ -186,6 +186,18 @@ async function connect(endpoint, timeout, local) {
   return new CDPClient(socket, timeout, local);
 }
 
+async function launchPipe(options, timeout) {
+  const local = await launchBrowserPipe(options);
+  const client = new CDPClient(pipeTransport(local.pipeIn, local.pipeOut), timeout, local);
+  try {
+    await client.send('Browser.getVersion');
+    return client;
+  } catch (error) {
+    await client.close();
+    throw new Error('Browser exited before its DevTools pipe was ready or did not respond: ' + error.message, { cause: error });
+  }
+}
+
 export async function connectDirect(endpoint, { timeout } = {}) {
   return connect(endpoint, operationTimeout(timeout));
 }
@@ -193,6 +205,9 @@ export async function connectDirect(endpoint, { timeout } = {}) {
 export async function launchDirect(options = {}) {
   const timeout = operationTimeout(options.timeout);
   if (options.cdpUrl !== undefined) return connect(options.cdpUrl, timeout);
+  if (options.transport === 'pipe' || (options.transport !== 'websocket' && process.platform !== 'win32')) {
+    return launchPipe(options, timeout);
+  }
   const local = await launchBrowser(options);
   try {
     return await connect(local.endpoint, timeout, local);

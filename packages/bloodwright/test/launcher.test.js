@@ -206,6 +206,11 @@ test('launches Chrome, evaluates over direct CDP, and closes the owned process',
   const client = await launchDirect(chromeOptions);
   t.after(() => client.close());
   const { pid } = client;
+  if (process.platform === 'linux') {
+    const flags = (await readFile('/proc/' + pid + '/cmdline', 'utf8')).split('\0');
+    assert.ok(flags.includes('--remote-debugging-pipe'));
+    assert.ok(!flags.some(flag => flag.startsWith('--remote-debugging-port')));
+  }
   const profile = await procProfile(pid);
   const { targetId } = await client.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await client.send('Target.attachToTarget', { targetId, flatten: true });
@@ -215,6 +220,36 @@ test('launches Chrome, evaluates over direct CDP, and closes the owned process',
   await client.close();
   await assertExited(pid, profile);
   await assert.rejects(client.send('Browser.getVersion'), /closed/);
+});
+
+test('forced WebSocket transport launches and evaluates over direct CDP', chromeTest, async (t) => {
+  const client = await launchDirect({ ...chromeOptions, transport: 'websocket' });
+  t.after(() => client.close());
+  assert.match((await client.send('Browser.getVersion')).product, /Chrome/);
+  if (process.platform === 'linux') {
+    const flags = (await readFile('/proc/' + client.pid + '/cmdline', 'utf8')).split('\0');
+    assert.ok(flags.includes('--remote-debugging-port=0'));
+  }
+});
+
+test('launches and evaluates on a startup page over the direct CDP pipe', {
+  ...chromeTest, skip: chromeTest.skip || (process.platform === 'win32' && 'Requires POSIX pipes'),
+}, async (t) => {
+  const url = 'data:text/html,<title>Pipe startup</title>';
+  const client = await launchDirect({ ...chromeOptions, args: [url], transport: 'pipe' });
+  t.after(() => client.close());
+  const deadline = performance.now() + 5_000;
+  let target;
+  do {
+    const { targetInfos } = await client.send('Target.getTargets');
+    target = targetInfos.find(info => info.url === url && info.title === 'Pipe startup');
+    if (target) break;
+    await delay(25);
+  } while (performance.now() < deadline);
+  assert.ok(target, 'Chrome should open the launch URL');
+  const { sessionId } = await client.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+  const { result } = await client.send('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, sessionId);
+  assert.equal(result.value, 'Pipe startup');
 });
 
 test('attaches via HTTP CDP discovery without stopping the external browser', chromeTest, async (t) => {

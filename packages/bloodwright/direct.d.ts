@@ -9,6 +9,8 @@ export interface LaunchOptions extends ConnectOptions {
   engine?: 'auto' | 'blood' | 'chromium';
   executablePath?: string;
   cdpUrl?: string;
+  /** Local CDP transport; defaults to pipe on POSIX and WebSocket on Windows. Ignored with `cdpUrl`. */
+  transport?: 'pipe' | 'websocket';
   headless?: boolean;
   args?: string[];
   /** Installed browser to run, e.g. 'chrome', 'msedge', or 'chromium' (Playwright's download). */

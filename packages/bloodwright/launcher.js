@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { access, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -197,7 +198,7 @@ function mergeFeatures(defaults, args) {
 export function launchArgs(engine, profile, {
   headless = true, args = [], lowMemory = true, chromiumSandbox, ignoreDefaultArgs = false, proxy,
   autoplay = false, muteAudio = false,
-} = {}) {
+} = {}, pipe = false) {
   if (typeof ignoreDefaultArgs !== 'boolean' && !Array.isArray(ignoreDefaultArgs)) {
     throw new TypeError('ignoreDefaultArgs must be a boolean or an array of flags');
   }
@@ -212,7 +213,8 @@ export function launchArgs(engine, profile, {
     }
   }
   return [
-    '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', '--user-data-dir=' + profile,
+    ...(pipe ? ['--remote-debugging-pipe'] : ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0']),
+    '--user-data-dir=' + profile,
     ...(chromiumSandbox === false ? ['--no-sandbox'] : []),
     ...(proxy ? proxyArgs(proxy) : []),
     ...(engine === 'chromium' ? mediaArgs(autoplay, muteAudio) : []),
@@ -300,7 +302,16 @@ async function exitsWithin(exited, ms) {
   }
 }
 
-export async function launchBrowser(options = {}) {
+export function launchBrowser(options = {}) {
+  return launchLocal(options, false);
+}
+
+export async function launchBrowserPipe(options = {}) {
+  if (windows) throw new Error('CDP pipe transport requires POSIX');
+  return launchLocal(options, true);
+}
+
+async function launchLocal(options, pipeTransport) {
   const timeout = operationTimeout(options.timeout);
   const browser = await discoverBrowser(options);
   const profile = await mkdtemp(join(tmpdir(), 'bloodwright-'));
@@ -308,13 +319,13 @@ export async function launchBrowser(options = {}) {
   let startupPage;
   try {
     // Chromium exits when this pipe closes, so it cannot outlive a killed or crashed parent.
-    const pipe = browser.engine === 'chromium';
-    const flags = launchArgs(browser.engine, profile, options);
+    const lifecyclePipe = browser.engine === 'chromium' && !pipeTransport;
+    const flags = launchArgs(browser.engine, profile, options, pipeTransport);
     // Blood Browser's own `about:blank` does not count; only a page the caller asked for does.
-    startupPage = pipe ? !flags.includes('--no-startup-window') : opensPage(options.args);
-    child = spawn(browser.executablePath, pipe ? ['--remote-debugging-pipe', ...flags] : flags, {
+    startupPage = browser.engine === 'chromium' ? !flags.includes('--no-startup-window') : opensPage(options.args);
+    child = spawn(browser.executablePath, lifecyclePipe ? ['--remote-debugging-pipe', ...flags] : flags, {
       env: browserEnvironment(options.env),
-      stdio: ['ignore', 'ignore', 'pipe', ...(pipe ? ['pipe', 'pipe'] : [])],
+      stdio: ['ignore', 'ignore', 'pipe', ...(lifecyclePipe || pipeTransport ? ['pipe', 'pipe'] : [])],
       detached: !windows,
       windowsHide: true,
     });
@@ -333,7 +344,11 @@ export async function launchBrowser(options = {}) {
   let advertised;
   let announce;
   const announced = new Promise((resolve) => { announce = resolve; });
-  for (const stream of child.stdio.slice(3)) stream.on('error', () => {}).resume();
+  const pipes = child.stdio.slice(3);
+  for (const stream of pipes) {
+    stream.on('error', () => {});
+    if (!pipeTransport) stream.resume();
+  }
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (chunk) => {
     if (advertised) return;
@@ -346,6 +361,7 @@ export async function launchBrowser(options = {}) {
   function close() {
     return cleanup ??= (async () => {
       try {
+        if (pipeTransport) for (const stream of pipes) stream.destroy();
         if (child.pid && !windows) {
           signalProcess(child, 'SIGTERM', true);
           if (!await groupExitsWithin(child.pid, 4000)) {
@@ -364,6 +380,11 @@ export async function launchBrowser(options = {}) {
   }
   const deadline = timeout ? performance.now() + timeout : Infinity;
   try {
+    if (pipeTransport) {
+      await once(child, 'spawn');
+      const [pipeIn, pipeOut] = pipes;
+      return { pid: child.pid, pipeIn, pipeOut, close, startupPage };
+    }
     while (performance.now() < deadline) {
       if (spawnError) throw spawnError;
       if (exited || child.exitCode !== null || child.signalCode !== null) {

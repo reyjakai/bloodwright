@@ -11,7 +11,7 @@ export async function check(endpoint: string): Promise<Browser> {
   await cdp.send<{ product: string }>('Browser.getVersion');
   cdp.on('event', (event) => event.method.toUpperCase());
   await cdp.close();
-  const local = await launchDirect({ engine: 'chromium', lowMemory: false });
+  const local = await launchDirect({ engine: 'chromium', lowMemory: false, transport: 'websocket' });
   await local.close();
   const browser = await chromium.launch({ cdpUrl: endpoint });
   await browser.newContext(devices['Desktop Chrome']);
