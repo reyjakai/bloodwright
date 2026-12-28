@@ -8,7 +8,7 @@ For an issue in Blood, Blood Browser, or Playwright itself, follow that upstream
 
 ## Current security posture
 
-Security fixes target the latest release, currently `0.1.0` (`bloodwright-core` on npm, `bloodwright` on PyPI). The `0.1.0` alpha prereleases are unsupported; upgrade to `0.1.0`.
+Security fixes target the latest release, currently `0.2.0` (`bloodwright-core` on npm, `bloodwright` on PyPI). Earlier releases, including `0.1.0` and its alpha prereleases, are unsupported; upgrade to `0.2.0`.
 
 Bloodwright launches and drives the browser you choose; it does not add a sandbox of its own. With Chrome or Chromium, keep Chromium's sandbox enabled. Treat browser debugging endpoints as privileged and keep them local or otherwise isolated.
 

@@ -11,7 +11,7 @@
   <a href="https://pepy.tech/projects/bloodwright"><img alt="PyPI downloads: bloodwright" src="https://static.pepy.tech/badge/bloodwright"></a>
   <a href="https://www.npmjs.com/package/bloodwright-core"><img alt="npm downloads/month: bloodwright-core" src="https://img.shields.io/npm/dm/bloodwright-core"></a>
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
-  <img alt="Status: 0.1.0 stable" src="https://img.shields.io/badge/status-0.1.0%20stable-2e7d32">
+  <img alt="Status: 0.2.0 stable" src="https://img.shields.io/badge/status-0.2.0%20stable-2e7d32">
   <img alt="Node.js 22.4+" src="https://img.shields.io/badge/Node.js-22.4%2B-3c873a">
   <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab">
 </p>
@@ -26,7 +26,7 @@
   <a href="#contribute">Contribute</a>
 </p>
 
-**Stable `0.1.0`.** The Playwright adapter, `bloodwright-core/direct`, the CLI, and the MCP server are released as `bloodwright-core` on npm and `bloodwright` on PyPI. Full Playwright parity and native-driver performance have not been established; see [limitations](#limitations-and-caveats). Blood Browser is optional; it uses unaudited TLS, and its workers are not a security sandbox. Use it only with trusted fixtures and no credentials. See the [security policy](SECURITY.md).
+**Stable `0.2.0`.** The Playwright adapter, `bloodwright-core/direct`, the `bloodwright test` runner, the CLI, and the MCP server are released as `bloodwright-core` on npm and `bloodwright` on PyPI. Full Playwright parity and native-driver performance have not been established; see [limitations](#limitations-and-caveats). Blood Browser is optional; it uses unaudited TLS, and its workers are not a security sandbox. Use it only with trusted fixtures and no credentials. See the [security policy](SECURITY.md).
 
 ## Quickstart
 
@@ -70,7 +70,14 @@ with sync_playwright() as p:
 
 If you only need raw CDP, use `pip install bloodwright` or `uv add bloodwright` without the extra. See the [Python package guide](python/README.md) for a direct CDP example and the [migration guide](docs/MIGRATION.md#swap-the-import) for async Playwright.
 
-## What's new in `0.1.0`
+## What's new in `0.2.0`
+
+- **Lightweight test runner:** `bloodwright test ./tests --workers 2` runs a subset of Playwright specs over direct CDP without loading Playwright. It supports the `page` fixture, CSS and basic role/text locators, hooks, and `test.use({ viewport, baseURL })`; use `playwright test` with the adapter for configs, projects, custom fixtures, and the full API. See the [lightweight runner](packages/bloodwright/README.md#lightweight-runner).
+- **CDP pipe for direct launches:** On Linux and macOS, `launchDirect()` talks to a local browser over a private CDP pipe (fd 3/4) instead of a WebSocket. Pass `{ transport: 'websocket' }` to opt out; Windows, `cdpUrl`, and `connectDirect()` still use WebSocket.
+- **Key presses in direct CDP:** `DirectPage.press` sends correct virtual-key codes for punctuation and non-ASCII characters, and `pressSequentially` types tabs as `Tab`.
+- **Windows daemon:** Claiming and cleaning up the daemon directory retries on `EBUSY`.
+
+## Also in `0.1.0`
 
 `0.1.0` is the first stable release on npm and PyPI. It hardens what the `0.1.0` alphas shipped:
 

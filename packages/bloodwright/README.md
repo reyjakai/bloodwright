@@ -2,7 +2,7 @@
 
 Browser-agnostic, low-resource Playwright drop-in for Chrome, Chromium, Edge, Brave, [Blood Browser](https://github.com/context-dot-dev/blood-browser), or any CDP-compatible browser.
 
-**Status: stable `0.1.0`.** Bloodwright reuses Playwright: it launches local Chrome and Chromium through Playwright's pipe and attaches to other CDP browsers, so you keep Playwright's locators and assertions, subject to your browser's support. Full Playwright parity has not been established.
+**Status: stable `0.2.0`.** Bloodwright reuses Playwright: it launches local Chrome and Chromium through Playwright's pipe and attaches to other CDP browsers, so you keep Playwright's locators and assertions, subject to your browser's support. Full Playwright parity has not been established.
 
 ## Install
 
