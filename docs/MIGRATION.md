@@ -166,6 +166,22 @@ The Playwright-protocol endpoint is **not** a CDP URL. Match the Playwright clie
 
 </details>
 
+## Bot detection and user agents
+
+Bloodwright does not hide automation. It adds no stealth patches and does not change the user agent. Sites with bot protection can detect it the same way they detect stock Playwright.
+
+Measured with `bloodwright-core` `0.1.0-alpha.4`, Playwright `1.66.1`, Chromium `161.0.8219.4`, and Blood Browser `0.1.12` on Linux:
+
+| Browser | Default user agent | Other signals |
+| --- | --- | --- |
+| Chromium, headless | `... HeadlessChrome/161.0.0.0 Safari/537.36`, the same string stock Playwright sends with `channel: 'chromium'` | `navigator.webdriver` is `true` |
+| Chromium, `headless: false` | `... Chrome/161.0.0.0 Safari/537.36` | `navigator.webdriver` is `true` |
+| Blood Browser | `... Chrome/151.0.0.0 Safari/537.36 blood-browser/0.1`, which no other browser sends | `navigator.webdriver` is `true`, `navigator.userAgentData.brands` is `blood-browser`, the WebGL renderer is `Blood software rasterizer`, there are no plugins, and `window.chrome` is undefined |
+
+The Playwright `userAgent` context option works with both browsers. On Blood Browser it replaces the user agent string but not the client hints brand or the WebGL renderer, so a fingerprinting script can still identify it.
+
+Use Bloodwright on sites you own or are allowed to automate. If a site blocks automation, ask its owner for access or an allowlisted test environment.
+
 ## WebDriver BiDi browsers
 
 Bloodwright's own launcher, direct client, CLI, and MCP server speak CDP. Browsers that speak only [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/), such as [Hemoglobin](https://github.com/G-man3207/Hemoglobin), run through the stock Playwright `firefox` export with the `moz-firefox` channel:
