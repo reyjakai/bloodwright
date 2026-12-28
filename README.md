@@ -122,7 +122,21 @@ The [migration guide](docs/MIGRATION.md) also covers Python async, stock Java an
 
 ## Benchmarks
 
-**On the same stock Chrome or Chromium binary, the JS/TS direct CDP path was faster and used less memory than stock Playwright in all three Linux workloads on both browsers.** The default Playwright-compatible adapter used **8–17% less memory** across the same rows (16–17% on Chrome, 8–12% on Chromium), but it was faster in some workloads and slower in others.
+**With `0.2.0`, the `bloodwright test` runner ran an 80-spec suite with 4 workers in 4.93 s and 723 MiB PSS on Chrome 156: 3.45x faster and 43% less memory than `Thimorrow/bloodwright`, and 3.19x faster and 52% less memory than stock Playwright `1.66.1`.** On the same stock Chrome or Chromium binary, the JS/TS direct CDP path was also faster and used less memory than stock Playwright in all three Linux library workloads. The default Playwright-compatible adapter used **8–17% less memory** across those rows (16–17% on Chrome, 8–12% on Chromium), but it was faster in some workloads and slower in others.
+
+### Test runner: `bloodwright test` (`0.2.0`)
+
+![bloodwright test 0.2.0: 80 specs with 4 workers in 4.93 s and 723 MiB PSS, vs. 8.56 s / 1,409 MiB for the Bloodwright adapter, 15.74 s / 1,519 MiB for Playwright 1.66.1, and 17.00 s / 1,279 MiB for Thimorrow/bloodwright](docs/assets/benchmarks.png)
+
+Each runner ran the same Playwright specs against the same Chrome for Testing `156.0.8078.47` binary, headless with the sandbox on, with Node `25.9.0` on a 4-CPU Linux x64 VM. Bloodwright ran from the `main` checkout that shipped as `0.2.0` ([#40](https://github.com/raihankhan-rk/bloodwright/pull/40)), against `Thimorrow/bloodwright` at `30c57ba` and Playwright `1.66.1`. Each cell shows the median of five alternating runs: wall time / total process-tree PSS (browser plus Node). All 60 trials passed. The Bloodwright adapter row runs the specs through `@playwright/test` with `bloodwright-core/test`.
+
+| Workload | `bloodwright test` | Bloodwright adapter | Stock Playwright `1.66.1` | `Thimorrow/bloodwright` |
+| --- | ---: | ---: | ---: | ---: |
+| 6 specs, 1 worker | **756 ms / 248 MiB** | 2,019 ms / 460 MiB | 2,296 ms / 518 MiB | 1,980 ms / 439 MiB |
+| 6 specs, 2 workers | **776 ms / 432 MiB** | 1,642 ms / 659 MiB | 2,106 ms / 767 MiB | 1,874 ms / 732 MiB |
+| 80 specs, 4 workers | **4.93 s / 723 MiB** | 8.56 s / 1,409 MiB | 15.74 s / 1,519 MiB | 17.00 s / 1,279 MiB |
+
+`bloodwright test` supports a subset of Playwright Test (see the [lightweight runner](packages/bloodwright/README.md#lightweight-runner)); suites that need configs, projects, or custom fixtures still run through the adapter.
 
 ### Linux: Chrome 156 and Chromium 161
 
@@ -165,7 +179,7 @@ The default adapter still uses Playwright's driver. It launches local Chrome and
 
 - **Launch options:** Managed `chromium.launch` rejects Playwright options it does not handle, such as `firefoxUserPrefs` or `tracesDir`. The Python package does not support `downloads_path` or `proxy`.
 - **Blood Browser compatibility:** Blood Browser `0.1.12` loads at most 1,024 ES modules per page and stops at an import depth of 192. Apps served unbundled, such as a Vite dev server, can exceed that: lazy routes then fail with `Failed to fetch dynamically imported module` and the tests time out. Run such suites on Chrome or Chromium, or against a production build. Its web-platform and CDP coverage is still incomplete; check your suite before you compare timings.
-- **Real test suites:** The adapter keeps Playwright's driver and test runner, so on stock Chromium expect a suite to take about as long as stock Playwright. On a 4-CPU Linux VM with 2 workers and the same Chromium headless shell `160.0.8195.19`, 32 motion and UI specs from an open-source Vite app took a median of 130.5 s with stock Playwright `1.66.0` and 119.8 s with the adapter over two alternating runs, all passing. Measure your own suite with the [suite benchmark](benchmarks/README.md#real-playwright-test-suites).
+- **Real test suites:** The adapter keeps Playwright's driver and test runner, so on stock Chromium expect a suite to take about as long as stock Playwright; only the [`bloodwright test` runner](#test-runner-bloodwright-test-020) skips Playwright. On a 4-CPU Linux VM with 2 workers and the same Chromium headless shell `160.0.8195.19`, 32 motion and UI specs from an open-source Vite app took a median of 130.5 s with stock Playwright `1.66.0` and 119.8 s with the adapter over two alternating runs, all passing. Measure your own suite with the [suite benchmark](benchmarks/README.md#real-playwright-test-suites).
 - **Low-memory tradeoffs:** The defaults change browser behavior, including disabling the back/forward cache. Use `lowMemory: false` / `low_memory=False` if your tests depend on behavior changed by those flags.
 - **Media and codecs:** `autoplay` and `muteAudio` / `mute_audio` apply only when Bloodwright launches a Chromium-family browser, not when it attaches to an existing CDP endpoint. Codec availability depends on the browser build. Blood Browser ignores these options; its media playback and codec support depend on the upstream browser.
 - **Agent CLI and MCP server:** The CLI daemon and the stdio MCP server run in their own process. On a short scripted task, that adds startup time and memory compared with calling stock Playwright in-process. The [CLI/MCP benchmark](benchmarks/README.md#stateful-cli-and-mcp-comparison) compares them with other agent tools, such as `@playwright/mcp`. Diff snapshots shrink output only between snapshots of the same page. After a navigation, the next snapshot is a full snapshot with new refs.
