@@ -278,11 +278,20 @@ class DirectPage extends EventEmitter {
       PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39,
       ArrowDown: 40, Insert: 45, Delete: 46, Meta: 91,
     };
+    const punctuation = {
+      ')': 48, '!': 49, '@': 50, '#': 51, '$': 52, '%': 53, '^': 54, '&': 55, '*': 56, '(': 57,
+      ';': 186, ':': 186, '=': 187, '+': 187, ',': 188, '<': 188, '-': 189, '_': 189,
+      '.': 190, '>': 190, '/': 191, '?': 191, '`': 192, '~': 192,
+      '[': 219, '{': 219, '\\': 220, '|': 220, ']': 221, '}': 221, "'": 222, '"': 222,
+    };
     const value = key === 'Space' ? ' ' : mask & 8 && /^[a-z]$/.test(key) ? key.toUpperCase() : key;
     const char = [...value].length === 1;
-    const virtualKey = Object.hasOwn(codes, value) ? codes[value]
-      : char ? value.toUpperCase().charCodeAt(0) : /^F(?:[1-9]|1[0-2])$/.test(value) ? 111 + Number(value.slice(1)) : 0;
-    if (!virtualKey) throw new Error('Unknown key: ' + key);
+    const namedVirtualKey = Object.hasOwn(codes, value) ? codes[value]
+      : /^F(?:[1-9]|1[0-2])$/.test(value) ? 111 + Number(value.slice(1)) : 0;
+    const charVirtualKey = Object.hasOwn(punctuation, value) ? punctuation[value]
+      : /^[a-zA-Z0-9]$/.test(value) ? value.toUpperCase().charCodeAt(0) : 0;
+    if (!namedVirtualKey && !char) throw new Error('Unknown key: ' + key);
+    const virtualKey = namedVirtualKey || charVirtualKey;
     const text = !(mask & 7) ? char ? value : value === 'Enter' ? '\r' : undefined : undefined;
     const params = { key: value, modifiers: mask, windowsVirtualKeyCode: virtualKey };
     await this.send('Input.dispatchKeyEvent', { ...params, type: text ? 'keyDown' : 'rawKeyDown', text });
@@ -376,7 +385,10 @@ class DirectElement {
   pressSequentially(text, { timeout } = {}) {
     return this.#use(async id => {
       await this.page.send('DOM.focus', { objectId: id });
-      for (const char of text) await this.page.press(char === '\n' ? 'Enter' : char);
+      for (const char of text) {
+        const key = char === '\n' ? 'Enter' : char === '\t' ? 'Tab' : char;
+        await this.page.press(key);
+      }
     }, timeout, 'enabled');
   }
 
