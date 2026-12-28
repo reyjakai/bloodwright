@@ -198,7 +198,8 @@ async function execute(cases, options) {
   const results = [];
   if (!cases.length) return results;
   const { timeout, ...launchOptions } = options;
-  const client = await launchDirect({ ...launchOptions, timeout });
+  // Short test timeouts must not cut off browser startup; long or disabled (0) ones still apply to CDP commands.
+  const client = await launchDirect({ ...launchOptions, timeout: timeout && Math.max(timeout, 30_000) });
   const remaining = new Map();
   const started = new Map();
   for (const { groups } of cases) for (const group of groups) remaining.set(group, (remaining.get(group) ?? 0) + 1);
