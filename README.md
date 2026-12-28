@@ -11,7 +11,7 @@
   <a href="https://pepy.tech/projects/bloodwright"><img alt="PyPI downloads: bloodwright" src="https://static.pepy.tech/badge/bloodwright"></a>
   <a href="https://www.npmjs.com/package/bloodwright-core"><img alt="npm downloads/month: bloodwright-core" src="https://img.shields.io/npm/dm/bloodwright-core"></a>
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
-  <img alt="Pre-alpha status" src="https://img.shields.io/badge/status-pre--alpha-b4233c">
+  <img alt="Status: 0.1.0 stable" src="https://img.shields.io/badge/status-0.1.0%20stable-2e7d32">
   <img alt="Node.js 22.4+" src="https://img.shields.io/badge/Node.js-22.4%2B-3c873a">
   <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab">
 </p>
@@ -26,7 +26,7 @@
   <a href="#contribute">Contribute</a>
 </p>
 
-**Pre-alpha.** Full Playwright parity and native-driver performance have not been established. Blood Browser is optional; it uses unaudited TLS, and its workers are not a security sandbox. Use it only with trusted fixtures and no credentials. See the [security policy](SECURITY.md).
+**Stable `0.1.0`.** The Playwright adapter, `bloodwright-core/direct`, the CLI, and the MCP server are released as `bloodwright-core` on npm and `bloodwright` on PyPI. Full Playwright parity and native-driver performance have not been established; see [limitations](#limitations-and-caveats). Blood Browser is optional; it uses unaudited TLS, and its workers are not a security sandbox. Use it only with trusted fixtures and no credentials. See the [security policy](SECURITY.md).
 
 ## Quickstart
 
@@ -45,7 +45,7 @@ const browser = await chromium.launch({ engine: 'chromium' });
 await browser.close();
 ```
 
-For direct CDP, the `bloodwright` CLI, or the MCP server, install `bloodwright-core` alone. Without Playwright, the CLI and MCP accept snapshot refs and CSS selectors; Playwright-specific selectors require the optional `playwright` peer.
+For direct CDP, the `bloodwright` CLI, or the MCP server, run `npm install bloodwright-core` alone: `playwright` and `@playwright/test` are optional peer dependencies. Without Playwright, the CLI and MCP accept snapshot refs and CSS selectors; Playwright-specific selectors require the optional `playwright` peer.
 
 ### Python
 
@@ -70,7 +70,17 @@ with sync_playwright() as p:
 
 If you only need raw CDP, use `pip install bloodwright` or `uv add bloodwright` without the extra. See the [Python package guide](python/README.md) for a direct CDP example and the [migration guide](docs/MIGRATION.md#swap-the-import) for async Playwright.
 
-## What's new in `0.1.0-alpha.4` / `0.1.0a4`
+## What's new in `0.1.0`
+
+`0.1.0` is the first stable release on npm and PyPI. It hardens what the `0.1.0` alphas shipped:
+
+- **Browser lifecycle:** On Linux and macOS, closing a browser that Bloodwright started itself (direct CDP, Blood Browser, or a startup page) stops its whole process group. On both, the CLI daemon removes Chromium profiles left by a daemon that crashed or was killed. A CLI command that times out no longer ends its session.
+- **MCP server:** Tool arguments are validated, navigation is limited to HTTP(S) and `about:blank` by default, screenshots stay inside an output directory, and request size, batch size, and concurrency are capped. See [MCP server](docs/AGENTS.md#mcp-server).
+- **Browser environment:** The JS and Python launchers strip inherited environment variables with secret-like names, such as API keys and tokens, before starting a browser.
+- **Windows daemon:** The daemon restricts its runtime directory and token file to your account. See the [security policy](SECURITY.md#local-daemon-and-cdp).
+- **Docs:** [WebDriver BiDi browsers](docs/MIGRATION.md#webdriver-bidi-browsers) through the stock `firefox` export, [bot detection and user agents](docs/MIGRATION.md#bot-detection-and-user-agents), and private and committed memory in the [benchmark harness](#linux-memory-metric-matters).
+
+### Also in alpha.4
 
 - **Playwright is optional in JS/TS:** Direct CDP, the CLI, and MCP run without Playwright. Install `playwright` for the drop-in adapter or `@playwright/test` for the runner adapter.
 - **Shorter ARIA snapshots:** CLI and MCP snapshots omit text that repeats its parent's accessible name.
@@ -154,6 +164,7 @@ The default adapter still uses Playwright's driver. It launches local Chrome and
 - **Agent CLI and MCP server:** The CLI daemon and the stdio MCP server run in their own process. On a short scripted task, that adds startup time and memory compared with calling stock Playwright in-process. The [CLI/MCP benchmark](benchmarks/README.md#stateful-cli-and-mcp-comparison) compares them with other agent tools, such as `@playwright/mcp`. Diff snapshots shrink output only between snapshots of the same page. After a navigation, the next snapshot is a full snapshot with new refs.
 - **Bot detection:** Bloodwright does not hide automation. On Chromium it sends the same `HeadlessChrome` user agent and `navigator.webdriver` value as stock Playwright. Blood Browser's user agent ends in `blood-browser/0.1`, so sites can identify it. See [bot detection and user agents](docs/MIGRATION.md#bot-detection-and-user-agents).
 - **Persistent contexts and other engines:** `launchPersistentContext` (`launch_persistent_context` in Python), Firefox, WebKit, and WebDriver BiDi browsers still use stock Playwright. Bloodwright's launcher, direct client, CLI, and MCP server speak CDP only.
+- **Platforms:** CI runs the JS/TS and Python test suites, the parity eval, and a benchmark smoke test on Linux with Chrome, and the CLI daemon tests on Windows. macOS has no CI job. In Python, a managed browser exits with its launching process only where `bash` is available (Linux and macOS).
 - **Protocol fidelity:** CDP attachment (Blood Browser, `cdpUrl`) is slower on busy pages and has lower fidelity than Playwright's native protocol. Bloodwright does not ship a Playwright-protocol server, and a CDP URL is not a Playwright Test `connect` endpoint.
 - **Direct CDP:** You get protocol commands, not Playwright locators, auto-waiting, or assertions.
 

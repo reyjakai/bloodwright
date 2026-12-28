@@ -12,7 +12,7 @@ The skill drives the `bloodwright` command line and explains how to install it.
 
 ## MCP server
 
-The server runs over stdio and needs Node.js 22.4+ and a CDP-compatible browser, but not Playwright. Without Playwright, use snapshot refs or CSS selectors. It requires a `bloodwright-core` release that includes `bloodwright mcp`; `0.1.0-alpha.0` does not. Add it to your MCP client:
+The server runs over stdio and needs Node.js 22.4+ and a CDP-compatible browser, but not Playwright. Without Playwright, use snapshot refs or CSS selectors. Use `bloodwright-core` `0.1.0` or later. Add it to your MCP client:
 
 ```json
 {

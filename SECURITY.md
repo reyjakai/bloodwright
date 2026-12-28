@@ -8,7 +8,11 @@ For an issue in Blood, Blood Browser, or Playwright itself, follow that upstream
 
 ## Current security posture
 
-Bloodwright is pre-alpha and has no supported production release. Blood Browser currently uses Blood's unaudited TLS implementation, and its worker processes provide crash containment, **not** a security sandbox. Treat browser debugging endpoints as privileged and keep them local or otherwise isolated. Use trusted content and synthetic data only; do not give the browser credentials or run it against untrusted websites or in production.
+Security fixes target the latest release, currently `0.1.0` (`bloodwright-core` on npm, `bloodwright` on PyPI). The `0.1.0` alpha prereleases are unsupported; upgrade to `0.1.0`.
+
+Bloodwright launches and drives the browser you choose; it does not add a sandbox of its own. With Chrome or Chromium, keep Chromium's sandbox enabled. Treat browser debugging endpoints as privileged and keep them local or otherwise isolated.
+
+Blood Browser is optional and not production-ready. It currently uses Blood's unaudited TLS implementation, and its worker processes provide crash containment, **not** a security sandbox. Use it only with trusted content and synthetic data; do not give it credentials or run it against untrusted websites or in production.
 
 Replacing the TLS implementation with an audited dependency and adding OS-level worker sandboxing are [roadmap items](docs/ARCHITECTURE.md#roadmap), not available protections.
 
@@ -29,7 +33,7 @@ Bloodwright's JavaScript and Python launchers strip inherited environment variab
 ## Local daemon and CDP
 
 - On Linux and macOS, the daemon uses a Unix socket set to `0600` in a runtime directory created with mode `0700`. It checks that the directory is owned by the current user and is not accessible to group or other users. The OS account is the trust boundary.
-- On Windows, the daemon listens on `127.0.0.1` and requires a random bearer token on each request. Keep the daemon runtime directory and its token metadata file private to your account.
+- On Windows, the daemon listens on `127.0.0.1` and requires a random bearer token on each request. It makes the current user the owner of its runtime directory, profile directory, and token metadata file, and replaces their inherited permissions with a protected ACL that grants access only to that user. Administrators and processes running as your account can still read the token.
 - Direct CDP launches use a pipe where supported; when Bloodwright opens a direct CDP TCP listener, it binds only to `127.0.0.1` on an ephemeral port. Loopback binding does not authenticate other local processes: anyone who can reach the debugging endpoint can control the browser.
 
 The direct SDK clients only accept a WebSocket discovery result on the same host and port as the HTTP(S) endpoint. If a trusted proxy advertises a different host or port, supply its trusted WebSocket URL explicitly. Playwright-compatible connections use Playwright's discovery behavior; supply only trusted endpoints and headers.

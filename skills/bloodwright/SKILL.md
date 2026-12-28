@@ -10,15 +10,13 @@ A local daemon keeps the browser open between `bloodwright` commands.
 
 ## Setup
 
-Requires Node.js 22.4+ and a CDP-compatible browser. Check with `bloodwright --help`. If the command is missing, install it from a checkout (the npm release `bloodwright-core@0.1.0-alpha.0` has no CLI):
+Requires Node.js 22.4+ and a CDP-compatible browser. Playwright is not required. Check with `bloodwright --help`. If the command is missing, install `bloodwright-core` `0.1.0` or later:
 
 ```sh
-git clone https://github.com/raihankhan-rk/bloodwright
-cd bloodwright
-npm install -g "./$(npm pack ./packages/bloodwright --silent)"
+npm install -g bloodwright-core
 ```
 
-Do not run `npx bloodwright`: the unscoped `bloodwright` package on npm is a different project.
+Do not run `npx bloodwright`: the unscoped `bloodwright` package on npm is a different project. Without a global install, use `npx --package=bloodwright-core bloodwright <command>`.
 
 ## Workflow
 

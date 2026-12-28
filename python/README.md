@@ -1,9 +1,9 @@
 # Bloodwright
 
-Bloodwright is a pre-alpha Python SDK for launching Chromium-family browsers and
+Bloodwright is a Python SDK for launching Chromium-family browsers and
 attaching to Chrome DevTools Protocol (CDP) endpoints. Use the optional
 Playwright adapter to keep Playwright's locators and assertions, or the direct
-CDP client without installing Playwright.
+CDP client without installing Playwright. The current stable release is `0.1.0`.
 
 ## Install
 

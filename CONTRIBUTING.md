@@ -1,6 +1,6 @@
 # Contributing to Bloodwright
 
-Bloodwright is pre-alpha. Compatibility reports, reproducible benchmarks, and corrections to the migration guide are welcome. Read the [architecture and roadmap](docs/ARCHITECTURE.md) and follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+Bloodwright `0.1.0` is the current stable release, and full Playwright parity is still in progress. Compatibility reports, reproducible benchmarks, and corrections to the migration guide are welcome. Read the [architecture and roadmap](docs/ARCHITECTURE.md) and follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Submit a change
 
