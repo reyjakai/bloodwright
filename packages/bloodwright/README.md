@@ -64,6 +64,14 @@ Run it with `npx playwright test`. Chromium projects launch through Bloodwright;
 
 The package is ES modules only: on Node.js older than 22.12, set `"type": "module"` in your `package.json`.
 
+### Lightweight runner
+
+`bloodwright test ./tests --workers 2 --executable-path /path/to/chrome` runs a subset of Playwright specs without loading Playwright. It redirects ESM imports of `@playwright/test` and `bloodwright-core/test`, runs headlessly by default, and gives every test a fresh context. The default single worker runs in the CLI process. TypeScript specs need Node 22.7 or later.
+
+This runner supports the `page` fixture, CSS and basic DOM role/text locators, hooks, and `test.use({ viewport, baseURL })`. It does not load Playwright configs or support Playwright projects, custom fixtures, or the full Playwright API. Keep using `playwright test` with the adapter for those features.
+
+The programmatic `runTests()` entry point supports one run per process. Start a new process for each run so imported setup modules execute again.
+
 For raw CDP without Playwright:
 
 ```ts

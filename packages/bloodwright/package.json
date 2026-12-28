@@ -44,6 +44,10 @@
       "types": "./direct.d.ts",
       "default": "./direct.js"
     },
+    "./runner": {
+      "types": "./runner.d.ts",
+      "default": "./runner.js"
+    },
     "./snapshot": {
       "types": "./snapshot.d.ts",
       "default": "./snapshot.js"
@@ -69,6 +73,10 @@
     "direct.d.ts",
     "cdp-transport.js",
     "direct-session.js",
+    "runner.js",
+    "runner.d.ts",
+    "runner-loader.js",
+    "runner-page.js",
     "playwright-peer.js",
     "test.js",
     "test.d.ts",

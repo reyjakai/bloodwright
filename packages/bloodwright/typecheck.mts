@@ -3,6 +3,7 @@ import { expect, test } from 'bloodwright-core/test';
 import { ensureDaemon, getDaemonStatus, sendDaemonRequest, startDaemonServer, stopDaemon } from 'bloodwright-core/daemon';
 import { connectDirect, launchDirect } from 'bloodwright-core/direct';
 import { createMcpServer, startMcpServer, type McpOptions } from 'bloodwright-core/mcp';
+import { expect as fastExpect, runTests, test as fastTest, type Page } from 'bloodwright-core/runner';
 import { SessionManager, type SessionSnapshot } from 'bloodwright-core/session';
 import { diffSnapshots, formatAriaTree, parseRef } from 'bloodwright-core/snapshot';
 
@@ -48,6 +49,21 @@ export async function checkLaunchOptions(): Promise<void> {
   });
   await browser.close();
 }
+
+export async function checkRunner(paths: string[]): Promise<number> {
+  return (await runTests(paths, { workers: 2, headless: true })).failed;
+}
+
+fastTest.describe('lightweight runner types', () => {
+  fastTest.use({ viewport: null });
+  fastTest.beforeEach(async ({ page }: { page: Page }) => {
+    await page.setContent('<button>Run</button>');
+  });
+  fastTest('types', async ({ page }) => {
+    await fastExpect(page.getByRole('button', { name: /Run/ }).first()).not.toBeDisabled();
+    fastExpect(await page.evaluate(n => n + 1, 1)).toBe(2);
+  });
+});
 
 test.use({ bloodwright: { engine: 'chromium', lowMemory: false }, channel: 'chrome' });
 test('types', async ({ page, browser }) => {

@@ -21,6 +21,7 @@ const help = `Usage: bloodwright [global options] <command>
   status | sessions | close
   daemon start | stop | status
   mcp [--engine auto|blood|chromium] [--headed] [--cdp-url <url>]
+  test [paths...] [--workers N] [--executable-path PATH] [--headless] [--no-sandbox] [--timeout MS]
 
 Targets can be snapshot refs (@e1 or e1) or CSS selectors.
 Playwright-specific selectors require the optional playwright package. Tab indexes are zero-based.
@@ -48,6 +49,7 @@ const commands = {
   sessions: [0, 0, 'listSessions'],
   close: [0, 0],
   mcp: [0, 0],
+  test: [0, Infinity],
   'tab new': [0, 1, 'newTab'],
   'tab switch': [1, 1, 'switchTab'],
   'tab close': [0, 1, 'closeTab'],
@@ -62,6 +64,7 @@ const commandOptions = {
   mcp: browserOptions,
   snapshot: ['diff', 'interactive'],
   screenshot: ['full-page'],
+  test: ['workers', 'executable-path', 'headless', 'no-sandbox'],
 };
 
 const timedCommands = new Set([
@@ -137,6 +140,10 @@ async function main() {
       diff: { type: 'boolean', short: 'd' },
       interactive: { type: 'boolean', short: 'i' },
       'full-page': { type: 'boolean' },
+      workers: { type: 'string' },
+      'executable-path': { type: 'string' },
+      headless: { type: 'boolean' },
+      'no-sandbox': { type: 'boolean' },
     },
   });
   if (values.help || (!positionals.length && !values.version)) {
@@ -171,6 +178,18 @@ async function main() {
   const daemonDir = values['daemon-dir'];
   let result;
   switch (command) {
+    case 'test': {
+      const { runTests } = await import('./runner.js');
+      const workers = values.workers;
+      if (workers !== undefined && !/^\d+$/.test(workers)) throw new Error('Workers must be a positive integer');
+      const { failed } = await runTests(args, {
+        workers: workers === undefined ? undefined : Number(workers),
+        executablePath: values['executable-path'], headless: values.headless,
+        chromiumSandbox: !values['no-sandbox'], timeout,
+      });
+      process.exitCode = failed ? 1 : 0;
+      return;
+    }
     case 'mcp':
       await startMcpServer({
         defaults: {

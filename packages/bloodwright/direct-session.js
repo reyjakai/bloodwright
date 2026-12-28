@@ -76,7 +76,7 @@ export async function launchDirectSession(options) {
   return browser;
 }
 
-class DirectPage extends EventEmitter {
+export class DirectPage extends EventEmitter {
   #session;
   #frame = {};
   #frameId;
@@ -120,10 +120,13 @@ class DirectPage extends EventEmitter {
     return sessionId;
   }
 
-  async send(method, params) {
+  async attach() {
     if (this.isClosed()) throw new Error('Tab is closed');
-    const sessionId = await (this.#session ??= this.#attach());
-    return this.client.send(method, params, sessionId);
+    return this.#session ??= this.#attach();
+  }
+
+  async send(method, params) {
+    return this.client.send(method, params, await this.attach());
   }
 
   mainFrame() { return this.#frame; }
@@ -168,7 +171,7 @@ class DirectPage extends EventEmitter {
 
   async #navigate(action, timeout) {
     const milliseconds = operationTimeout(timeout);
-    await (this.#session ??= this.#attach());
+    await this.attach();
     const signal = milliseconds
       ? AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(milliseconds)])
       : this.#lifetime.signal;
