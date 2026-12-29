@@ -127,6 +127,116 @@ function buildSlowSiteHtml() {
 </body></html>`;
 }
 
+function buildEnterpriseTableHtml() {
+  const rows = [];
+  const regions = ['us-east', 'us-west', 'eu-central', 'ap-south', 'sa-east'];
+  const tiers = ['Enterprise', 'Growth', 'Starter'];
+  for (let i = 1; i <= 500; i++) {
+    const reg = regions[i % regions.length];
+    const tier = tiers[i % tiers.length];
+    const acct = i === 387 ? 'acme-global-corp' : `acct-${String(i).padStart(3, '0')}-${reg}`;
+    rows.push(`<tr data-acct="${acct}" data-region="${reg}"><th>${acct}</th><td>${reg}</td><td>${tier}</td><td>$${(i * 137) % 9800 + 200}</td><td><button id="inspect-${i}">Inspect ${acct}</button></td></tr>`);
+  }
+  return `<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Enterprise Accounts (500)</title>
+<link rel="icon" href="data:,">
+<body>
+  <main>
+    <h1>Enterprise Accounts (500)</h1>
+    <label>Search account <input id="ent-search" type="search"></label>
+    <button id="ent-sort">Sort by MRR</button>
+    <p role="status" id="ent-count">500 accounts shown</p>
+    <table><thead><tr><th>Account</th><th>Region</th><th>Tier</th><th>MRR</th><th>Action</th></tr></thead>
+    <tbody id="ent-body">${rows.join('')}</tbody></table>
+    <section id="ent-drawer" hidden>
+      <h2>Audit Note</h2>
+      <label>Compliance memo <input id="ent-memo" type="text"></label>
+      <button id="ent-save">Save audit memo</button>
+    </section>
+    <p role="status" id="ent-result"></p>
+  </main>
+  <script>
+    const byId = id => document.getElementById(id);
+    const tbody = byId('ent-body');
+    byId('ent-search').oninput = e => {
+      const q = e.target.value.toLowerCase();
+      let vis = 0;
+      for (const tr of tbody.rows) {
+        const show = tr.dataset.acct.includes(q);
+        tr.hidden = !show;
+        if (show) vis++;
+      }
+      byId('ent-count').textContent = vis + ' accounts shown';
+    };
+    byId('ent-sort').onclick = () => {
+      const sorted = [...tbody.rows].sort((a, b) => parseInt(b.cells[3].textContent.slice(1)) - parseInt(a.cells[3].textContent.slice(1)));
+      for (const tr of sorted) tbody.appendChild(tr);
+    };
+    byId('inspect-387').onclick = () => { byId('ent-drawer').hidden = false; };
+    byId('ent-save').onclick = () => {
+      const memo = byId('ent-memo').value;
+      byId('ent-drawer').hidden = true;
+      byId('ent-result').textContent = 'Audit saved: ' + memo;
+      window.__auditMemo = memo;
+      fetch('/enterprise-table', { method: 'POST', body: JSON.stringify({ account: 'acme-global-corp', memo }), keepalive: true });
+    };
+  </script>
+</body></html>`;
+}
+
+function buildShadowIframeHtml() {
+  return `<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Modern Web Components App</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 0; padding-top: 84px; font-family: sans-serif; }
+  #topbar { position: fixed; top: 0; left: 0; right: 0; height: 72px; background: #111; color: #fff; z-index: 50; display: flex; align-items: center; padding: 0 20px; }
+</style>
+<body>
+  <header id="topbar"><strong>Acme Cloud Console</strong></header>
+  <main style="padding:16px">
+    <h1>Release Deployment Form</h1>
+    <div id="wc-host"></div>
+    <iframe id="approval-frame" src="/shadow-iframe-child" style="width:360px;height:110px;border:2px solid #555;padding:4px"></iframe>
+    <div style="margin-top:12px">
+      <label>Release Date <input id="rel-date" type="date"></label>
+      <label>Badge Color <input id="rel-color" type="color" value="#000000"></label>
+    </div>
+    <div style="height:900px"></div>
+    <button id="deploy-btn">Confirm Deployment</button>
+    <p role="status" id="deploy-status">Pending</p>
+  </main>
+  <script>
+    window.__wcState = { shadowConfirmed: false, iframeApproved: false };
+    const host = document.getElementById('wc-host');
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<button id="sh-confirm">Approve Shadow Gate</button><span id="sh-out">waiting</span>';
+    sr.getElementById('sh-confirm').onclick = () => {
+      window.__wcState.shadowConfirmed = true;
+      sr.getElementById('sh-out').textContent = 'approved';
+    };
+    document.getElementById('deploy-btn').onclick = () => {
+      const payload = {
+        shadow: window.__wcState.shadowConfirmed,
+        iframe: window.__wcState.iframeApproved,
+        date: document.getElementById('rel-date').value,
+        color: document.getElementById('rel-color').value,
+      };
+      document.getElementById('deploy-status').textContent = 'Deployed ' + payload.date;
+      fetch('/shadow-iframe', { method: 'POST', body: JSON.stringify(payload), keepalive: true });
+    };
+  </script>
+</body></html>`;
+}
+
+function buildShadowIframeChildHtml() {
+  return `<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Security Approval Frame</title>
+<body>
+  <button id="if-approve" onclick="window.parent.__wcState.iframeApproved = true; this.textContent = 'Security Approved';">Approve Security</button>
+</body></html>`;
+}
+
 const ALL_TASKS = {
   dashboard: {
     name: 'Dashboard CRUD',
@@ -173,6 +283,60 @@ const ALL_TASKS = {
     ],
     expected: { revealed: true },
   },
+  'enterprise-table': {
+    name: '500-Row Table + 100-Char Type + Eval',
+    path: '/enterprise-table',
+    steps: [
+      ['snapshot', 'Enterprise Accounts (500)'],
+      ['click', '#ent-sort'],
+      ['fill', '#ent-search', 'acme-global'],
+      ['snapshot', '1 accounts shown', 'acct-001-us-west'],
+      ['click', '#inspect-387'],
+      ['type', '#ent-memo', 'Q4 SOC2 compliance review completed: zero critical findings across 500 enterprise tenants in prod-v2!'],
+      ['click', '#ent-save'],
+      ['eval', 'window.__auditMemo', 'Q4 SOC2 compliance review completed'],
+      ['snapshot', 'Audit saved: Q4 SOC2 compliance review completed'],
+    ],
+    expected: {
+      account: 'acme-global-corp',
+      memo: 'Q4 SOC2 compliance review completed: zero critical findings across 500 enterprise tenants in prod-v2!',
+    },
+  },
+  'warm-workflow': {
+    name: 'Warm 24-Step Multi-Page Agent Workflow',
+    path: '/dashboard',
+    postPath: 'heavy-grid',
+    steps: [
+      ...upstreamFixtures.dashboard.steps,
+      ['open', '/store'],
+      ...upstreamFixtures.store.steps,
+      ['open', '/settings'],
+      ...upstreamFixtures.settings.steps,
+      ['open', '/heavy-grid'],
+      ['snapshot', 'Production Services (200)'],
+      ['click', '#sort-latency'],
+      ['fill', '#grid-search', 'blood-engine'],
+      ['click', '#edit-142'],
+      ['type', '#svc-note', 'Multi-page workflow verified cleanly!'],
+      ['click', '#svc-save'],
+      ['screenshot'],
+    ],
+    expected: { service: 'blood-engine-prod', note: 'Multi-page workflow verified cleanly!' },
+  },
+  'shadow-iframe': {
+    name: 'Shadow DOM + Iframe + Sticky + Date/Color',
+    path: '/shadow-iframe',
+    steps: [
+      ['snapshot', 'Release Deployment Form'],
+      ['click', '#sh-confirm'],
+      ['click', '#approval-frame >> internal:control=enter-frame >> #if-approve'],
+      ['fill', '#rel-date', '2026-12-29'],
+      ['fill', '#rel-color', '#e11d48'],
+      ['click', '#deploy-btn'],
+      ['text', '#deploy-status', 'Deployed 2026-12-29'],
+    ],
+    expected: { shadow: true, iframe: true, date: '2026-12-29', color: '#e11d48' },
+  },
 };
 
 // ============================================================================
@@ -208,6 +372,21 @@ function startFixtureServer() {
       res.end(buildSlowSiteHtml());
       return;
     }
+    if (req.method === 'GET' && p === 'enterprise-table') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(buildEnterpriseTableHtml());
+      return;
+    }
+    if (req.method === 'GET' && p === 'shadow-iframe') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(buildShadowIframeHtml());
+      return;
+    }
+    if (req.method === 'GET' && p === 'shadow-iframe-child') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(buildShadowIframeChildHtml());
+      return;
+    }
     if (req.method === 'POST' && pending && p === pending.task) {
       let body = '';
       for await (const chunk of req) body += chunk;
@@ -218,6 +397,12 @@ function startFixtureServer() {
         pending.reject(e);
         res.writeHead(400).end();
       }
+      return;
+    }
+    if (req.method === 'POST') {
+      // Absorb intermediate workflow POSTs (e.g. dashboard/store/settings during warm-workflow)
+      for await (const _ of req) {}
+      res.writeHead(204).end();
       return;
     }
     res.writeHead(404).end();
@@ -446,7 +631,9 @@ async function runTrial(arm, taskId, task, origin, watchPost, chrome) {
     await tool.open(origin + task.path);
     for (const step of task.steps) {
       const [act, a, b] = step;
-      if (act === 'snapshot') {
+      if (act === 'open') {
+        await tool.open(origin + a);
+      } else if (act === 'snapshot') {
         const txt = await tool.snapshot();
         // Filter out removed diff lines (`- - ...` / `-   ...`) matching upstream cli-mcp-bench.mjs:218
         const visible = txt.split('\n').filter(line => !/^\s*-\s+-\s/.test(line) && !/^\s*-\s{2,}/.test(line)).join('\n');
@@ -518,7 +705,7 @@ try {
       const task = ALL_TASKS[taskId];
       const order = r % 2 === 1 ? [...arms].reverse() : arms;
       for (const arm of order) {
-        const watch = srv.watch(taskId);
+        const watch = srv.watch(task.postPath ?? taskId);
         const ms = await runTrial(arm, taskId, task, origin, watch, chrome);
         results[taskId] ??= {};
         results[taskId][arm] ??= [];
