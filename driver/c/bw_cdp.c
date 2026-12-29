@@ -1334,7 +1334,10 @@ static int ws_connect_url(BwCdp *c, const char *ws_url, int timeout_ms, char *er
     }
     size_t hdr_bytes = (size_t)(end + 4 - hdr.data);
     bw_buf_init(&c->rx_raw, 65536);
+    c->rx_off = 0;
+    bw_buf_init(&c->rx_msg, 8192);
     bw_buf_init(&c->ws_frag, 65536);
+    bw_buf_init(&c->tx_msg, 1024);
     if (hdr.len > hdr_bytes) {
         bw_buf_append(&c->rx_raw, hdr.data + hdr_bytes, hdr.len - hdr_bytes);
     }
@@ -1517,64 +1520,96 @@ static void handle_cdp_json_msg(BwCdp *c, const char *msg, size_t len) {
 
 #define BW_WS_MAX_FRAME_BYTES (64ULL * 1024ULL * 1024ULL)
 
+static void compact_rx_raw(BwCdp *c) {
+    if (c->rx_off == 0) return;
+    if (c->rx_off >= c->rx_raw.len) {
+        c->rx_raw.len = 0;
+        c->rx_off = 0;
+        if (c->rx_raw.data) c->rx_raw.data[0] = '\0';
+        return;
+    }
+    size_t rem = c->rx_raw.len - c->rx_off;
+    memmove(c->rx_raw.data, c->rx_raw.data + c->rx_off, rem);
+    c->rx_raw.len = rem;
+    c->rx_raw.data[rem] = '\0';
+    c->rx_off = 0;
+}
+
+static void shrink_rx_msg_if_large(BwCdp *c) {
+    if (c->rx_msg.cap > (1u << 20)) {
+        bw_buf_free(&c->rx_msg);
+        bw_buf_init(&c->rx_msg, 8192);
+    }
+}
+
 static int drain_ws_frames(BwCdp *c) {
     int processed = 0;
-    while (c->rx_raw.len >= 2) {
-        const uint8_t *b = (const uint8_t *)c->rx_raw.data;
+    while (!c->disconnected && c->rx_off <= c->rx_raw.len && (c->rx_raw.len - c->rx_off) >= 2) {
+        size_t avail = c->rx_raw.len - c->rx_off;
+        const uint8_t *b = (const uint8_t *)(c->rx_raw.data + c->rx_off);
         int fin = (b[0] & 0x80) != 0;
         int opcode = b[0] & 0x0f;
         int masked = (b[1] & 0x80) != 0;
         uint64_t plen = b[1] & 0x7f;
         size_t pos = 2;
         if (plen == 126) {
-            if (c->rx_raw.len < 4) break;
+            if (avail < 4) break;
             plen = ((uint64_t)b[2] << 8) | b[3];
             pos = 4;
         } else if (plen == 127) {
-            if (c->rx_raw.len < 10) break;
+            if (avail < 10) break;
             // RFC 6455: most significant bit MUST be 0
-            if (b[2] & 0x80) { c->disconnected = 1; return -1; }
+            if (b[2] & 0x80) { compact_rx_raw(c); shrink_rx_msg_if_large(c); c->disconnected = 1; return -1; }
             plen = 0;
             for (int i = 0; i < 8; i++) plen = (plen << 8) | b[2 + i];
             pos = 10;
         }
         if (masked) pos += 4;
-        if (plen > BW_WS_MAX_FRAME_BYTES) { c->disconnected = 1; return -1; }
-        if (c->rx_raw.len < pos || (uint64_t)(c->rx_raw.len - pos) < plen) break;
+        if (plen > BW_WS_MAX_FRAME_BYTES) { compact_rx_raw(c); shrink_rx_msg_if_large(c); c->disconnected = 1; return -1; }
+        if (avail < pos || (uint64_t)(avail - pos) < plen) break;
 
-        uint8_t *payload = (uint8_t *)malloc((size_t)plen + 1);
-        if (!payload) { c->disconnected = 1; return -1; }
-        if (plen > 0) {
-            memcpy(payload, b + pos, (size_t)plen);
-            if (masked) {
-                const uint8_t *mk = b + pos - 4;
-                for (size_t i = 0; i < (size_t)plen; i++) payload[i] ^= mk[i & 3];
-            }
+        if (!c->rx_msg.data) bw_buf_init(&c->rx_msg, plen > 8192 ? (size_t)plen + 1 : 8192);
+        else bw_buf_reset(&c->rx_msg);
+        if (!c->rx_msg.data || (plen > 0 && !bw_buf_append(&c->rx_msg, (const char *)(b + pos), (size_t)plen))) {
+            compact_rx_raw(c);
+            shrink_rx_msg_if_large(c);
+            c->disconnected = 1;
+            return -1;
         }
-        payload[plen] = '\0';
-
-        size_t consumed = pos + (size_t)plen;
-        size_t rem = c->rx_raw.len - consumed;
-        if (rem > 0) memmove(c->rx_raw.data, c->rx_raw.data + consumed, rem);
-        c->rx_raw.len = rem;
-        c->rx_raw.data[rem] = '\0';
+        if (masked && plen > 0) {
+            const uint8_t *mk = b + pos - 4;
+            uint8_t *dst = (uint8_t *)c->rx_msg.data;
+            for (size_t i = 0; i < (size_t)plen; i++) dst[i] ^= mk[i & 3];
+        }
+        c->rx_off += pos + (size_t)plen;
 
         if (opcode == 8) { // Close
-            free(payload);
+            compact_rx_raw(c);
+            shrink_rx_msg_if_large(c);
             c->disconnected = 1;
             return -1;
         } else if (opcode == 9) { // Ping -> Pong
-            ws_send_frame(c, 10, payload, (size_t)plen);
+            if (!ws_send_frame(c, 10, (const uint8_t *)c->rx_msg.data, (size_t)plen)) {
+                compact_rx_raw(c);
+                shrink_rx_msg_if_large(c);
+                c->disconnected = 1;
+                return -1;
+            }
         } else if (opcode == 10) { // Pong
             // ignore
         } else if (opcode == 1 || opcode == 2) { // Text / Binary
             if (fin && c->ws_frag.len == 0) {
-                handle_cdp_json_msg(c, (const char *)payload, (size_t)plen);
+                handle_cdp_json_msg(c, c->rx_msg.data, (size_t)plen);
                 processed++;
             } else {
                 bw_buf_reset(&c->ws_frag);
                 c->ws_frag_op = opcode;
-                bw_buf_append(&c->ws_frag, (const char *)payload, (size_t)plen);
+                if (plen > 0 && !bw_buf_append(&c->ws_frag, c->rx_msg.data, (size_t)plen)) {
+                    compact_rx_raw(c);
+                    shrink_rx_msg_if_large(c);
+                    c->disconnected = 1;
+                    return -1;
+                }
                 if (fin) {
                     handle_cdp_json_msg(c, c->ws_frag.data, c->ws_frag.len);
                     bw_buf_reset(&c->ws_frag);
@@ -1582,48 +1617,52 @@ static int drain_ws_frames(BwCdp *c) {
                 }
             }
         } else if (opcode == 0) { // Continuation
-            if ((uint64_t)c->ws_frag.len + plen > BW_WS_MAX_FRAME_BYTES) {
-                free(payload);
+            if ((uint64_t)c->ws_frag.len + plen > BW_WS_MAX_FRAME_BYTES ||
+                (plen > 0 && !bw_buf_append(&c->ws_frag, c->rx_msg.data, (size_t)plen))) {
+                compact_rx_raw(c);
+                shrink_rx_msg_if_large(c);
                 c->disconnected = 1;
                 return -1;
             }
-            bw_buf_append(&c->ws_frag, (const char *)payload, (size_t)plen);
             if (fin) {
                 handle_cdp_json_msg(c, c->ws_frag.data, c->ws_frag.len);
                 bw_buf_reset(&c->ws_frag);
                 processed++;
             }
         }
-        free(payload);
     }
+    compact_rx_raw(c);
+    shrink_rx_msg_if_large(c);
     return processed;
 }
 
 #ifndef _WIN32
 static int drain_pipe_msgs(BwCdp *c) {
     int processed = 0;
-    for (;;) {
-        char *nul = (char *)memchr(c->rx_raw.data, '\0', c->rx_raw.len);
+    while (!c->disconnected && c->rx_off < c->rx_raw.len) {
+        size_t avail = c->rx_raw.len - c->rx_off;
+        const char *base = c->rx_raw.data + c->rx_off;
+        const char *nul = (const char *)memchr(base, '\0', avail);
         if (!nul) break;
-        size_t mlen = (size_t)(nul - c->rx_raw.data);
-        char *copy = (char *)malloc(mlen + 1);
-        if (copy) {
-            memcpy(copy, c->rx_raw.data, mlen);
-            copy[mlen] = '\0';
-        }
-        size_t consumed = mlen + 1;
-        size_t rem = c->rx_raw.len - consumed;
-        if (rem > 0) memmove(c->rx_raw.data, c->rx_raw.data + consumed, rem);
-        c->rx_raw.len = rem;
-        c->rx_raw.data[rem] = '\0';
-        if (copy) {
-            if (mlen > 0) {
-                handle_cdp_json_msg(c, copy, mlen);
-                processed++;
+        size_t mlen = (size_t)(nul - base);
+        if (mlen > 0) {
+            if (!c->rx_msg.data) bw_buf_init(&c->rx_msg, mlen > 8192 ? mlen + 1 : 8192);
+            else bw_buf_reset(&c->rx_msg);
+            if (!c->rx_msg.data || !bw_buf_append(&c->rx_msg, base, mlen)) {
+                compact_rx_raw(c);
+                shrink_rx_msg_if_large(c);
+                c->disconnected = 1;
+                return -1;
             }
-            free(copy);
+            c->rx_off += mlen + 1;
+            handle_cdp_json_msg(c, c->rx_msg.data, mlen);
+            processed++;
+        } else {
+            c->rx_off += 1;
         }
     }
+    compact_rx_raw(c);
+    shrink_rx_msg_if_large(c);
     return processed;
 }
 #endif
@@ -1668,7 +1707,10 @@ int bw_cdp_poll(BwCdp *c, int timeout_ms) {
             c->disconnected = 1;
             return -1;
         }
-        bw_buf_append(&c->rx_raw, tmp, (size_t)n);
+        if (!bw_buf_append(&c->rx_raw, tmp, (size_t)n)) {
+            c->disconnected = 1;
+            return -1;
+        }
         int p = drain_ws_frames(c);
         return (p < 0) ? -1 : 1;
     }
@@ -1695,7 +1737,10 @@ int bw_cdp_poll(BwCdp *c, int timeout_ms) {
             c->disconnected = 1;
             return -1;
         }
-        bw_buf_append(&c->rx_raw, tmp, (size_t)n);
+        if (!bw_buf_append(&c->rx_raw, tmp, (size_t)n)) {
+            c->disconnected = 1;
+            return -1;
+        }
         int p = drain_pipe_msgs(c);
         return (p < 0) ? -1 : 1;
     }
@@ -2358,6 +2403,9 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         c->pipe_wfd = p_to_browser[1];
         c->pipe_rfd = p_from_browser[0];
         bw_buf_init(&c->rx_raw, 65536);
+        c->rx_off = 0;
+        bw_buf_init(&c->rx_msg, 8192);
+        bw_buf_init(&c->tx_msg, 1024);
         c->connected = 1;
         c->disconnected = 0;
         return 1;
@@ -2700,7 +2748,10 @@ void bw_cdp_close(BwCdp *c) {
     c->pending_len = 0;
     c->pending_cap = 0;
     bw_buf_free(&c->rx_raw);
+    c->rx_off = 0;
+    bw_buf_free(&c->rx_msg);
     bw_buf_free(&c->ws_frag);
+    bw_buf_free(&c->tx_msg);
     bw_buf_free(&c->tx_batch);
     c->batch_depth = 0;
 }
@@ -2734,38 +2785,48 @@ int64_t bw_cdp_send_async(BwCdp *c, const char *session_id,
         snprintf(slot->session_id, sizeof(slot->session_id), "%s", session_id);
     }
 
-    BwBuf msg;
-    bw_buf_init(&msg, 256);
-    bw_buf_puts(&msg, "{\"id\":");
-    bw_buf_put_i64(&msg, id);
-    if (session_id && session_id[0]) {
-        bw_buf_puts(&msg, ",\"sessionId\":");
-        bw_buf_put_json_cstr(&msg, session_id);
+    if (!c->tx_msg.data) bw_buf_init(&c->tx_msg, 1024);
+    else bw_buf_reset(&c->tx_msg);
+    BwBuf *msg = &c->tx_msg;
+    int build_ok = (msg->data != NULL) &&
+                   bw_buf_puts(msg, "{\"id\":") &&
+                   bw_buf_put_i64(msg, id);
+    if (build_ok && session_id && session_id[0]) {
+        build_ok = bw_buf_puts(msg, ",\"sessionId\":") &&
+                   bw_buf_put_json_cstr(msg, session_id);
     }
-    bw_buf_puts(&msg, ",\"method\":");
-    bw_buf_put_json_cstr(&msg, method);
-    if (params_json && params_json[0]) {
-        bw_buf_puts(&msg, ",\"params\":");
-        bw_buf_puts(&msg, params_json);
+    if (build_ok) {
+        build_ok = bw_buf_puts(msg, ",\"method\":") &&
+                   bw_buf_put_json_cstr(msg, method);
     }
-    bw_buf_putc(&msg, '}');
+    if (build_ok && params_json && params_json[0]) {
+        build_ok = bw_buf_puts(msg, ",\"params\":") &&
+                   bw_buf_puts(msg, params_json);
+    }
+    if (build_ok) build_ok = bw_buf_putc(msg, '}');
+#ifndef _WIN32
+    if (build_ok && c->transport == BW_CDP_PIPE) build_ok = bw_buf_putc(msg, '\0');
+#endif
+    if (!build_ok) {
+        c->pending_len--;
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Out of memory");
+        return 0;
+    }
 
     int ok = 0;
     if (c->transport == BW_CDP_WS) {
-        ok = ws_send_frame(c, 1, (const uint8_t *)msg.data, msg.len);
+        ok = ws_send_frame(c, 1, (const uint8_t *)msg->data, msg->len);
     }
 #ifndef _WIN32
     else if (c->transport == BW_CDP_PIPE) {
-        if (!bw_buf_putc(&msg, '\0')) {
-            ok = 0;
-        } else if (c->batch_depth > 0) {
+        if (c->batch_depth > 0) {
             if (!c->tx_batch.data) bw_buf_init(&c->tx_batch, 4096);
-            ok = (c->tx_batch.data != NULL) && bw_buf_append(&c->tx_batch, msg.data, msg.len);
+            ok = (c->tx_batch.data != NULL) && bw_buf_append(&c->tx_batch, msg->data, msg->len);
         } else {
             size_t sent = 0;
             ok = 1;
-            while (sent < msg.len) {
-                ssize_t w = write(c->pipe_wfd, msg.data + sent, msg.len - sent);
+            while (sent < msg->len) {
+                ssize_t w = write(c->pipe_wfd, msg->data + sent, msg->len - sent);
                 if (w < 0) {
                     if (errno == EINTR) continue;
                     ok = 0;
@@ -2777,7 +2838,6 @@ int64_t bw_cdp_send_async(BwCdp *c, const char *session_id,
         }
     }
 #endif
-    bw_buf_free(&msg);
     if (!ok) {
         c->pending_len--;
         c->disconnected = 1;

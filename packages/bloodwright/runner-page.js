@@ -227,22 +227,60 @@ async function inspect({ selectors, operation, value, remaining, previous }) {
   if (previous) {
     return sameBox(previous.box, box()) ? hitTest(previous.point) : blocked('element position not stable');
   }
+  let scrolled = false;
   let initial = hitTest(clickPoint(box()));
   if (initial.reason) {
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    scrolled = true;
     initial = hitTest(clickPoint(box()));
   }
   if (initial.reason) return initial;
+  const rootHasAnim = root => {
+    if (!root || typeof root.getAnimations !== 'function') return false;
+    const anims = root.getAnimations();
+    for (let i = 0; i < anims.length; i++) {
+      if (anims[i].playState === 'running' || anims[i].pending) return true;
+    }
+    return false;
+  };
+  const hasAnim = node => {
+    const seenDocs = new Set();
+    let cur = node;
+    while (cur && cur.nodeType === 1) {
+      const rn = cur.getRootNode ? cur.getRootNode() : cur.ownerDocument;
+      if (rn && !seenDocs.has(rn)) { seenDocs.add(rn); if (rootHasAnim(rn)) return true; }
+      if (cur.ownerDocument && !seenDocs.has(cur.ownerDocument)) { seenDocs.add(cur.ownerDocument); if (rootHasAnim(cur.ownerDocument)) return true; }
+      const next = cur.assignedSlot || cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      if (next) { cur = next; continue; }
+      const cw = cur.ownerDocument && cur.ownerDocument.defaultView;
+      cur = (cw && cw !== window.top && cw.frameElement) ? cw.frameElement : null;
+    }
+    return false;
+  };
+  const animBefore = hasAnim(el);
   const stable = await new Promise(resolve => {
-    const initialBox = operation === 'click' ? box() : undefined;
+    const initialBox = (!scrolled && !animBefore) ? box() : undefined;
     const timer = remaining === undefined ? undefined : setTimeout(() => {
       cancelAnimationFrame(frame);
       resolve();
     }, Math.max(0, remaining));
     const compare = first => {
-      clearTimeout(timer);
       const second = box();
-      resolve(sameBox(first, second) ? second : undefined);
+      if (!sameBox(first, second)) {
+        clearTimeout(timer);
+        resolve(undefined);
+        return;
+      }
+      if (initialBox && hasAnim(el)) {
+        frame = requestAnimationFrame(() => {
+          clearTimeout(timer);
+          const third = box();
+          resolve(sameBox(second, third) ? third : undefined);
+        });
+        return;
+      }
+      clearTimeout(timer);
+      resolve(second);
     };
     let frame = requestAnimationFrame(() => {
       if (initialBox) compare(initialBox);
@@ -357,9 +395,18 @@ export class Page extends DirectPage {
     Object.assign(this.keyboard, {
       insertText: text => this.send('Input.insertText', { text }),
       type: async (text, { delay: pause = 0 } = {}) => {
-        for (const char of text) {
+        const chars = [...text];
+        if (!pause) {
+          await this.attach();
+          for (let i = 0; i < chars.length; i += 32) {
+            this.signal?.throwIfAborted();
+            await Promise.all(chars.slice(i, i + 32).map(char => this.press(char === '\n' ? 'Enter' : char === '\t' ? 'Tab' : char)));
+          }
+          return;
+        }
+        for (const char of chars) {
           await this.press(char === '\n' ? 'Enter' : char === '\t' ? 'Tab' : char);
-          if (pause) await delay(pause, undefined, { signal: this.signal });
+          await delay(pause, undefined, { signal: this.signal });
         }
       },
     });
@@ -670,7 +717,12 @@ export class Locator {
   type(text, options) {
     return this.#step('type', async step => {
       await this.#find('focus', undefined, options, step);
-      for (const char of text) await this.page.press(char === '\n' ? 'Enter' : char === '\t' ? 'Tab' : char);
+      await this.page.attach();
+      const chars = [...text];
+      for (let i = 0; i < chars.length; i += 32) {
+        this.page.signal?.throwIfAborted();
+        await Promise.all(chars.slice(i, i + 32).map(char => this.page.press(char === '\n' ? 'Enter' : char === '\t' ? 'Tab' : char)));
+      }
     });
   }
 

@@ -2083,26 +2083,50 @@ static BwJson *frame_rt_eval_ensure(BwSession *s, BwTab *t, const BwFrameTarget 
                                     int await_promise, int timeout_ms, char *err, size_t err_cap) {
     double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
     if (!tab_ensure_attached(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) return NULL;
-    if (!frame_ensure_rt_world(s, t, ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) return NULL;
-    int64_t cid = s->cdp.is_blood ? 0 : frame_get_rt_cid(t, ft);
-    BwJson *r = sid_eval_ctx(s, ft->session_id, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
-    if (!r && cid > 0 && strstr(err, "Cannot find context")) {
-        frame_set_rt_cid(t, ft, 0);
-        err[0] = '\0';
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (t->closed) { snprintf(err, err_cap, "Tab was closed"); return NULL; }
+        if (timeout_ms > 0 && bw_now_ms() >= until) {
+            if (!err[0]) snprintf(err, err_cap, "Timed out");
+            return NULL;
+        }
         if (!frame_ensure_rt_world(s, t, ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) return NULL;
-        cid = frame_get_rt_cid(t, ft);
-        r = sid_eval_ctx(s, ft->session_id, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
+        int64_t cid = s->cdp.is_blood ? 0 : frame_get_rt_cid(t, ft);
+        BwJson *r = sid_eval_ctx(s, ft->session_id, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
+        if (!r && attempt < 2 && !t->closed && !s->cdp.disconnected &&
+            (strstr(err, "Cannot find context") || strstr(err, "Execution context was destroyed"))) {
+            frame_set_rt_cid(t, ft, 0);
+            err[0] = '\0';
+            bw_cdp_poll(&s->cdp, 10);
+            continue;
+        }
+        if (!r) return NULL;
+        const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
+        if (val && bw_json_bool(bw_json_get(val, "__needRt"), 0)) {
+            bw_json_free(r);
+            BwJson *inj = sid_eval_ctx(s, ft->session_id, BW_RUNTIME_JS, cid, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
+            if (!inj) {
+                if (attempt < 2 && !t->closed && !s->cdp.disconnected &&
+                    (strstr(err, "Cannot find context") || strstr(err, "Execution context was destroyed"))) {
+                    frame_set_rt_cid(t, ft, 0);
+                    err[0] = '\0';
+                    bw_cdp_poll(&s->cdp, 10);
+                    continue;
+                }
+                return NULL;
+            }
+            bw_json_free(inj);
+            r = sid_eval_ctx(s, ft->session_id, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
+            if (!r && attempt < 2 && !t->closed && !s->cdp.disconnected &&
+                (strstr(err, "Cannot find context") || strstr(err, "Execution context was destroyed"))) {
+                frame_set_rt_cid(t, ft, 0);
+                err[0] = '\0';
+                bw_cdp_poll(&s->cdp, 10);
+                continue;
+            }
+        }
+        return r;
     }
-    if (!r) return NULL;
-    const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
-    if (val && bw_json_bool(bw_json_get(val, "__needRt"), 0)) {
-        bw_json_free(r);
-        BwJson *inj = sid_eval_ctx(s, ft->session_id, BW_RUNTIME_JS, cid, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
-        if (!inj) return NULL;
-        bw_json_free(inj);
-        r = sid_eval_ctx(s, ft->session_id, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
-    }
-    return r;
+    return NULL;
 }
 
 static BwJson *frame_rt_wait(BwSession *s, BwTab *t, const BwFrameTarget *ft, const char *target,
@@ -2608,7 +2632,129 @@ void bw_warm_pool_destroy(BwWarmPool *pool) {
     free(pool);
 }
 
+static int tab_capture_snapshot(BwSession *s, BwTab *t,
+                                int diff, int interactive, const char *frame_spec,
+                                int timeout_ms,
+                                BwBuf *out_text, int *out_is_diff, int *out_changed,
+                                int64_t *out_refs_count, char *out_title, size_t title_cap,
+                                char *err, size_t err_cap);
+
+static int parse_fused_snap_opt(const BwJson *params, int *out_want, int *out_diff, int *out_interactive,
+                                char *err, size_t err_cap) {
+    *out_want = 0;
+    *out_diff = 0;
+    *out_interactive = 0;
+    const BwJson *sv = bw_json_get(params, "snapshot");
+    if (sv && sv->type != BW_J_NULL) {
+        if (sv->type != BW_J_STR) {
+            snprintf(err, err_cap, "Invalid snapshot option: use 'full' or 'diff'");
+            return 0;
+        }
+        if (strcmp(sv->u.str.s, "full") == 0) {
+            *out_want = 1;
+            *out_diff = 0;
+        } else if (strcmp(sv->u.str.s, "diff") == 0) {
+            *out_want = 1;
+            *out_diff = 1;
+        } else {
+            snprintf(err, err_cap, "Invalid snapshot option: use 'full' or 'diff'");
+            return 0;
+        }
+    }
+    const BwJson *iv = bw_json_get(params, "interactive");
+    if (iv && iv->type != BW_J_NULL) {
+        if (!*out_want) {
+            snprintf(err, err_cap, "Invalid option: interactive requires snapshot");
+            return 0;
+        }
+        if (iv->type != BW_J_BOOL) {
+            snprintf(err, err_cap, "Invalid interactive option: expected boolean");
+            return 0;
+        }
+        *out_interactive = iv->u.b ? 1 : 0;
+    }
+    return 1;
+}
+
+static int deadline_expired(double until, int timeout_ms, char *err, size_t err_cap) {
+    if (timeout_ms > 0 && bw_now_ms() >= until) {
+        if (err && err_cap) snprintf(err, err_cap, "Timed out");
+        return 1;
+    }
+    return 0;
+}
+
+static int write_page_info_with_fused_snap(BwSession *s, BwTab *t,
+                                           int want_snap, int want_diff, int want_interactive,
+                                           double until, int timeout_ms, BwBuf *out, char *err, size_t err_cap) {
+    if (!want_snap) {
+        write_page_info_json(s, t, NULL, out, rem_timeout_ms(until, timeout_ms));
+        return 1;
+    }
+    if (deadline_expired(until, timeout_ms, err, err_cap)) return 0;
+    BwBuf stext;
+    bw_buf_init(&stext, 4096);
+    int is_diff = 0, changed = 1;
+    int64_t refs_cnt = 0;
+    char title[2048] = {0};
+    if (!tab_capture_snapshot(s, t, want_diff, want_interactive, NULL, rem_timeout_ms(until, timeout_ms),
+                              &stext, &is_diff, &changed, &refs_cnt, title, sizeof(title), err, err_cap)) {
+        bw_buf_free(&stext);
+        return 0;
+    }
+    if (t->closed) { bw_buf_free(&stext); snprintf(err, err_cap, "Tab was closed"); return 0; }
+    int idx = session_tab_index(s, t);
+    bw_buf_puts(out, "{\"session\":");
+    bw_buf_put_json_cstr(out, s->name);
+    bw_buf_puts(out, ",\"url\":");
+    bw_buf_put_json_cstr(out, t->url);
+    bw_buf_puts(out, ",\"title\":");
+    bw_buf_put_json_cstr(out, title);
+    bw_buf_puts(out, ",\"tabIndex\":");
+    bw_buf_put_i64(out, idx);
+    bw_buf_puts(out, ",\"snapshot\":");
+    bw_buf_put_json_str(out, stext.data, stext.len);
+    bw_buf_puts(out, ",\"snapshotIsDiff\":");
+    bw_buf_puts(out, is_diff ? "true" : "false");
+    bw_buf_puts(out, ",\"snapshotChanged\":");
+    bw_buf_puts(out, changed ? "true" : "false");
+    bw_buf_puts(out, ",\"refsCount\":");
+    bw_buf_put_i64(out, refs_cnt);
+    bw_buf_putc(out, '}');
+    bw_buf_free(&stext);
+    return 1;
+}
+
+static int write_action_fused_snap(BwSession *s, BwTab *t,
+                                   int want_diff, int want_interactive, double until, int timeout_ms,
+                                   BwBuf *out, int *out_has_result, char *err, size_t err_cap) {
+    if (deadline_expired(until, timeout_ms, err, err_cap)) return 0;
+    BwBuf stext;
+    bw_buf_init(&stext, 4096);
+    int is_diff = 0, changed = 1;
+    int64_t refs_cnt = 0;
+    if (!tab_capture_snapshot(s, t, want_diff, want_interactive, NULL, rem_timeout_ms(until, timeout_ms),
+                              &stext, &is_diff, &changed, &refs_cnt, NULL, 0, err, err_cap)) {
+        bw_buf_free(&stext);
+        return 0;
+    }
+    bw_buf_puts(out, "{\"ok\":true,\"snapshot\":");
+    bw_buf_put_json_str(out, stext.data, stext.len);
+    bw_buf_puts(out, ",\"snapshotIsDiff\":");
+    bw_buf_puts(out, is_diff ? "true" : "false");
+    bw_buf_puts(out, ",\"snapshotChanged\":");
+    bw_buf_puts(out, changed ? "true" : "false");
+    bw_buf_puts(out, ",\"refsCount\":");
+    bw_buf_put_i64(out, refs_cnt);
+    bw_buf_putc(out, '}');
+    bw_buf_free(&stext);
+    if (out_has_result) *out_has_result = 1;
+    return 1;
+}
+
 static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
+    int want_snap = 0, want_diff = 0, want_inter = 0;
+    if (!parse_fused_snap_opt(params, &want_snap, &want_diff, &want_inter, err, err_cap)) return 0;
     const BwUserConfig *ucfg = &e->user_cfg;
 
     const char *sname = opt_session(params);
@@ -2635,6 +2781,7 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
                                       : (ucfg->has_headed ? !ucfg->headed : 1);
     int low_mem        = bw_json_bool(bw_json_get(params, "lowMemory"), 1);
     int timeout_ms     = opt_timeout_eng(e, params);
+    double open_until  = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
     const char *prof_eff = (profile && profile[0]) ? profile : "";
 
     BwSession *s = engine_find(e, sname);
@@ -2770,13 +2917,13 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
 
     BwTab *t = session_active_tab(s);
     if (!t) {
-        t = session_create_tab(s, "about:blank", timeout_ms, err, err_cap);
+        t = session_create_tab(s, "about:blank", rem_timeout_ms(open_until, timeout_ms), err, err_cap);
         if (!t) return 0;
         s->active_tab = t;
     }
     tab_ref(t);
-    int ok = tab_goto(s, t, url, wait_u, timeout_ms, err, err_cap);
-    if (ok) write_page_info_json(s, t, NULL, out, timeout_ms);
+    int ok = tab_goto(s, t, url, wait_u, rem_timeout_ms(open_until, timeout_ms), err, err_cap);
+    if (ok) ok = write_page_info_with_fused_snap(s, t, want_snap, want_diff, want_inter, open_until, timeout_ms, out, err, err_cap);
     tab_unref(t);
     return ok;
 }
@@ -2816,23 +2963,23 @@ static int do_frames(BwEngine *e, const BwJson *params, BwBuf *out, char *err, s
     return 1;
 }
 
-static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
-    BwTab *t = NULL;
-    BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
-    if (!s) return 0;
-    int timeout_ms = opt_timeout_eng(e, params);
-    if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
+static int tab_capture_snapshot(BwSession *s, BwTab *t,
+                                int diff, int interactive, const char *frame_spec,
+                                int timeout_ms,
+                                BwBuf *out_text, int *out_is_diff, int *out_changed,
+                                int64_t *out_refs_count, char *out_title, size_t title_cap,
+                                char *err, size_t err_cap) {
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
+    if (t->closed) { snprintf(err, err_cap, "Tab was closed"); return 0; }
+    if (!tab_ensure_attached(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) return 0;
     while (bw_cdp_poll(&s->cdp, 0) > 0) {}
-
-    int diff = bw_json_bool(bw_json_get(params, "diff"), 0);
-    int interactive = bw_json_bool(bw_json_get(params, "interactive"), 0);
-    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
+    if (t->closed) { snprintf(err, err_cap, "Tab was closed"); return 0; }
+    if (deadline_expired(until, timeout_ms, err, err_cap)) return 0;
 
     BwFrameTarget ft;
-    if (!resolve_frame_target(s, t, frame_spec, -1, &ft, timeout_ms, err, err_cap)) {
-        tab_unref(t);
-        return 0;
-    }
+    if (!resolve_frame_target(s, t, frame_spec, -1, &ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) return 0;
+    if (t->closed) { snprintf(err, err_cap, "Tab was closed"); return 0; }
+    if (deadline_expired(until, timeout_ms, err, err_cap)) return 0;
 
     // Ultra-fast in-page ARIA snapshot (15x faster than Accessibility.getFullAXTree & Playwright!)
     // Skips hidden subtrees in O(1), pierces open Shadow DOM & same-origin iframes in 1 RTT,
@@ -2840,8 +2987,8 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
     const char *snap_expr = interactive
         ? "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(true,0,0):{__needRt:true}"
         : "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(false,0,0):{__needRt:true}";
-    BwJson *sr = frame_rt_eval_ensure(s, t, &ft, snap_expr, 0, timeout_ms, err, err_cap);
-    if (!sr) { tab_unref(t); return 0; }
+    BwJson *sr = frame_rt_eval_ensure(s, t, &ft, snap_expr, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
+    if (!sr) return 0;
 
     const BwJson *val = bw_json_get(bw_json_get(sr, "result"), "value");
     const BwJson *jtext = bw_json_get(val, "text");
@@ -2853,7 +3000,12 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
 
     BwBuf combined;
     bw_buf_init(&combined, snap_text_len + 256);
-    if (snap_text_len > 0) bw_buf_append(&combined, snap_text, snap_text_len);
+    if (!combined.data || (snap_text_len > 0 && !bw_buf_append(&combined, snap_text, snap_text_len))) {
+        bw_buf_free(&combined);
+        bw_json_free(sr);
+        snprintf(err, err_cap, "Out of memory");
+        return 0;
+    }
     char root_title_copy[2048];
     snprintf(root_title_copy, sizeof(root_title_copy), "%s", snap_title);
     bw_json_free(sr);
@@ -2869,7 +3021,7 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
             push_local_ref_range(&local_ranges, &local_range_count, &local_range_cap,
                                  1, (int)total_refs, ft.is_oopif, ft.is_cross_origin, ft.frame_id);
         }
-    } else if (xorigin_iframes > 0) {
+    } else if (xorigin_iframes > 0 && !t->closed && !(timeout_ms > 0 && bw_now_ms() >= until)) {
         // Zero extra RTTs on pages without visible cross-origin iframes (skips hidden 0x0 ad/analytics OOPIFs)!
         if (total_refs > 0) {
             push_local_ref_range(&local_ranges, &local_range_count, &local_range_cap,
@@ -2878,15 +3030,16 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
         BwFrameInfo *frames = NULL;
         size_t fcount = 0;
         char ferr[256] = {0};
-        if (collect_tab_frames(s, t, timeout_ms, &frames, &fcount, ferr, sizeof(ferr))) {
+        if (collect_tab_frames(s, t, rem_timeout_ms(until, timeout_ms), &frames, &fcount, ferr, sizeof(ferr))) {
             for (size_t i = 1; i < fcount; i++) {
+                if (t->closed || (timeout_ms > 0 && bw_now_ms() >= until)) break;
                 if (!frames[i].is_cross_origin) continue;
                 BwFrameTarget cft;
                 memset(&cft, 0, sizeof(cft));
                 char oerr[256] = {0};
                 if (frames[i].is_oopif) {
                     int oi = tab_find_oopif_by_tid(t, frames[i].id);
-                    if (oi < 0 || !oopif_ensure_ready(s, t, oi, timeout_ms, oerr, sizeof(oerr))) continue;
+                    if (oi < 0 || !oopif_ensure_ready(s, t, oi, rem_timeout_ms(until, timeout_ms), oerr, sizeof(oerr))) continue;
                     oi = tab_find_oopif_by_tid(t, frames[i].id);
                     if (oi < 0) continue;
                     snprintf(cft.session_id, sizeof(cft.session_id), "%s", t->oopifs[oi].session_id);
@@ -2902,7 +3055,7 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
 
                 // Skip hidden / 0x0 cross-origin iframes (without scrolling the page!)
                 double dummy_ox = 0.0, dummy_oy = 0.0;
-                if (!frame_offset_to_top(s, t, &cft, 0, timeout_ms, &dummy_ox, &dummy_oy, NULL, oerr, sizeof(oerr))) {
+                if (!frame_offset_to_top(s, t, &cft, 0, rem_timeout_ms(until, timeout_ms), &dummy_ox, &dummy_oy, NULL, oerr, sizeof(oerr))) {
                     continue;
                 }
 
@@ -2910,7 +3063,7 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
                 snprintf(oexpr, sizeof(oexpr),
                          "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(%s,%lld,%d):{__needRt:true}",
                          interactive ? "true" : "false", (long long)total_refs, interactive ? 0 : 2);
-                BwJson *osr = frame_rt_eval_ensure(s, t, &cft, oexpr, 0, timeout_ms, oerr, sizeof(oerr));
+                BwJson *osr = frame_rt_eval_ensure(s, t, &cft, oexpr, 0, rem_timeout_ms(until, timeout_ms), oerr, sizeof(oerr));
                 if (!osr) continue;
                 // If an OOPIF detached mid-snap, drop its stale output cleanly!
                 if (cft.is_oopif && tab_find_oopif_by_tid(t, frames[i].id) < 0) {
@@ -2931,7 +3084,14 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
                     bw_buf_puts(&combined, " [cross-origin frame=");
                     bw_buf_put_i64(&combined, frames[i].index);
                     bw_buf_puts(&combined, "]\n");
-                    bw_buf_append(&combined, otext, olen);
+                    if (!bw_buf_append(&combined, otext, olen)) {
+                        bw_json_free(osr);
+                        free(frames);
+                        bw_buf_free(&combined);
+                        free(local_ranges);
+                        snprintf(err, err_cap, "Out of memory");
+                        return 0;
+                    }
                 }
                 if (new_refs > total_refs) {
                     push_local_ref_range(&local_ranges, &local_range_count, &local_range_cap,
@@ -2942,6 +3102,13 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
             }
             free(frames);
         }
+    }
+
+    if (t->closed) {
+        bw_buf_free(&combined);
+        free(local_ranges);
+        snprintf(err, err_cap, "Tab was closed");
+        return 0;
     }
 
     BwAriaSnapshot curr;
@@ -2955,7 +3122,6 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
             bw_aria_free(&curr);
             bw_buf_free(&combined);
             free(local_ranges);
-            tab_unref(t);
             snprintf(err, err_cap, "Out of memory");
             return 0;
         }
@@ -2973,21 +3139,35 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
     curr.ref_count = total_refs > 0 ? (size_t)total_refs : 0;
     if (root_title_copy[0]) curr.root_title = _strdup(root_title_copy);
 
-    BwBuf text;
-    bw_buf_init(&text, combined.len + 64);
     int is_diff = (diff && t->has_snap);
     int changed = 1;
     if (is_diff) {
         changed = bw_aria_diff(t->last_snap.lines, t->last_snap.line_count,
-                               curr.lines, curr.line_count, &text);
+                               curr.lines, curr.line_count, out_text);
     } else if (combined.len > 0) {
-        bw_buf_append(&text, combined.data, combined.len);
+        if (!bw_buf_append(out_text, combined.data, combined.len)) {
+            bw_aria_free(&curr);
+            bw_buf_free(&combined);
+            free(local_ranges);
+            snprintf(err, err_cap, "Out of memory");
+            return 0;
+        }
     }
     bw_buf_free(&combined);
 
-    char title[2048];
-    if (curr.root_title) snprintf(title, sizeof(title), "%s", curr.root_title);
-    else tab_get_title(s, t, title, sizeof(title), timeout_ms);
+    if (out_title && title_cap > 0) {
+        if (curr.root_title) snprintf(out_title, title_cap, "%s", curr.root_title);
+        else if (!t->closed && !(timeout_ms > 0 && bw_now_ms() >= until)) {
+            tab_get_title(s, t, out_title, title_cap, rem_timeout_ms(until, timeout_ms));
+        }
+    }
+
+    if (t->closed) {
+        bw_aria_free(&curr);
+        free(local_ranges);
+        snprintf(err, err_cap, "Tab was closed");
+        return 0;
+    }
 
     // Atomically commit snapshot + ref ranges together
     if (t->has_snap) bw_aria_free(&t->last_snap);
@@ -2997,6 +3177,33 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
     t->ref_ranges = local_ranges;
     t->ref_range_count = local_range_count;
     t->ref_range_cap = local_range_cap;
+
+    if (out_is_diff) *out_is_diff = is_diff;
+    if (out_changed) *out_changed = changed;
+    if (out_refs_count) *out_refs_count = (int64_t)t->last_snap.ref_count;
+    return 1;
+}
+
+static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
+    BwTab *t = NULL;
+    BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
+    if (!s) return 0;
+    int timeout_ms = opt_timeout_eng(e, params);
+    int diff = bw_json_bool(bw_json_get(params, "diff"), 0);
+    int interactive = bw_json_bool(bw_json_get(params, "interactive"), 0);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
+
+    BwBuf text;
+    bw_buf_init(&text, 4096);
+    int is_diff = 0, changed = 1;
+    int64_t refs_cnt = 0;
+    char title[2048] = {0};
+    if (!tab_capture_snapshot(s, t, diff, interactive, frame_spec, timeout_ms,
+                              &text, &is_diff, &changed, &refs_cnt, title, sizeof(title), err, err_cap)) {
+        bw_buf_free(&text);
+        tab_unref(t);
+        return 0;
+    }
 
     bw_buf_puts(out, "{\"session\":");
     bw_buf_put_json_cstr(out, s->name);
@@ -3011,7 +3218,7 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
     bw_buf_puts(out, ",\"changed\":");
     bw_buf_puts(out, changed ? "true" : "false");
     bw_buf_puts(out, ",\"refsCount\":");
-    bw_buf_put_i64(out, (int64_t)t->last_snap.ref_count);
+    bw_buf_put_i64(out, refs_cnt);
     bw_buf_putc(out, '}');
     bw_buf_free(&text);
     tab_unref(t);
@@ -3287,7 +3494,9 @@ static int resolve_pointer_coords(BwSession *s, BwTab *t, const BwJson *params,
     }
 }
 
-static int do_click(BwEngine *e, const BwJson *params, char *err, size_t err_cap) {
+static int do_click(BwEngine *e, const BwJson *params, BwBuf *out, int *out_has_result, char *err, size_t err_cap) {
+    int want_snap = 0, want_diff = 0, want_inter = 0;
+    if (!parse_fused_snap_opt(params, &want_snap, &want_diff, &want_inter, err, err_cap)) return 0;
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
@@ -3299,11 +3508,16 @@ static int do_click(BwEngine *e, const BwJson *params, char *err, size_t err_cap
         return 0;
     }
     int ok = dispatch_mouse_click_xy(s, t, x, y, rem_timeout_ms(until, timeout_ms), err, err_cap);
+    if (ok && want_snap) {
+        ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+    }
     tab_unref(t);
     return ok;
 }
 
-static int do_hover(BwEngine *e, const BwJson *params, char *err, size_t err_cap) {
+static int do_hover(BwEngine *e, const BwJson *params, BwBuf *out, int *out_has_result, char *err, size_t err_cap) {
+    int want_snap = 0, want_diff = 0, want_inter = 0;
+    if (!parse_fused_snap_opt(params, &want_snap, &want_diff, &want_inter, err, err_cap)) return 0;
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
@@ -3320,13 +3534,19 @@ static int do_hover(BwEngine *e, const BwJson *params, char *err, size_t err_cap
     BwJson *m1 = bw_cdp_call(&s->cdp, t->session_id, "Input.dispatchMouseEvent", p1.data,
                              rem_timeout_ms(until, timeout_ms), err, err_cap);
     bw_buf_free(&p1);
-    tab_unref(t);
-    if (!m1) return 0;
+    if (!m1) { tab_unref(t); return 0; }
     bw_json_free(m1);
-    return 1;
+    int ok = 1;
+    if (want_snap) {
+        ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+    }
+    tab_unref(t);
+    return ok;
 }
 
-static int do_fill(BwEngine *e, const BwJson *params, char *err, size_t err_cap) {
+static int do_fill(BwEngine *e, const BwJson *params, BwBuf *out, int *out_has_result, char *err, size_t err_cap) {
+    int want_snap = 0, want_diff = 0, want_inter = 0;
+    if (!parse_fused_snap_opt(params, &want_snap, &want_diff, &want_inter, err, err_cap)) return 0;
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
@@ -3335,9 +3555,10 @@ static int do_fill(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
     const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!target || !value) { tab_unref(t); snprintf(err, err_cap, "Missing target or value"); return 0; }
     int timeout_ms = opt_timeout_eng(e, params);
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
 
     BwFrameTarget ft;
-    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, timeout_ms, err, err_cap)) {
+    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) {
         tab_unref(t);
         return 0;
     }
@@ -3345,31 +3566,38 @@ static int do_fill(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
     BwBuf vj;
     bw_buf_init(&vj, strlen(value) + 16);
     bw_buf_put_json_cstr(&vj, value);
-    BwJson *r = frame_rt_wait(s, t, &ft, target, "fillPrep", vj.data, 0, "enabled", timeout_ms, err, err_cap);
+    BwJson *r = frame_rt_wait(s, t, &ft, target, "fillPrep", vj.data, 0, "enabled", rem_timeout_ms(until, timeout_ms), err, err_cap);
     bw_buf_free(&vj);
     if (!r) { tab_unref(t); return 0; }
     int direct_set = bw_json_bool(bw_json_get(bw_json_get(bw_json_get(r, "result"), "value"), "directSet"), 0);
     bw_json_free(r);
-    if (direct_set) { tab_unref(t); return 1; }
-
     int ok = 0;
-    if (value[0]) {
+    if (direct_set) {
+        ok = 1;
+    } else if (deadline_expired(until, timeout_ms, err, err_cap)) {
+        ok = 0;
+    } else if (value[0]) {
         BwBuf p;
         bw_buf_init(&p, strlen(value) + 32);
         bw_buf_puts(&p, "{\"text\":");
         bw_buf_put_json_cstr(&p, value);
         bw_buf_putc(&p, '}');
-        BwJson *ir = bw_cdp_call(&s->cdp, ft.session_id, "Input.insertText", p.data, timeout_ms, err, err_cap);
+        BwJson *ir = bw_cdp_call(&s->cdp, ft.session_id, "Input.insertText", p.data, rem_timeout_ms(until, timeout_ms), err, err_cap);
         bw_buf_free(&p);
         if (ir) { bw_json_free(ir); ok = 1; }
     } else {
-        ok = tab_press_chord_sid(s, t, ft.session_id, "Delete", timeout_ms, err, err_cap);
+        ok = tab_press_chord_sid(s, t, ft.session_id, "Delete", rem_timeout_ms(until, timeout_ms), err, err_cap);
+    }
+    if (ok && want_snap) {
+        ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
     }
     tab_unref(t);
     return ok;
 }
 
-static int do_type(BwEngine *e, const BwJson *params, char *err, size_t err_cap) {
+static int do_type(BwEngine *e, const BwJson *params, BwBuf *out, int *out_has_result, char *err, size_t err_cap) {
+    int want_snap = 0, want_diff = 0, want_inter = 0;
+    if (!parse_fused_snap_opt(params, &want_snap, &want_diff, &want_inter, err, err_cap)) return 0;
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
@@ -3378,22 +3606,29 @@ static int do_type(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
     const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!target || !text) { tab_unref(t); snprintf(err, err_cap, "Missing target or text"); return 0; }
     int timeout_ms = opt_timeout_eng(e, params);
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
 
     BwFrameTarget ft;
-    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, timeout_ms, err, err_cap)) {
+    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) {
         tab_unref(t);
         return 0;
     }
 
-    BwJson *r = frame_rt_wait(s, t, &ft, target, "focusPrep", NULL, 0, "enabled", timeout_ms, err, err_cap);
+    BwJson *r = frame_rt_wait(s, t, &ft, target, "focusPrep", NULL, 0, "enabled", rem_timeout_ms(until, timeout_ms), err, err_cap);
     if (!r) { tab_unref(t); return 0; }
     bw_json_free(r);
-    int ok = tab_type_text_pipelined_sid(s, t, ft.session_id, text, timeout_ms, err, err_cap);
+    int ok = !deadline_expired(until, timeout_ms, err, err_cap) &&
+             tab_type_text_pipelined_sid(s, t, ft.session_id, text, rem_timeout_ms(until, timeout_ms), err, err_cap);
+    if (ok && want_snap) {
+        ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+    }
     tab_unref(t);
     return ok;
 }
 
-static int do_press(BwEngine *e, const BwJson *params, char *err, size_t err_cap) {
+static int do_press(BwEngine *e, const BwJson *params, BwBuf *out, int *out_has_result, char *err, size_t err_cap) {
+    int want_snap = 0, want_diff = 0, want_inter = 0;
+    if (!parse_fused_snap_opt(params, &want_snap, &want_diff, &want_inter, err, err_cap)) return 0;
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
@@ -3402,24 +3637,31 @@ static int do_press(BwEngine *e, const BwJson *params, char *err, size_t err_cap
     const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!key || !key[0]) { tab_unref(t); snprintf(err, err_cap, "Missing key"); return 0; }
     int timeout_ms = opt_timeout_eng(e, params);
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
 
     BwFrameTarget ft;
-    if (!resolve_frame_target(s, t, frame_spec, target ? parse_ref_num(target) : -1, &ft, timeout_ms, err, err_cap)) {
+    if (!resolve_frame_target(s, t, frame_spec, target ? parse_ref_num(target) : -1, &ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) {
         tab_unref(t);
         return 0;
     }
 
     if (target && target[0]) {
-        BwJson *r = frame_rt_wait(s, t, &ft, target, "focusPrep", NULL, 0, "enabled", timeout_ms, err, err_cap);
+        BwJson *r = frame_rt_wait(s, t, &ft, target, "focusPrep", NULL, 0, "enabled", rem_timeout_ms(until, timeout_ms), err, err_cap);
         if (!r) { tab_unref(t); return 0; }
         bw_json_free(r);
     }
-    int ok = tab_press_chord_sid(s, t, ft.session_id, key, timeout_ms, err, err_cap);
+    int ok = !deadline_expired(until, timeout_ms, err, err_cap) &&
+             tab_press_chord_sid(s, t, ft.session_id, key, rem_timeout_ms(until, timeout_ms), err, err_cap);
+    if (ok && want_snap) {
+        ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+    }
     tab_unref(t);
     return ok;
 }
 
 static int do_select(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
+    int want_snap = 0, want_diff = 0, want_inter = 0;
+    if (!parse_fused_snap_opt(params, &want_snap, &want_diff, &want_inter, err, err_cap)) return 0;
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
@@ -3428,9 +3670,10 @@ static int do_select(BwEngine *e, const BwJson *params, BwBuf *out, char *err, s
     const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!target || !value) { tab_unref(t); snprintf(err, err_cap, "Missing target or value"); return 0; }
     int timeout_ms = opt_timeout_eng(e, params);
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
 
     BwFrameTarget ft;
-    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, timeout_ms, err, err_cap)) {
+    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) {
         tab_unref(t);
         return 0;
     }
@@ -3438,14 +3681,55 @@ static int do_select(BwEngine *e, const BwJson *params, BwBuf *out, char *err, s
     BwBuf vj;
     bw_buf_init(&vj, strlen(value) + 16);
     bw_buf_put_json_cstr(&vj, value);
-    BwJson *r = frame_rt_wait(s, t, &ft, target, "selectPrep", vj.data, 0, "enabled", timeout_ms, err, err_cap);
+    BwJson *r = frame_rt_wait(s, t, &ft, target, "selectPrep", vj.data, 0, "enabled", rem_timeout_ms(until, timeout_ms), err, err_cap);
     bw_buf_free(&vj);
     if (!r) { tab_unref(t); return 0; }
     const BwJson *sel = bw_json_get(bw_json_get(bw_json_get(r, "result"), "value"), "selected");
-    bw_json_serialize(sel, out);
+    if (!want_snap) {
+        bw_json_serialize(sel, out);
+        bw_json_free(r);
+        tab_unref(t);
+        return 1;
+    }
+    BwBuf sel_buf;
+    bw_buf_init(&sel_buf, 64);
+    bw_json_serialize(sel, &sel_buf);
     bw_json_free(r);
+    if (!sel_buf.data || sel_buf.len == 0) {
+        bw_buf_free(&sel_buf);
+        tab_unref(t);
+        snprintf(err, err_cap, "Out of memory");
+        return 0;
+    }
+    if (deadline_expired(until, timeout_ms, err, err_cap)) {
+        bw_buf_free(&sel_buf);
+        tab_unref(t);
+        return 0;
+    }
+
+    BwBuf stext;
+    bw_buf_init(&stext, 4096);
+    int is_diff = 0, changed = 1;
+    int64_t refs_cnt = 0;
+    int ok = tab_capture_snapshot(s, t, want_diff, want_inter, NULL, rem_timeout_ms(until, timeout_ms),
+                                  &stext, &is_diff, &changed, &refs_cnt, NULL, 0, err, err_cap);
+    if (ok) {
+        bw_buf_puts(out, "{\"selected\":");
+        bw_buf_append(out, sel_buf.data, sel_buf.len);
+        bw_buf_puts(out, ",\"snapshot\":");
+        bw_buf_put_json_str(out, stext.data, stext.len);
+        bw_buf_puts(out, ",\"snapshotIsDiff\":");
+        bw_buf_puts(out, is_diff ? "true" : "false");
+        bw_buf_puts(out, ",\"snapshotChanged\":");
+        bw_buf_puts(out, changed ? "true" : "false");
+        bw_buf_puts(out, ",\"refsCount\":");
+        bw_buf_put_i64(out, refs_cnt);
+        bw_buf_putc(out, '}');
+    }
+    bw_buf_free(&sel_buf);
+    bw_buf_free(&stext);
     tab_unref(t);
-    return 1;
+    return ok;
 }
 
 static int do_text(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
@@ -3678,13 +3962,16 @@ static int do_screenshot(BwEngine *e, const BwJson *params, BwBuf *out, char *er
 }
 
 static int do_history_nav(BwEngine *e, const BwJson *params, int offset, BwBuf *out, char *err, size_t err_cap) {
+    int want_snap = 0, want_diff = 0, want_inter = 0;
+    if (!parse_fused_snap_opt(params, &want_snap, &want_diff, &want_inter, err, err_cap)) return 0;
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
     int timeout_ms = opt_timeout_eng(e, params);
-    if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
+    if (!tab_ensure_attached(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) { tab_unref(t); return 0; }
 
-    BwJson *h = bw_cdp_call(&s->cdp, t->session_id, "Page.getNavigationHistory", "{}", timeout_ms, err, err_cap);
+    BwJson *h = bw_cdp_call(&s->cdp, t->session_id, "Page.getNavigationHistory", "{}", rem_timeout_ms(until, timeout_ms), err, err_cap);
     if (!h) { tab_unref(t); return 0; }
     int cur = (int)bw_json_i64(bw_json_get(h, "currentIndex"), 0);
     const BwJson *entries = bw_json_get(h, "entries");
@@ -3700,33 +3987,36 @@ static int do_history_nav(BwEngine *e, const BwJson *params, int offset, BwBuf *
         s->nav_any_match = 1;
         char p[64];
         snprintf(p, sizeof(p), "{\"entryId\":%lld}", (long long)entry_id);
-        BwJson *nr = bw_cdp_call(&s->cdp, t->session_id, "Page.navigateToHistoryEntry", p, timeout_ms, err, err_cap);
+        BwJson *nr = bw_cdp_call(&s->cdp, t->session_id, "Page.navigateToHistoryEntry", p, rem_timeout_ms(until, timeout_ms), err, err_cap);
         if (!nr) { s->nav_waiting = 0; tab_unref(t); return 0; }
         bw_json_free(nr);
-        if (!nav_wait_loop(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
+        if (!nav_wait_loop(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) { tab_unref(t); return 0; }
     }
-    write_page_info_json(s, t, NULL, out, timeout_ms);
+    int ok = write_page_info_with_fused_snap(s, t, want_snap, want_diff, want_inter, until, timeout_ms, out, err, err_cap);
     tab_unref(t);
-    return 1;
+    return ok;
 }
 
 static int do_reload(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
+    int want_snap = 0, want_diff = 0, want_inter = 0;
+    if (!parse_fused_snap_opt(params, &want_snap, &want_diff, &want_inter, err, err_cap)) return 0;
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
     int timeout_ms = opt_timeout_eng(e, params);
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
     const char *wait_u = bw_json_str(bw_json_get(params, "waitUntil"), "load");
-    if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
+    if (!tab_ensure_attached(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) { tab_unref(t); return 0; }
 
     nav_reset(s, t->frame_id, wait_u);
     s->nav_any_match = 1;
-    BwJson *r = bw_cdp_call(&s->cdp, t->session_id, "Page.reload", "{}", timeout_ms, err, err_cap);
+    BwJson *r = bw_cdp_call(&s->cdp, t->session_id, "Page.reload", "{}", rem_timeout_ms(until, timeout_ms), err, err_cap);
     if (!r) { s->nav_waiting = 0; tab_unref(t); return 0; }
     bw_json_free(r);
-    if (!nav_wait_loop(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
-    write_page_info_json(s, t, NULL, out, timeout_ms);
+    if (!nav_wait_loop(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) { tab_unref(t); return 0; }
+    int ok = write_page_info_with_fused_snap(s, t, want_snap, want_diff, want_inter, until, timeout_ms, out, err, err_cap);
     tab_unref(t);
-    return 1;
+    return ok;
 }
 
 static int do_tabs(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
@@ -4303,11 +4593,11 @@ int bw_engine_dispatch(BwEngine *e,
 
     if (strcmp(method, "open") == 0)         return do_open(e, params, out_json, err_buf, err_cap);
     if (strcmp(method, "snapshot") == 0)     return do_snapshot(e, params, out_json, err_buf, err_cap);
-    if (strcmp(method, "click") == 0)        { if (out_has_result) *out_has_result = 0; return do_click(e, params, err_buf, err_cap); }
-    if (strcmp(method, "hover") == 0)        { if (out_has_result) *out_has_result = 0; return do_hover(e, params, err_buf, err_cap); }
-    if (strcmp(method, "fill") == 0)         { if (out_has_result) *out_has_result = 0; return do_fill(e, params, err_buf, err_cap); }
-    if (strcmp(method, "type") == 0)         { if (out_has_result) *out_has_result = 0; return do_type(e, params, err_buf, err_cap); }
-    if (strcmp(method, "press") == 0)        { if (out_has_result) *out_has_result = 0; return do_press(e, params, err_buf, err_cap); }
+    if (strcmp(method, "click") == 0)        { if (out_has_result) *out_has_result = 0; return do_click(e, params, out_json, out_has_result, err_buf, err_cap); }
+    if (strcmp(method, "hover") == 0)        { if (out_has_result) *out_has_result = 0; return do_hover(e, params, out_json, out_has_result, err_buf, err_cap); }
+    if (strcmp(method, "fill") == 0)         { if (out_has_result) *out_has_result = 0; return do_fill(e, params, out_json, out_has_result, err_buf, err_cap); }
+    if (strcmp(method, "type") == 0)         { if (out_has_result) *out_has_result = 0; return do_type(e, params, out_json, out_has_result, err_buf, err_cap); }
+    if (strcmp(method, "press") == 0)        { if (out_has_result) *out_has_result = 0; return do_press(e, params, out_json, out_has_result, err_buf, err_cap); }
     if (strcmp(method, "select") == 0)       return do_select(e, params, out_json, err_buf, err_cap);
     if (strcmp(method, "text") == 0)         return do_text(e, params, out_json, err_buf, err_cap);
     if (strcmp(method, "eval") == 0)         return do_eval(e, params, out_json, err_buf, err_cap);

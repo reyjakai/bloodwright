@@ -40,7 +40,10 @@ typedef struct {
     // WebSocket transport
     bw_sock_t      sock;
     BwBuf          rx_raw;
+    size_t         rx_off;
+    BwBuf          rx_msg;
     BwBuf          ws_frag;
+    BwBuf          tx_msg;
     BwBuf          tx_batch;
     int            batch_depth;
     int            ws_frag_op;

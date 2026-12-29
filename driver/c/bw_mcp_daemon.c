@@ -61,7 +61,7 @@ static void bw_cv_broadcast(bw_cond_t *c) { pthread_cond_broadcast(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { pthread_cond_wait(c, m); }
 #endif
 
-#define BW_APP_VERSION "0.4.1"
+#define BW_APP_VERSION "0.5.0"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16
@@ -96,6 +96,8 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"headless\":{\"type\":\"boolean\",\"description\":\"Run the browser without a visible window (default true).\"},"
   "\"lowMemory\":{\"type\":\"boolean\",\"description\":\"Enable low-memory browser flags (default true).\"},"
   "\"timeout\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647,\"description\":\"Milliseconds; 0 disables the timeout.\"},"
+  "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') in the same round-trip.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"url\"],\"additionalProperties\":false}},"
 
@@ -112,6 +114,8 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"force\":{\"type\":\"boolean\",\"description\":\"Bypass actionability/overlay checks and click element center directly.\"},"
   "\"x\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport X coordinate in CSS pixels (use together with y for coordinate click).\"},"
   "\"y\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport Y coordinate in CSS pixels (use together with x for coordinate click).\"},"
+  "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after clicking.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -119,6 +123,8 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
   "\"value\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Value to set on the input, textarea, or editable element.\"},"
   "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
+  "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after filling.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"value\"],\"additionalProperties\":false}},"
 
@@ -126,6 +132,8 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
   "\"text\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Text to type sequentially into the target element.\"},"
   "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
+  "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after typing.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"text\"],\"additionalProperties\":false}},"
 
@@ -133,6 +141,8 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"key\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Key name or chord (e.g. Enter, Tab, ArrowDown, Control+a).\"},"
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
   "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
+  "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after pressing.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"key\"],\"additionalProperties\":false}},"
 
@@ -142,6 +152,8 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"force\":{\"type\":\"boolean\",\"description\":\"Bypass visibility/overlay checks and hover element center directly.\"},"
   "\"x\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport X coordinate in CSS pixels (use together with y).\"},"
   "\"y\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport Y coordinate in CSS pixels (use together with x).\"},"
+  "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after hovering.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -149,6 +161,8 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
   "\"value\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Option value attribute or visible label to select.\"},"
   "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
+  "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after selecting.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"value\"],\"additionalProperties\":false}},"
 
@@ -194,14 +208,20 @@ static const char *MCP_TOOLS_LIST_JSON =
 "},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_back\",\"description\":\"Navigate back in the active tab.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after navigating back.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_forward\",\"description\":\"Navigate forward in the active tab.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after navigating forward.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_reload\",\"description\":\"Reload the active tab.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after reloading.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -587,7 +607,7 @@ typedef struct {
 typedef struct {
     const char *mcp_name;
     const char *method;
-    ArgRule     rules[10];
+    ArgRule     rules[12];
 } ToolSpec;
 
 static const ToolSpec TOOL_SPECS[] = {
@@ -600,6 +620,8 @@ static const ToolSpec TOOL_SPECS[] = {
         {"headless", T_BOOL, 0, 0, NULL},
         {"lowMemory", T_BOOL, 0, 0, NULL},
         {"timeout", T_INT, 0, 0, NULL},
+        {"snapshot", T_STR, 0, 16, "full|diff"},
+        {"interactive", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -616,6 +638,8 @@ static const ToolSpec TOOL_SPECS[] = {
         {"force", T_BOOL, 0, 0, NULL},
         {"x", T_NUM, 0, 0, NULL},
         {"y", T_NUM, 0, 0, NULL},
+        {"snapshot", T_STR, 0, 16, "full|diff"},
+        {"interactive", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -623,6 +647,8 @@ static const ToolSpec TOOL_SPECS[] = {
         {"target", T_STR, 1, 8192, NULL},
         {"value", T_STR, 1, 65536, NULL},
         {"frame", T_STR, 0, 2048, NULL},
+        {"snapshot", T_STR, 0, 16, "full|diff"},
+        {"interactive", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -630,6 +656,8 @@ static const ToolSpec TOOL_SPECS[] = {
         {"target", T_STR, 1, 8192, NULL},
         {"text", T_STR, 1, 65536, NULL},
         {"frame", T_STR, 0, 2048, NULL},
+        {"snapshot", T_STR, 0, 16, "full|diff"},
+        {"interactive", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -637,6 +665,8 @@ static const ToolSpec TOOL_SPECS[] = {
         {"key", T_STR, 1, 65536, NULL},
         {"target", T_STR, 0, 8192, NULL},
         {"frame", T_STR, 0, 2048, NULL},
+        {"snapshot", T_STR, 0, 16, "full|diff"},
+        {"interactive", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -646,6 +676,8 @@ static const ToolSpec TOOL_SPECS[] = {
         {"force", T_BOOL, 0, 0, NULL},
         {"x", T_NUM, 0, 0, NULL},
         {"y", T_NUM, 0, 0, NULL},
+        {"snapshot", T_STR, 0, 16, "full|diff"},
+        {"interactive", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -653,6 +685,8 @@ static const ToolSpec TOOL_SPECS[] = {
         {"target", T_STR, 1, 8192, NULL},
         {"value", T_STR, 1, 65536, NULL},
         {"frame", T_STR, 0, 2048, NULL},
+        {"snapshot", T_STR, 0, 16, "full|diff"},
+        {"interactive", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -698,14 +732,20 @@ static const ToolSpec TOOL_SPECS[] = {
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_back", "back", {
+        {"snapshot", T_STR, 0, 16, "full|diff"},
+        {"interactive", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_forward", "forward", {
+        {"snapshot", T_STR, 0, 16, "full|diff"},
+        {"interactive", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_reload", "reload", {
+        {"snapshot", T_STR, 0, 16, "full|diff"},
+        {"interactive", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -870,6 +910,13 @@ static int build_validated_mcp_params(const ToolSpec *spec, const BwJson *raw_ar
             snprintf(err, err_cap, "Missing required tool argument: target (or x and y)");
             return 0;
         }
+    }
+
+    // Enforce interactive requires snapshot on fused-snapshot actions
+    if (strcmp(spec->method, "snapshot") != 0 &&
+        bw_json_has(raw_args, "interactive") && !bw_json_has(raw_args, "snapshot")) {
+        snprintf(err, err_cap, "Invalid tool arguments: interactive requires snapshot");
+        return 0;
     }
 
     // Enforce extra bounds for console/network limit (1..256)

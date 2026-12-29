@@ -601,7 +601,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
       const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
       assert.equal(i1.result.protocolVersion, '2025-11-25');
-      assert.equal(i1.result.serverInfo.version, '0.4.1');
+      assert.equal(i1.result.serverInfo.version, '0.5.0');
       const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
       assert.equal(i2.result.protocolVersion, '2025-06-18');
       const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
@@ -821,7 +821,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir, BLOODWRIGHT_WARM: '1' });
       try {
         const init = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
-        assert.equal(init.result.serverInfo.version, '0.4.1');
+        assert.equal(init.result.serverInfo.version, '0.5.0');
         // Allow standby Chromium to finish pre-warming
         await new Promise(r => setTimeout(r, 600));
 
@@ -1298,7 +1298,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
 
         // Open with relative --profile path, verify it resolved under cfgDir, then navigate again WITHOUT --profile
         // and verify sessionStorage + back-history prove the persistent session was reused without relaunching!
-        const rOpenProf = await cliRun(['open', '--profile', './rel-prof', hostBase + '/auth'], undefined, cfgDir);
+        const rOpenProf = await cliRun(['open', '--timeout', '10000', '--profile', './rel-prof', hostBase + '/auth'], undefined, cfgDir);
         assert.equal(rOpenProf.code, 0, rOpenProf.err);
         const relProfStat = await stat(join(cfgDir, 'rel-prof'));
         assert.ok(relProfStat.isDirectory(), 'Relative --profile ./rel-prof must resolve against CLI cwd');
@@ -1403,6 +1403,215 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       await rm(outDir, { recursive: true, force: true });
       await rm(profDir, { recursive: true, force: true }).catch(() => {});
       await rm(cfgDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('exercises v0.5.0 fused action snapshots, smart stability under all 4 animation types, and zero-alloc CDP burst stress', async () => {
+    const srv = createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/sticky-if') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><body style="margin:0"><button id="if-top-btn" onclick="window.parent.__hits.push(\'sticky-if-ok\')">Inside Top Iframe</button></body></html>');
+        return;
+      }
+      if (u.pathname === '/nav-next') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><head><title>Nav Next</title></head><body><h1 id="arrived">Navigated OK</h1></body></html>');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>v0.5.0 Speed &amp; Stability</title>
+        <style>
+          body { margin: 0; }
+          #fixed-hdr { position: fixed; top: 0; left: 0; right: 0; height: 60px; background: #222; color: #fff; z-index: 50; }
+          @keyframes slideIn { from { transform: translateX(180px); } to { transform: translateX(0px); } }
+          .anim-kf { animation: slideIn 160ms linear forwards; }
+          #tr-btn { transition: transform 160ms linear; transform: translateX(180px); }
+          #tr-btn.go { transform: translateX(0px); }
+          #raf-btn, #anc-wrap { position: relative; left: 0px; }
+          #anc-wrap.slide { transition: transform 160ms linear; transform: translateX(120px); }
+          #sib-box { height: 0px; transition: height 160ms linear; background: #eee; }
+          #sib-box.grow { height: 90px; }
+          #ov-box { height: 60px; overflow: auto; border: 1px solid #888; margin-top: 8px; }
+        </style></head><body>
+        <div id="fixed-hdr">Fixed Header</div>
+        <div style="height:300px"></div>
+        <iframe id="sticky-if" src="/sticky-if" style="display:block;width:300px;height:140px;border:0"></iframe>
+        <h1>v0.5.0 Lab</h1>
+        <input id="name-in" aria-label="Customer Name" value="">
+        <button id="submit-btn" onclick="document.getElementById('out').textContent = 'Submitted: ' + document.getElementById('name-in').value">Submit Form</button>
+        <select id="tier-sel" aria-label="Tier">
+          <option value="free">Free</option>
+          <option value="pro">Pro</option>
+          <option value="ent">Enterprise</option>
+        </select>
+        <a id="nav-link" href="/nav-next">Go Next</a>
+        <div id="out">Idle</div>
+        <textarea id="burst-ta" aria-label="Burst Input"></textarea>
+
+        <div id="ov-box">
+          <div style="height:260px"></div>
+          <button id="ov-force-btn" onclick="window.__hits.push('ov-force-ok')">Overflow Force</button>
+        </div>
+
+        <div style="margin-top:20px">
+          <div><button id="kf-btn">KF Target</button></div>
+          <div><button id="tr-btn">TR Target</button></div>
+          <div><button id="raf-btn">RAF Target</button></div>
+          <div><span id="anc-wrap" style="display:inline-block"><button id="anc-btn">Ancestor Anim Target</button></span></div>
+          <div id="sib-box"></div>
+          <div><button id="sib-btn">Sibling Push Target</button></div>
+        </div>
+
+        <div style="height:1600px"></div>
+        <button id="far-btn" onclick="window.__hits.push('far')">Far Below Fold</button>
+
+        <script>
+          window.__hits = [];
+          window.__done = { kf: false, tr: false, raf: false, anc: false, sib: false };
+          const kf = document.getElementById('kf-btn');
+          kf.addEventListener('animationend', () => { window.__done.kf = true; });
+          kf.addEventListener('click', () => window.__hits.push({ kind: 'kf', settled: window.__done.kf }));
+          window.startKf = () => { window.__done.kf = false; kf.classList.add('anim-kf'); };
+
+          const tr = document.getElementById('tr-btn');
+          tr.addEventListener('transitionend', () => { window.__done.tr = true; });
+          tr.addEventListener('click', () => window.__hits.push({ kind: 'tr', settled: window.__done.tr }));
+          window.startTr = () => { window.__done.tr = false; tr.getBoundingClientRect(); tr.classList.add('go'); };
+
+          const rafBtn = document.getElementById('raf-btn');
+          rafBtn.addEventListener('click', () => window.__hits.push({ kind: 'raf', settled: window.__done.raf }));
+          window.startRaf = () => {
+            window.__done.raf = false;
+            let frames = 0;
+            const step = () => {
+              frames++;
+              rafBtn.style.left = (frames * 12) + 'px';
+              if (frames < 10) requestAnimationFrame(step);
+              else window.__done.raf = true;
+            };
+            requestAnimationFrame(step);
+          };
+
+          const ancWrap = document.getElementById('anc-wrap');
+          const ancBtn = document.getElementById('anc-btn');
+          ancWrap.addEventListener('transitionend', () => { window.__done.anc = true; });
+          ancBtn.addEventListener('click', () => window.__hits.push({ kind: 'anc', settled: window.__done.anc }));
+          window.startAnc = () => { window.__done.anc = false; ancWrap.getBoundingClientRect(); ancWrap.classList.add('slide'); };
+
+          const sibBox = document.getElementById('sib-box');
+          const sibBtn = document.getElementById('sib-btn');
+          sibBox.addEventListener('transitionend', () => { window.__done.sib = true; });
+          sibBtn.addEventListener('click', () => window.__hits.push({ kind: 'sib', settled: window.__done.sib }));
+          window.startSib = () => { window.__done.sib = false; sibBox.getBoundingClientRect(); sibBox.classList.add('grow'); };
+        </script>
+      </body></html>`);
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const mcp = startMcp({}, ['--engine', 'chromium', '--timeout', '5000']);
+    try {
+      await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
+
+      // 1. Invalid snapshot enum & interactive-without-snapshot rejected pre-dispatch
+      const badSnap = await mcp.callTool('browser_open', { url: base, snapshot: 'invalid' });
+      assert.equal(badSnap.isError, true);
+      assert.match(badSnap.content[0].text, /Invalid tool argument: snapshot/);
+      const badInter = await mcp.callTool('browser_click', { target: '#submit-btn', interactive: true });
+      assert.equal(badInter.isError, true);
+      assert.match(badInter.content[0].text, /interactive requires snapshot/);
+
+      // 2. Fused browser_open({ snapshot: 'full' }) skips extra snapshot RTT & returns live @eN refs
+      const openFused = JSON.parse((await mcp.callTool('browser_open', { url: base, snapshot: 'full' })).content[0].text);
+      assert.equal(openFused.title, 'v0.5.0 Speed & Stability');
+      assert.equal(openFused.snapshotIsDiff, false);
+      assert.equal(openFused.snapshotChanged, true);
+      assert.ok(openFused.refsCount >= 5);
+      assert.match(openFused.snapshot, /button "Submit Form" \[ref=(e\d+)\]/);
+      const submitRef = openFused.snapshot.match(/button "Submit Form" \[ref=(e\d+)\]/)?.[1];
+      assert.ok(submitRef);
+
+      // 3. Fused browser_fill({ snapshot: 'diff' }) returns delta containing updated value
+      const fillFused = JSON.parse((await mcp.callTool('browser_fill', { target: '#name-in', value: 'Ada', snapshot: 'diff' })).content[0].text);
+      assert.equal(fillFused.ok, true);
+      assert.equal(fillFused.snapshotIsDiff, true);
+      assert.equal(fillFused.snapshotChanged, true);
+      assert.match(fillFused.snapshot, /Ada/);
+
+      // 4. Fused browser_click using @ref from browser_open + diff snapshot
+      const clickFused = JSON.parse((await mcp.callTool('browser_click', { target: '@' + submitRef, snapshot: 'diff' })).content[0].text);
+      assert.equal(clickFused.ok, true);
+      assert.equal(clickFused.snapshotIsDiff, true);
+      assert.match(clickFused.snapshot, /Submitted: Ada/);
+
+      // 5. Backward compatibility: browser_select without snapshot returns array, with snapshot returns object
+      const selPlain = JSON.parse((await mcp.callTool('browser_select', { target: '#tier-sel', value: 'pro' })).content[0].text);
+      assert.deepEqual(selPlain, ['pro']);
+      const selFused = JSON.parse((await mcp.callTool('browser_select', { target: '#tier-sel', value: 'ent', snapshot: 'diff', interactive: true })).content[0].text);
+      assert.deepEqual(selFused.selected, ['ent']);
+      assert.equal(selFused.snapshotIsDiff, true);
+      assert.match(selFused.snapshot, /Enterprise/);
+
+      // 6. Fused steps inside browser_batch
+      const batchRes = JSON.parse((await mcp.callTool('browser_batch', {
+        steps: [
+          { tool: 'browser_open', arguments: { url: base, snapshot: 'full' } },
+          { tool: 'browser_fill', arguments: { target: '#name-in', value: 'BatchUser' } },
+          { tool: 'browser_click', arguments: { target: '#submit-btn', snapshot: 'diff' } },
+        ],
+      })).content[0].text);
+      assert.equal(batchRes.ok, true);
+      assert.equal(batchRes.completed, 3);
+      assert.match(batchRes.results[2].result.snapshot, /Submitted: BatchUser/);
+
+      // 7. All 5 animation stability stress tests + same-origin iframe under fixed header + overflow force + far scroll
+      await mcp.callTool('browser_eval', { expression: 'window.scrollTo(0, 300); 1' });
+      assert.equal((await mcp.callTool('browser_click', { target: 'iframe#sticky-if >> internal:control=enter-frame >> #if-top-btn' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_click', { target: '#ov-force-btn', force: true })).content[0].text, 'OK');
+
+      await mcp.callTool('browser_eval', { expression: 'window.startKf()' });
+      assert.equal((await mcp.callTool('browser_click', { target: '#kf-btn' })).content[0].text, 'OK');
+
+      await mcp.callTool('browser_eval', { expression: 'window.startTr()' });
+      assert.equal((await mcp.callTool('browser_click', { target: '#tr-btn' })).content[0].text, 'OK');
+
+      await mcp.callTool('browser_eval', { expression: 'window.startRaf()' });
+      assert.equal((await mcp.callTool('browser_click', { target: '#raf-btn' })).content[0].text, 'OK');
+
+      await mcp.callTool('browser_eval', { expression: 'window.startAnc()' });
+      assert.equal((await mcp.callTool('browser_click', { target: '#anc-btn' })).content[0].text, 'OK');
+
+      await mcp.callTool('browser_eval', { expression: 'window.startSib()' });
+      assert.equal((await mcp.callTool('browser_click', { target: '#sib-btn' })).content[0].text, 'OK');
+
+      assert.equal((await mcp.callTool('browser_click', { target: '#far-btn' })).content[0].text, 'OK');
+
+      const hits = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__hits' })).content[0].text).value;
+      assert.equal(hits.length, 8);
+      assert.equal(hits[0], 'sticky-if-ok');
+      assert.equal(hits[1], 'ov-force-ok');
+      for (const item of hits.slice(2, 7)) {
+        assert.equal(item.settled, true, `Click on ${item.kind} fired before animation settled!`);
+      }
+      assert.equal(hits[7], 'far');
+
+      // 8. Zero-alloc CDP TX/RX burst stress: 200-char pipelined type
+      const longMsg = 'The quick brown fox jumps over the lazy dog 0123456789! '.repeat(4).slice(0, 200);
+      assert.equal((await mcp.callTool('browser_type', { target: '#burst-ta', text: longMsg })).content[0].text, 'OK');
+      const gotVal = JSON.parse((await mcp.callTool('browser_eval', { expression: 'document.getElementById("burst-ta").value' })).content[0].text).value;
+      assert.equal(gotVal, longMsg);
+
+      // 9. Fused snapshot on click triggering navigation recovers cleanly
+      const navClick = await mcp.callTool('browser_click', { target: '#nav-link', snapshot: 'full' });
+      assert.notEqual(navClick.isError, true, 'Fused snapshot across link navigation failed: ' + navClick.content[0].text);
+      const navObj = JSON.parse(navClick.content[0].text);
+      assert.equal(navObj.ok, true);
+      assert.equal(typeof navObj.snapshot, 'string');
+
+      await mcp.callTool('browser_close', {});
+    } finally {
+      await mcp.stop();
+      await new Promise(r => srv.close(r));
     }
   });
 });

@@ -1215,3 +1215,69 @@ test('multiple workers isolate browsers by default and share one Chrome with --s
   assert.equal(sharedPids[0], sharedPids[1], '--share-browser must share one Chromium process with isolated contexts');
   assert.match(shared.stdout, /2 passed, 0 failed, 0 skipped/);
 });
+
+test('v0.5.0 runner pre-warmed contexts preserve isolation across viewport/colorScheme changes and keep browser-free suites browser-free', live, async (t) => {
+  const { path } = await spec(t, `
+    import { test, expect } from '@playwright/test';
+    test('default viewport writes storage and window.name', async ({ page }) => {
+      await page.goto('data:text/html,<title>T1</title><div id="v">one</div>');
+      await page.evaluate(() => { window.name = 'leaked-t1'; });
+      expect(await page.evaluate(() => [innerWidth, innerHeight, matchMedia('(prefers-color-scheme: dark)').matches])).toEqual([1280, 720, false]);
+    });
+    test.describe('custom dark mobile viewport', () => {
+      test.use({ viewport: { width: 800, height: 600 }, colorScheme: 'dark' });
+      test('mismatched prewarmed context is discarded cleanly', async ({ page }) => {
+        await page.goto('data:text/html,<title>T2</title><div id="v">two</div>');
+        expect(await page.evaluate(() => window.name)).toBe('');
+        expect(await page.evaluate(() => [innerWidth, innerHeight, matchMedia('(prefers-color-scheme: dark)').matches])).toEqual([800, 600, true]);
+      });
+    });
+    test('returns cleanly to default viewport with fresh isolated context', async ({ page }) => {
+      await page.goto('data:text/html,<title>T3</title><div id="v">three</div>');
+      expect(await page.evaluate(() => window.name)).toBe('');
+      expect(await page.evaluate(() => [innerWidth, innerHeight, matchMedia('(prefers-color-scheme: dark)').matches])).toEqual([1280, 720, false]);
+    });
+  `);
+  const single = await run(path, '--workers', '1', '--executable-path', executablePath);
+  assert.match(single.stdout, /3 passed, 0 failed, 0 skipped/);
+
+  const shared = await run(path, '--workers', '2', '--share-browser', '--executable-path', executablePath);
+  assert.match(shared.stdout, /3 passed, 0 failed, 0 skipped/);
+
+  const { path: noBrowserPath } = await spec(t, `
+    import { test, expect } from '@playwright/test';
+    test('pure math 1', () => expect(6 * 7).toBe(42));
+    test('pure math 2', () => expect('blood'.length).toBe(5));
+  `, 'pure.spec.ts');
+  const pureRes = await run(noBrowserPath, '--workers', '2', '--share-browser', '--executable-path', '/definitely-missing-browser');
+  assert.match(pureRes.stdout, /2 passed, 0 failed, 0 skipped/);
+
+  // Regression C1 & C2: distinct baseURLs across pre-warmed contexts + early skip during eager shared-browser launch
+  const { createServer } = await import('node:http');
+  const srvA = createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<title>App A</title><h1 id="app">A</h1>'); });
+  const srvB = createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<title>App B</title><h1 id="app">B</h1>'); });
+  await Promise.all([new Promise(r => srvA.listen(0, '127.0.0.1', r)), new Promise(r => srvB.listen(0, '127.0.0.1', r))]);
+  t.after(() => { srvA.close(); srvB.close(); });
+  const urlA = `http://127.0.0.1:${srvA.address().port}`;
+  const urlB = `http://127.0.0.1:${srvB.address().port}`;
+
+  const { path: c1c2Path } = await spec(t, `
+    import { test, expect } from '@playwright/test';
+    test.describe('early skip group', () => {
+      test.beforeEach(() => { test.skip(true, 'skip before page opens'); });
+      test('skipped with page arg', async ({ page }) => { await page.goto(${JSON.stringify(urlA)}); });
+    });
+    test.describe('app A', () => {
+      test.use({ baseURL: ${JSON.stringify(urlA)} });
+      test('hits A1', async ({ page }) => { await page.goto('/login'); await expect(page.locator('#app')).toHaveText('A'); });
+      test('hits A2', async ({ page }) => { await page.goto('/login'); await expect(page.locator('#app')).toHaveText('A'); });
+    });
+    test.describe('app B', () => {
+      test.use({ baseURL: ${JSON.stringify(urlB)} });
+      test('hits B1', async ({ page }) => { await page.goto('/login'); await expect(page.locator('#app')).toHaveText('B'); });
+      test('hits B2', async ({ page }) => { await page.goto('/login'); await expect(page.locator('#app')).toHaveText('B'); });
+    });
+  `, 'baseurl-race.spec.ts');
+  const c1c2Res = await run(c1c2Path, '--workers', '2', '--share-browser', '--executable-path', executablePath);
+  assert.match(c1c2Res.stdout, /4 passed, 0 failed, 1 skipped/);
+});

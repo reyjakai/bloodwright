@@ -428,10 +428,57 @@ function requestSharedBrowser(signal) {
   });
 }
 
-async function execute(units, options, workerIndex, shutdown) {
+function entryNeedsBrowser(entry) {
+  function checkName(name, fixtures, seen, chain = []) {
+    if (!name) return false;
+    const previous = chain.at(-1);
+    const definition = previous?.name === name ? previous.definition.inherited : fixtures.get(name);
+    if (!definition) return name === 'browser' || name === 'context' || name === 'page';
+    if (chain.some(item => item.definition === definition)) return false;
+    if (seen.has(definition)) return false;
+    seen.add(definition);
+    let deps;
+    try { deps = fixtureNames(definition.setup); } catch { return false; }
+    if (!deps) return false;
+    return deps.some(dep => checkName(dep, fixtures, seen, [...chain, { name, definition }]));
+  }
+  function checkCallback(cb, fixtures, seen) {
+    let names;
+    try { names = fixtureNames(cb); } catch { return false; }
+    const targetNames = names ?? ['page', ...fixtures.keys()];
+    return targetNames.some(name => checkName(name, fixtures, seen));
+  }
+  function checkAuto(fixtures, seen, scopeFilter = null) {
+    for (const [name, definition] of fixtures) {
+      if (definition.auto && (!scopeFilter || definition.scope === scopeFilter) && checkName(name, fixtures, seen)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  const entrySeen = new Set();
+  if (checkAuto(entry.fixtures, entrySeen) || checkCallback(entry.body, entry.fixtures, entrySeen)) return true;
+  for (const group of entry.groups) {
+    for (const kind of hookNames) {
+      for (const hook of group.hooks[kind]) {
+        const merged = hook.fixtures === entry.fixtures || !hook.fixtures.size
+          ? entry.fixtures : new Map([...hook.fixtures, ...entry.fixtures]);
+        const hookSeen = merged === entry.fixtures ? entrySeen : new Set();
+        if (checkAuto(merged, hookSeen, 'worker') || checkCallback(hook.callback, merged, hookSeen)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function execute(units, options, workerIndex, shutdown, eagerBrowser = false) {
   const results = [];
   const { timeout, sharedBrowser, ...launchOptions } = options;
   let browser;
+  let prewarmedCtx = null;
+  let closingBrowser = false;
+  const pendingDisposals = new Set();
+  const disposalErrors = [];
   const getBrowser = () => browser ??= (async () => {
     const launchTimeout = timeout && Math.max(timeout, 30_000);
     if (sharedBrowser && process.send) {
@@ -442,39 +489,96 @@ async function execute(units, options, workerIndex, shutdown) {
     }
     return launchDirect({ ...launchOptions, timeout: launchTimeout }, shutdown.signal);
   })();
+  if (eagerBrowser && !shutdown.signal.aborted) void getBrowser().catch(() => {});
+  function wrapContext(client, browserContextId, pageOptions = {}) {
+    const pages = new Set();
+    let closing;
+    const context = {
+      browser: () => browserValue,
+      async newPage() {
+        const page = await Page.create(
+          client, browserContextId, { timeout, sharedBrowser: !!sharedBrowser, ...pageOptions }, () => runtime.getStore(),
+        );
+        pages.add(page);
+        page.context = () => context;
+        return page;
+      },
+      close() {
+        return closing ??= (async () => {
+          for (const page of pages) page.dispose();
+          await client.send('Target.disposeBrowserContext', { browserContextId });
+        })();
+      },
+    };
+    return context;
+  }
   const browserValue = {
     async newContext(pageOptions = {}) {
       const client = await getBrowser();
       const { browserContextId } = await client.send('Target.createBrowserContext', { disposeOnDetach: true });
-      const pages = new Set();
-      let closing;
-      const context = {
-        browser: () => browserValue,
-        async newPage() {
-          const page = await Page.create(
-            client, browserContextId, { timeout, sharedBrowser: !!sharedBrowser, ...pageOptions }, () => runtime.getStore(),
-          );
-          pages.add(page);
-          page.context = () => context;
-          return page;
-        },
-        close() {
-          return closing ??= (async () => {
-            for (const page of pages) page.dispose();
-            await client.send('Target.disposeBrowserContext', { browserContextId });
-          })();
-        },
-      };
-      return context;
+      return wrapContext(client, browserContextId, pageOptions);
     },
   };
+  async function queueDispose(ctx) {
+    if (!ctx) return;
+    const gate = pendingDisposals.size >= 1 ? Promise.race(pendingDisposals) : null;
+    let p;
+    p = (async () => {
+      try {
+        await ctx.close();
+      } catch (error) {
+        disposalErrors.push(error);
+      } finally {
+        pendingDisposals.delete(p);
+      }
+    })();
+    pendingDisposals.add(p);
+    if (gate) await gate;
+  }
+  function startPrewarmContext() {
+    if (!browser || prewarmedCtx || closingBrowser || shutdown.signal.aborted) return;
+    const promise = (async () => {
+      const client = await getBrowser();
+      const { browserContextId } = await client.send('Target.createBrowserContext', { disposeOnDetach: true });
+      return { client, browserContextId };
+    })();
+    promise.catch(() => {});
+    prewarmedCtx = promise;
+  }
+  function takePrewarmedContext(pageOptions) {
+    if (!prewarmedCtx) return null;
+    const promise = prewarmedCtx;
+    prewarmedCtx = null;
+    return promise.then(({ client, browserContextId }) => wrapContext(client, browserContextId, pageOptions));
+  }
+  async function drainPrewarmAndDisposals() {
+    closingBrowser = true;
+    while (prewarmedCtx || pendingDisposals.size) {
+      if (prewarmedCtx) {
+        const promise = prewarmedCtx;
+        prewarmedCtx = null;
+        try {
+          const { client, browserContextId } = await promise;
+          await client.send('Target.disposeBrowserContext', { browserContextId });
+        } catch {
+          // Ignore speculative prewarm failure if the spare context was never used.
+        }
+      }
+      if (pendingDisposals.size) await Promise.allSettled([...pendingDisposals]);
+    }
+  }
   let closeError;
-  const closeBrowser = async () => {
+  let closeBrowserPromise;
+  const closeBrowser = () => (closeBrowserPromise ??= (async () => {
+    await drainPrewarmAndDisposals();
     const client = await browser?.catch(error => {
       if (shutdown.signal.aborted && error !== shutdown.signal.reason) throw error;
     });
     await client?.close();
-  };
+    if (disposalErrors.length) {
+      throw new Error(disposalErrors.map(closeErrorText).join('; '));
+    }
+  })());
   shutdown.cleanups.push(closeBrowser);
   const workerCache = new Map();
   const workerInstances = [];
@@ -488,16 +592,26 @@ async function execute(units, options, workerIndex, shutdown) {
     }
   }
 
-  function testScope(entry, info) {
+  function testScope(entry, info, canPrewarmNext = false, syncDispose = false) {
     const cache = new Map();
     const instances = [];
     let context, opening, page;
 
     const pageOptions = Object.assign({ timeout }, ...entry.groups.map(group => group.options));
-    function getContext(browserFixture) {
+    function getContext(browserFixture, canPrewarm) {
       return opening ??= runtime.getStore().withoutDeadline(() => runtime.exit(async () => {
         shutdown.signal.throwIfAborted();
-        return context = await browserFixture.newContext(pageOptions);
+        if (canPrewarm) {
+          const hit = takePrewarmedContext(pageOptions);
+          if (hit) {
+            context = await hit;
+            if (canPrewarmNext) startPrewarmContext();
+            return context;
+          }
+        }
+        context = await browserFixture.newContext(pageOptions);
+        if (canPrewarm && canPrewarmNext) startPrewarmContext();
+        return context;
       }));
     }
 
@@ -514,7 +628,7 @@ async function execute(units, options, workerIndex, shutdown) {
           if (worker) throw new Error('Worker fixture cannot depend on test fixture: ' + name);
           if (name === 'context') {
             const { value } = await resolveFixture('browser', fixtures, chain);
-            const base = await getContext(value);
+            const base = await getContext(value, value === browserValue && !fixtures.has('browser'));
             return { instance: base, value: base };
           }
           const { value } = await resolveFixture('context', fixtures, chain);
@@ -569,8 +683,14 @@ async function execute(units, options, workerIndex, shutdown) {
       async close(errors) {
         await tearDown(instances, errors, entry.name);
         await opening?.catch(() => {});
-        try { await context?.close(); }
-        catch (error) { errors.push(error); }
+        if (context) {
+          if (canPrewarmNext && !syncDispose && !errors.length && !shutdown.signal.aborted) {
+            await queueDispose(context);
+          } else {
+            try { await context.close(); }
+            catch (error) { errors.push(error); }
+          }
+        }
       },
     };
   }
@@ -598,9 +718,9 @@ async function execute(units, options, workerIndex, shutdown) {
     checkErrors(errors);
   }
 
-  async function run(entry, info) {
+  async function run(entry, info, canPrewarmNext = false, syncDispose = false) {
     const { groups, body, name } = entry;
-    const scope = testScope(entry, info);
+    const scope = testScope(entry, info, canPrewarmNext, syncDispose);
     await withTimeout(async () => {
       await scope.auto('worker');
       for (const group of groups) {
@@ -650,15 +770,19 @@ async function execute(units, options, workerIndex, shutdown) {
   try {
     for await (const cases of units) {
       for (const { groups } of cases) for (const group of groups) remaining.set(group, (remaining.get(group) ?? 0) + 1);
-      for (const entry of cases) {
+      for (let i = 0; i < cases.length; i++) {
+        const entry = cases[i];
         shutdown.signal.throwIfAborted();
+        const nextEntry = cases[i + 1];
+        const canPrewarmNext = nextEntry ? entryNeedsBrowser(nextEntry) : Boolean(cases.hasMore);
+        const willRunAfterAll = entry.groups.some(group => remaining.get(group) === 1 && group.hooks.afterAll.length > 0);
         const info = {
           workerIndex, parallelIndex: workerIndex, title: entry.title, titlePath: [...entry.titlePath],
           file: entry.file, retry: 0, timeout,
         };
         let result;
         const began = performance.now();
-        try { await run(entry, info); result = { name: entry.name, status: 'passed' }; }
+        try { await run(entry, info, canPrewarmNext, willRunAfterAll); result = { name: entry.name, status: 'passed' }; }
         catch (error) { result = failure(entry.name, error); }
         const duration = Math.round(performance.now() - began);
         for (const group of [...entry.groups].reverse()) {
@@ -704,7 +828,7 @@ async function workerExitedWithin(child, timeout) {
   }
 }
 
-function worker(nextUnit, knownFiles, options, workerIndex, shutdown, onAcquireBrowser) {
+function worker(nextUnit, knownFiles, options, workerIndex, shutdown, onAcquireBrowser, unitNeedsBrowser, initialReserved = 0) {
   return new Promise((resolve, reject) => {
     const child = fork(fileURLToPath(import.meta.url), [workerFlag], { execArgv: [] });
     shutdown.cleanups.push(async signal => {
@@ -737,7 +861,7 @@ function worker(nextUnit, knownFiles, options, workerIndex, shutdown, onAcquireB
         return;
       }
       if (message.type !== 'ready') reply = message;
-      else if (!shutdown.signal.aborted) send(nextUnit() ?? null);
+      else if (!shutdown.signal.aborted) send({ type: 'unit', unit: nextUnit(0) ?? null });
     });
     child.once('error', reject);
     child.once('exit', (code, signal) => {
@@ -745,7 +869,41 @@ function worker(nextUnit, knownFiles, options, workerIndex, shutdown, onAcquireB
       else if (code !== 0 || !reply?.results) reject(new Error('Test worker exited with ' + (signal ?? code)));
       else resolve(reply);
     });
-    send({ unit: nextUnit(), knownFiles, options, workerIndex });
+    const firstUnit = nextUnit(initialReserved);
+    send({ unit: firstUnit, knownFiles, options, workerIndex, eagerBrowser: Boolean(unitNeedsBrowser?.(firstUnit)) });
+  });
+}
+
+function nextWorkerUnit(signal) {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    function cleanup() {
+      process.off('message', onMessage);
+      process.off('disconnect', onDisconnect);
+      signal?.removeEventListener('abort', onAbort);
+    }
+    function onAbort() {
+      cleanup();
+      reject(signal.reason);
+    }
+    function onDisconnect() {
+      cleanup();
+      reject(new Error('Parent IPC channel disconnected while waiting for next test unit'));
+    }
+    function onMessage(message) {
+      if (message?.type !== 'unit') return;
+      cleanup();
+      resolve(message.unit);
+    }
+    process.on('message', onMessage);
+    process.once('disconnect', onDisconnect);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    process.send({ type: 'ready' }, error => {
+      if (error) {
+        cleanup();
+        reject(error);
+      }
+    });
   });
 }
 
@@ -762,21 +920,19 @@ async function* workerUnits(unit, knownFiles, { signal }) {
     }
     const selected = ids.map(id => byId.get(id));
     if (selected.some(entry => !entry || entry.skipped)) throw new Error('Worker and parent discovered different tests');
+    selected.hasMore = Boolean(unit.hasMore);
     yield selected;
     signal.throwIfAborted();
-    [[unit]] = await Promise.all([
-      once(process, 'message', { signal }),
-      new Promise((resolve, reject) => process.send({ type: 'ready' }, error => error ? reject(error) : resolve())),
-    ]);
+    unit = await nextWorkerUnit(signal);
   }
 }
 
 function workerMain() {
-  process.once('message', async ({ unit, knownFiles, options, workerIndex }) => {
+  process.once('message', async ({ unit, knownFiles, options, workerIndex, eagerBrowser }) => {
     await withSignalCleanup(async shutdown => {
       let reply;
       try {
-        reply = await execute(workerUnits(unit, knownFiles, shutdown), options, workerIndex, shutdown);
+        reply = await execute(workerUnits(unit, knownFiles, shutdown), options, workerIndex, shutdown, Boolean(eagerBrowser));
       } catch (error) { reply = { error: errorText(error) }; }
       if (shutdown.signal.aborted || !process.connected) return;
       await new Promise(resolve => process.send(reply, () => {
@@ -849,11 +1005,23 @@ async function run(paths, workers, timeout, matchesTitle, durations, options, sh
         shutdown.signal,
       );
     })()) : undefined;
+    const byId = new Map(active.map(entry => [entry.id, entry]));
+    const unitNeedsBrowser = unit => Boolean(unit && unit.ids.some(id => {
+      const entry = byId.get(id);
+      return entry && entryNeedsBrowser(entry);
+    }));
+    const suiteNeedsBrowser = active.some(entryNeedsBrowser);
+    if (shareBrowser && suiteNeedsBrowser) void acquireShared().catch(() => {});
     const workerExec = shareBrowser ? { ...execution, sharedBrowser: true } : execution;
     let next = 0;
+    const takeUnit = (reserved = 0) => {
+      if (next >= units.length) return undefined;
+      const unit = units[next++];
+      return { ...unit, hasMore: (next + reserved) < units.length };
+    };
     try {
       const batches = await Promise.allSettled(Array.from({ length: workerCount },
-        (_, index) => worker(() => units[next++], files, workerExec, index, shutdown, acquireShared)));
+        (_, index) => worker(takeUnit, files, workerExec, index, shutdown, acquireShared, unitNeedsBrowser, workerCount - 1 - index)));
       const error = batches.find(batch => batch.status === 'rejected');
       if (error) throw error.reason;
       reports = batches.map(batch => batch.value);

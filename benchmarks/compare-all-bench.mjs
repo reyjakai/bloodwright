@@ -4,7 +4,7 @@
 //   Playwright (@playwright/mcp, playwright-api, @playwright/test)
 //   vs Thimorrow/bloodwright (latest main ec84778c: named MCP, browser_step batch, parallel test runner)
 //   vs raihankhan-rk/bloodwright (latest v0.4.0 07fca3a1: MCP, fused batch MCP, parallel test runner)
-//   vs reyjakai/bloodwright v0.4.1 (native cold MCP, --warm MCP, browser_batch, shared-Chrome test runner)
+//   vs reyjakai/bloodwright v0.5.0 (native cold MCP, --warm MCP, browser_batch, shared-Chrome test runner)
 
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
@@ -442,18 +442,15 @@ async function runOursBatchTask(env, base, task) {
     let steps;
     if (task === 'dashboard') {
       steps = [
-        { tool: 'browser_open', arguments: { url: base + '/dashboard', engine: 'chromium' } },
-        { tool: 'browser_snapshot', arguments: {} },
+        { tool: 'browser_open', arguments: { url: base + '/dashboard', engine: 'chromium', snapshot: 'full' } },
         { tool: 'browser_fill', arguments: { target: '#search', value: 'Northstar' } },
         { tool: 'browser_click', arguments: { target: '#edit-northstar' } },
         { tool: 'browser_click', arguments: { target: '#resolve' } },
-        { tool: 'browser_click', arguments: { target: '#save-ticket' } },
-        { tool: 'browser_snapshot', arguments: { diff: true } },
+        { tool: 'browser_click', arguments: { target: '#save-ticket', snapshot: 'diff' } },
       ];
     } else if (task === 'store') {
       steps = [
-        { tool: 'browser_open', arguments: { url: base + '/store', engine: 'chromium' } },
-        { tool: 'browser_snapshot', arguments: {} },
+        { tool: 'browser_open', arguments: { url: base + '/store', engine: 'chromium', snapshot: 'full' } },
         { tool: 'browser_click', arguments: { target: '#category-camping' } },
         { tool: 'browser_click', arguments: { target: '#add-lantern' } },
         { tool: 'browser_click', arguments: { target: '#add-mug' } },
@@ -461,13 +458,11 @@ async function runOursBatchTask(env, base, task) {
         { tool: 'browser_fill', arguments: { target: '#customer', value: 'Ada Example' } },
         { tool: 'browser_fill', arguments: { target: '#email', value: 'ada@example.test' } },
         { tool: 'browser_fill', arguments: { target: '#address', value: '10 Pine Street' } },
-        { tool: 'browser_click', arguments: { target: '#place-order' } },
-        { tool: 'browser_snapshot', arguments: { diff: true } },
+        { tool: 'browser_click', arguments: { target: '#place-order', snapshot: 'diff' } },
       ];
     } else if (task === 'enterprise') {
       steps = [
-        { tool: 'browser_open', arguments: { url: base + '/enterprise', engine: 'chromium' } },
-        { tool: 'browser_snapshot', arguments: {} },
+        { tool: 'browser_open', arguments: { url: base + '/enterprise', engine: 'chromium', snapshot: 'full' } },
         { tool: 'browser_fill', arguments: { target: '#ent-search', value: 'svc-0420' } },
         { tool: 'browser_click', arguments: { target: '#ent-edit-420' } },
         { tool: 'browser_type', arguments: { target: '#ent-note', text: NOTE_60 } },
@@ -476,14 +471,12 @@ async function runOursBatchTask(env, base, task) {
       ];
     } else {
       steps = [
-        { tool: 'browser_open', arguments: { url: base + '/dashboard', engine: 'chromium' } },
-        { tool: 'browser_snapshot', arguments: {} },
+        { tool: 'browser_open', arguments: { url: base + '/dashboard', engine: 'chromium', snapshot: 'full' } },
         { tool: 'browser_fill', arguments: { target: '#search', value: 'Northstar' } },
         { tool: 'browser_click', arguments: { target: '#edit-northstar' } },
         { tool: 'browser_click', arguments: { target: '#resolve' } },
         { tool: 'browser_click', arguments: { target: '#save-ticket' } },
-        { tool: 'browser_open', arguments: { url: base + '/store', engine: 'chromium' } },
-        { tool: 'browser_snapshot', arguments: {} },
+        { tool: 'browser_open', arguments: { url: base + '/store', engine: 'chromium', snapshot: 'full' } },
         { tool: 'browser_click', arguments: { target: '#category-camping' } },
         { tool: 'browser_click', arguments: { target: '#add-lantern' } },
         { tool: 'browser_click', arguments: { target: '#open-cart' } },
@@ -502,6 +495,20 @@ async function runOursBatchTask(env, base, task) {
     const raw = await mcp.call('browser_batch', { steps });
     const res = JSON.parse(raw);
     assert.equal(res.ok, true);
+    if (task === 'dashboard') {
+      assert.ok(res.results[0].result.snapshot.includes('Northstar'));
+      assert.ok(res.results[4].result.snapshot.includes('Saved Northstar as Resolved'));
+    } else if (task === 'store') {
+      assert.ok(res.results[0].result.snapshot.includes('Lantern'));
+      assert.ok(res.results[8].result.snapshot.includes('Order confirmed for Ada Example'));
+    } else if (task === 'enterprise') {
+      assert.ok(res.results[0].result.snapshot.includes('svc-0420'));
+      assert.ok(res.results[5].result.text.includes(NOTE_60));
+    } else {
+      assert.ok(res.results[0].result.snapshot.includes('Northstar'));
+      assert.ok(res.results[5].result.snapshot.includes('Lantern'));
+      assert.ok(res.results[18].result.text.includes(NOTE_60));
+    }
     const elapsed = performance.now() - t0;
     await mcp.call('browser_close', {}).catch(() => {});
     return elapsed;
@@ -897,9 +904,9 @@ try {
       { name: 'raihankhan-mcp', fn: t => runBwStyleMcpTask(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
       { name: 'raihankhan-batch', fn: t => runRaihankhanBatchTask(bwEnv, srv.base, t) },
       { name: 'playwright-api', fn: t => runPlaywrightApiTask(srv.base, t) },
-      { name: 'v0.4.1-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
-      { name: 'v0.4.1-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
-      { name: 'v0.4.1-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
+      { name: 'v0.5.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
+      { name: 'v0.5.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
+      { name: 'v0.5.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
     ];
 
     for (const task of tasks) {
@@ -973,14 +980,14 @@ try {
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.4.1',
+          name: 'reyjakai/bloodwright v0.5.0',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.4.1 (--share-browser)',
+          name: 'reyjakai/bloodwright v0.5.0 (--share-browser)',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--share-browser', '--executable-path', CHROME, specDir],
           cwd: specDir,
