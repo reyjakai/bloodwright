@@ -2,9 +2,9 @@
 // @ts-nocheck
 // Apples-to-Apples Head-to-Head Benchmark:
 //   Playwright (@playwright/mcp, playwright-api, @playwright/test)
-//   vs Thimorrow/bloodwright (named MCP, browser_step batch, parallel test runner)
-//   vs raihankhan-rk/bloodwright (upstream MCP & parallel test runner)
-//   vs reyjakai/bloodwright v0.4.0 (native cold MCP, --warm MCP, browser_batch, shared-Chrome test runner)
+//   vs Thimorrow/bloodwright (latest main ec84778c: named MCP, browser_step batch, parallel test runner)
+//   vs raihankhan-rk/bloodwright (latest v0.4.0 07fca3a1: MCP, fused batch MCP, parallel test runner)
+//   vs reyjakai/bloodwright v0.4.1 (native cold MCP, --warm MCP, browser_batch, shared-Chrome test runner)
 
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
@@ -343,6 +343,83 @@ async function runBwStyleMcpTask(cmd, args, env, base, task, warmDelayMs = 0) {
       await mcp.call('browser_click', { target: '#ent-edit-420' });
       await mcp.call('browser_fill', { target: '#ent-note', value: NOTE_60 });
       await mcp.call('browser_click', { target: '#ent-save' });
+      const txt = await mcp.call('browser_text', { target: '#ent-result' });
+      assert.ok(txt.includes(NOTE_60));
+    }
+    const elapsed = performance.now() - t0;
+    await mcp.call('browser_close', {}).catch(() => {});
+    return elapsed;
+  } finally {
+    await mcp.stop();
+  }
+}
+
+async function runRaihankhanBatchTask(env, base, task) {
+  const mcp = new McpClient(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium'], env);
+  try {
+    await mcp.rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'bench', version: '1.0' } });
+    mcp.notify('notifications/initialized');
+
+    const t0 = performance.now();
+    let steps;
+    let finalSnapshot = 'diff';
+    if (task === 'dashboard') {
+      steps = [
+        { action: 'open', url: base + '/dashboard', engine: 'chromium', snapshot: 'full' },
+        { action: 'fill', target: '#search', value: 'Northstar' },
+        { action: 'click', target: '#edit-northstar' },
+        { action: 'click', target: '#resolve' },
+        { action: 'click', target: '#save-ticket' },
+      ];
+    } else if (task === 'store') {
+      steps = [
+        { action: 'open', url: base + '/store', engine: 'chromium', snapshot: 'full' },
+        { action: 'click', target: '#category-camping' },
+        { action: 'click', target: '#add-lantern' },
+        { action: 'click', target: '#add-mug' },
+        { action: 'click', target: '#open-cart' },
+        { action: 'fill', target: '#customer', value: 'Ada Example' },
+        { action: 'fill', target: '#email', value: 'ada@example.test' },
+        { action: 'fill', target: '#address', value: '10 Pine Street' },
+        { action: 'click', target: '#place-order' },
+      ];
+    } else if (task === 'enterprise') {
+      steps = [
+        { action: 'open', url: base + '/enterprise', engine: 'chromium', snapshot: 'full' },
+        { action: 'fill', target: '#ent-search', value: 'svc-0420' },
+        { action: 'click', target: '#ent-edit-420' },
+        { action: 'type', target: '#ent-note', text: NOTE_60 },
+        { action: 'click', target: '#ent-save' },
+      ];
+      finalSnapshot = null;
+    } else {
+      steps = [
+        { action: 'open', url: base + '/dashboard', engine: 'chromium', snapshot: 'full' },
+        { action: 'fill', target: '#search', value: 'Northstar' },
+        { action: 'click', target: '#edit-northstar' },
+        { action: 'click', target: '#resolve' },
+        { action: 'click', target: '#save-ticket' },
+        { action: 'open', url: base + '/store', engine: 'chromium', snapshot: 'full' },
+        { action: 'click', target: '#category-camping' },
+        { action: 'click', target: '#add-lantern' },
+        { action: 'click', target: '#open-cart' },
+        { action: 'fill', target: '#customer', value: 'Ada Example' },
+        { action: 'fill', target: '#email', value: 'ada@example.test' },
+        { action: 'fill', target: '#address', value: '10 Pine Street' },
+        { action: 'click', target: '#place-order' },
+        { action: 'open', url: base + '/enterprise', engine: 'chromium' },
+        { action: 'fill', target: '#ent-search', value: 'svc-0420' },
+        { action: 'click', target: '#ent-edit-420' },
+        { action: 'fill', target: '#ent-note', value: NOTE_60 },
+        { action: 'click', target: '#ent-save' },
+      ];
+      finalSnapshot = null;
+    }
+    const batchArgs = finalSnapshot ? { steps, snapshot: finalSnapshot } : { steps };
+    const raw = await mcp.call('browser_batch', batchArgs);
+    const res = JSON.parse(raw);
+    assert.ok(!res.error, raw);
+    if (!finalSnapshot) {
       const txt = await mcp.call('browser_text', { target: '#ent-result' });
       assert.ok(txt.includes(NOTE_60));
     }
@@ -818,10 +895,11 @@ try {
       { name: 'thimorrow-named', fn: t => runThimorrowNamedTask(srv.base, t) },
       { name: 'thimorrow-step', fn: t => runThimorrowStepTask(srv.base, t) },
       { name: 'raihankhan-mcp', fn: t => runBwStyleMcpTask(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
+      { name: 'raihankhan-batch', fn: t => runRaihankhanBatchTask(bwEnv, srv.base, t) },
       { name: 'playwright-api', fn: t => runPlaywrightApiTask(srv.base, t) },
-      { name: 'v0.4.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
-      { name: 'v0.4.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
-      { name: 'v0.4.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
+      { name: 'v0.4.1-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
+      { name: 'v0.4.1-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
+      { name: 'v0.4.1-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
     ];
 
     for (const task of tasks) {
@@ -888,21 +966,21 @@ try {
           env: { ...process.env, CHROMIUM: CHROME },
         },
         {
-          name: "raihankhan-rk's Bloodwright",
+          name: "raihankhan-rk's Bloodwright (v0.4.0)",
           cmd: process.execPath,
           args: [opts.upstream, 'test', '--workers', '4', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.4.0',
+          name: 'reyjakai/bloodwright v0.4.1',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.4.0 (--share-browser)',
+          name: 'reyjakai/bloodwright v0.4.1 (--share-browser)',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--share-browser', '--executable-path', CHROME, specDir],
           cwd: specDir,
