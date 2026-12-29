@@ -220,7 +220,9 @@ export class SessionManager {
         : { text: snapshot.text, changed: true };
       state.lastSnapshotLines = snapshot.lines;
       state.refs = snapshot.refs;
-      const { url, title } = await current.info(page);
+      const rootNode = nodes.find(n => n.role?.value === 'RootWebArea');
+      const title = rootNode?.name?.value ?? await page.title();
+      const url = page.url();
       return { session, url, title, text, isDiff, changed, refsCount: snapshot.refs.size };
     }, signal);
   }

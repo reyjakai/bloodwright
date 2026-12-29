@@ -413,7 +413,7 @@ async function launchLocal(options, pipeTransport, signal) {
       const poll = new AbortController();
       await Promise.race([
         announced,
-        delay(Math.max(0, Math.min(50, deadline - performance.now())), undefined, { signal: poll.signal }),
+        delay(Math.max(0, Math.min(8, deadline - performance.now())), undefined, { signal: poll.signal }),
       ]);
       poll.abort();
     }

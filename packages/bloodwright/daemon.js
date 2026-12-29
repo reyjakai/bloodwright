@@ -31,43 +31,27 @@ async function checkDirectory(path) {
   }
 }
 
+let cachedWindowsSid;
+
+async function currentWindowsSid() {
+  if (cachedWindowsSid) return cachedWindowsSid;
+  const system = join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+  const { stdout } = await exec(join(system, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { windowsHide: true });
+  const match = /"([^"]+)"\s*,\s*"(S-1-[^"]+)"/.exec(stdout.trim());
+  if (!match) throw new Error('Could not resolve current Windows user SID');
+  cachedWindowsSid = match[2];
+  return cachedWindowsSid;
+}
+
 async function restrictWindowsAccess(path, directory) {
   const system = join(process.env.SystemRoot || 'C:\\Windows', 'System32');
-  const powershell = join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', `
-    $ErrorActionPreference = 'Stop'
-    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $sidType = [System.Security.Principal.SecurityIdentifier]
-    $path = $env:BLOODWRIGHT_ACL_PATH
-    if ($env:BLOODWRIGHT_ACL_DIRECTORY -eq '1') {
-      $fileSystem = [System.IO.Directory]
-      $inherit = 'ContainerInherit, ObjectInherit'
-    } else {
-      $fileSystem = [System.IO.File]
-      $inherit = 'None'
-    }
-    $owner = $fileSystem::GetAccessControl($path, 'Owner').GetOwner($sidType)
-    if ($owner -ne $sid) {
-      $null = & $env:BLOODWRIGHT_ICACLS $path /setowner ('*' + $sid.Value)
-      if ($LASTEXITCODE -ne 0) { throw 'Could not set daemon path owner' }
-    }
-    $acl = $fileSystem::GetAccessControl($path, 'Access')
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($rule in $acl.GetAccessRules($true, $false, $sidType)) {
-      $acl.RemoveAccessRuleSpecific($rule)
-    }
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
-      $sid, 'FullControl', $inherit, 'None', 'Allow'))
-    $fileSystem::SetAccessControl($path, $acl)
-  `], {
-    env: {
-      ...process.env,
-      BLOODWRIGHT_ACL_PATH: path,
-      BLOODWRIGHT_ACL_DIRECTORY: directory ? '1' : '0',
-      BLOODWRIGHT_ICACLS: join(system, 'icacls.exe'),
-    },
-    windowsHide: true,
-  });
+  const icacls = join(system, 'icacls.exe');
+  const sid = await currentWindowsSid();
+  const perm = directory ? `*${sid}:(OI)(CI)F` : `*${sid}:F`;
+  // Fast native icacls (~25ms total) instead of spawning powershell.exe (~800ms per call).
+  // /reset clears any pre-existing explicit ACEs; /inheritance:r + /grant:r locks it solely to current user.
+  await exec(icacls, [path, '/reset'], { windowsHide: true });
+  await exec(icacls, [path, '/inheritance:r', '/grant:r', perm], { windowsHide: true });
 }
 
 function unavailable(error) {
@@ -336,6 +320,7 @@ export async function startDaemonServer({ daemonDir, idleTimeoutMs = 900_000 } =
   }
 
   const server = createServer((socket) => {
+    socket.setNoDelay(true);
     const disconnected = new AbortController();
     sockets.add(socket);
     socket.on('error', () => {});
@@ -456,7 +441,7 @@ export async function ensureDaemon({ daemonDir, idleTimeoutMs } = {}) {
   const deadline = Date.now() + (windows ? 15_000 : 5_000);
   do {
     if (spawnError) throw spawnError;
-    await delay(30);
+    await delay(10);
     status = await getDaemonStatus({ daemonDir: dir });
     if (status.running) return status;
   } while (Date.now() < deadline);

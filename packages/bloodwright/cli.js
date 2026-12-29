@@ -1,12 +1,96 @@
 #!/usr/bin/env node
-import { resolve } from 'node:path';
+// Ultra-thin CLI entrypoint: avoids importing mcp/session/playwright/direct-session
+// on normal daemon client commands so CLI cold startup stays minimal.
+import { randomUUID } from 'node:crypto';
+import { lstat, readFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { ensureDaemon, getDaemonStatus, sendDaemonRequest, stopDaemon } from './daemon.js';
-import { operationTimeout } from './launcher.js';
-import { startMcpServer } from './mcp.js';
-import manifest from './package.json' with { type: 'json' };
 
-const { version } = manifest;
+const windows = process.platform === 'win32';
+let cachedVersion;
+async function getVersion() {
+  if (!cachedVersion) {
+    const manifest = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
+    cachedVersion = manifest.version;
+  }
+  return cachedVersion;
+}
+
+function operationTimeout(timeout = 30_000) {
+  if (!Number.isInteger(timeout) || timeout < 0 || timeout > 2_147_483_647) {
+    throw new Error('Timeout must be an integer from 0 to 2147483647 milliseconds');
+  }
+  return timeout;
+}
+
+function resolveDaemonDir(daemonDir) {
+  return resolve(daemonDir ?? process.env.BLOODWRIGHT_DAEMON_DIR
+    ?? join(process.env.XDG_RUNTIME_DIR || tmpdir(), 'bloodwright-' + (process.getuid?.() ?? 'user')));
+}
+
+function unavailable(error) {
+  return error.code === 'ENOENT' || error.code === 'ECONNREFUSED';
+}
+
+async function fastDaemonRequest(dir, method, params, timeout) {
+  const info = await lstat(dir);
+  if (!info.isDirectory() || (!windows && (info.uid !== process.getuid() || (info.mode & 0o077)))) {
+    throw new Error('Daemon directory must be a private directory owned by the current user: ' + dir);
+  }
+  let options = { path: join(dir, 'daemon.sock') };
+  let token;
+  if (windows) {
+    const metadata = JSON.parse(await readFile(join(dir, 'daemon.json'), 'utf8'));
+    options = { host: '127.0.0.1', port: metadata.port };
+    token = metadata.token;
+  }
+  const id = randomUUID();
+  const payload = JSON.stringify({ id, method, params, token, timeout }) + '\n';
+  return new Promise((done, reject) => {
+    const socket = createConnection(options);
+    socket.setNoDelay(true);
+    const timer = timeout && setTimeout(() => finish(new Error('Daemon request timed out: ' + method)), timeout);
+    function finish(error, result) {
+      clearTimeout(timer);
+      socket.destroy();
+      if (error) reject(error);
+      else done(result);
+    }
+    let buffer = '';
+    socket.setEncoding('utf8');
+    socket.once('connect', () => socket.write(payload));
+    socket.on('error', finish);
+    socket.on('close', () => finish(new Error('Daemon disconnected before responding')));
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf('\n');
+      if (newline === -1) return;
+      try {
+        const response = JSON.parse(buffer.slice(0, newline));
+        if (response.id !== id) throw new Error('Mismatched daemon response');
+        if (response.error) throw new Error(response.error.message);
+        finish(null, response.result);
+      } catch (error) {
+        finish(error);
+      }
+    });
+  });
+}
+
+async function sendFastOrStart(method, params, { daemonDir, timeout }) {
+  const dir = resolveDaemonDir(daemonDir);
+  const t = operationTimeout(timeout);
+  try {
+    return await fastDaemonRequest(dir, method, params, t);
+  } catch (error) {
+    if (!unavailable(error)) throw error;
+  }
+  const { ensureDaemon } = await import('./daemon.js');
+  await ensureDaemon({ daemonDir: dir });
+  return fastDaemonRequest(dir, method, params, t);
+}
 
 const help = `Usage: bloodwright [global options] <command>
 
@@ -151,6 +235,7 @@ async function main() {
     return;
   }
   if (values.version) {
+    const version = await getVersion();
     process.stdout.write((values.json ? JSON.stringify({ version }) : version) + '\n');
     return;
   }
@@ -190,7 +275,8 @@ async function main() {
       process.exitCode = failed ? 1 : 0;
       return;
     }
-    case 'mcp':
+    case 'mcp': {
+      const { startMcpServer } = await import('./mcp.js');
       await startMcpServer({
         defaults: {
           defaultEngine: values.engine, defaultHeadless: values.headed ? false : undefined,
@@ -198,17 +284,38 @@ async function main() {
         },
       }).closed;
       return;
-    case 'daemon start': result = await ensureDaemon({ daemonDir }); break;
-    case 'daemon stop': result = await stopDaemon({ daemonDir }); break;
-    case 'daemon status': result = await getDaemonStatus({ daemonDir }); break;
+    }
+    case 'daemon start': {
+      const { ensureDaemon } = await import('./daemon.js');
+      result = await ensureDaemon({ daemonDir });
+      break;
+    }
+    case 'daemon stop': {
+      try {
+        await fastDaemonRequest(resolveDaemonDir(daemonDir), 'daemonStop', {}, 30_000);
+        result = { stopped: true };
+      } catch (error) {
+        if (unavailable(error)) result = { stopped: false };
+        else throw error;
+      }
+      break;
+    }
+    case 'daemon status': {
+      try {
+        result = await fastDaemonRequest(resolveDaemonDir(daemonDir), 'daemonStatus', {}, 1_000);
+      } catch (error) {
+        if (unavailable(error)) result = { running: false };
+        else throw error;
+      }
+      break;
+    }
     default: {
       const params = parameters(method, args, values);
       const timed = hasCommandTimeout(method, params);
       const commandTimeout = timed ? operationTimeout(timeout) : timeout;
-      // Let the browser report its own timeout before the RPC disconnects and retires the session.
       const requestTimeout = timed && commandTimeout
         ? Math.min(2_147_483_647, commandTimeout + 1_000) : timeout;
-      result = await sendDaemonRequest(method, {
+      result = await sendFastOrStart(method, {
         ...params, session: values.session, timeout: commandTimeout,
       }, { daemonDir, timeout: requestTimeout });
     }

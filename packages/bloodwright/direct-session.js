@@ -112,9 +112,12 @@ export class DirectPage extends EventEmitter {
     };
     this.client.on('event', onEvent);
     this.#lifetime.signal.addEventListener('abort', () => this.client.off('event', onEvent), { once: true });
-    await this.client.send('Page.enable', {}, sessionId);
-    await this.client.send('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId);
-    const { frameTree: { frame } } = await this.client.send('Page.getFrameTree', {}, sessionId);
+    // Pipeline all 3 initial Page setup commands in a single burst (CDP preserves FIFO order per session).
+    const [, , { frameTree: { frame } }] = await Promise.all([
+      this.client.send('Page.enable', {}, sessionId),
+      this.client.send('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId),
+      this.client.send('Page.getFrameTree', {}, sessionId),
+    ]);
     this.#frameId = frame.id;
     this.#url = frame.url + (frame.urlFragment ?? '');
     return sessionId;
@@ -142,6 +145,13 @@ export class DirectPage extends EventEmitter {
   bringToFront() { return this.send('Page.bringToFront'); }
 
   async evaluate(expression) {
+    // Fast single-round-trip path via returnByValue: true; falls back only for circular/BigInt objects.
+    try {
+      const response = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      return evaluated(response);
+    } catch (error) {
+      if (!/circular|Object reference chain|BigInt/i.test(error?.message ?? '')) throw error;
+    }
     const response = await this.send('Runtime.evaluate', { expression, awaitPromise: true });
     const value = evaluated(response);
     const objectId = response.result.objectId;
@@ -163,18 +173,19 @@ export class DirectPage extends EventEmitter {
       }));
       return json === undefined ? undefined : JSON.parse(json);
     } finally {
-      await this.release(objectId);
+      void this.release(objectId);
     }
   }
 
   title() { return this.evaluate('document.title'); }
 
-  async #navigate(action, timeout) {
+  async #navigate(action, timeout, waitUntil = 'domcontentloaded') {
     const milliseconds = operationTimeout(timeout);
     await this.attach();
     const signal = milliseconds
       ? AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(milliseconds)])
       : this.#lifetime.signal;
+    const readyEvents = waitUntil === 'load' ? new Set(['load']) : new Set(['DOMContentLoaded', 'load']);
     let matches = () => false;
     const events = [];
     const { promise, resolve, reject } = Promise.withResolvers();
@@ -182,7 +193,7 @@ export class DirectPage extends EventEmitter {
     const onProtocol = (method, params) => {
       if ((params?.frameId ?? params?.frame?.id) !== this.#frameId) return;
       if (method !== 'Page.navigatedWithinDocument'
-          && !(method === 'Page.lifecycleEvent' && params.name === 'load')
+          && !(method === 'Page.lifecycleEvent' && readyEvents.has(params.name))
           && !(method === 'Page.frameNavigated' && params.type === 'BackForwardCacheRestore')) return;
       if (matches(method, params)) resolve();
       else events.push([method, params]);
@@ -207,12 +218,12 @@ export class DirectPage extends EventEmitter {
     }
   }
 
-  goto(url, { timeout } = {}) {
-    return this.#navigate(() => this.send('Page.navigate', { url }), timeout);
+  goto(url, { timeout, waitUntil } = {}) {
+    return this.#navigate(() => this.send('Page.navigate', { url }), timeout, waitUntil);
   }
 
-  reload({ timeout } = {}) {
-    return this.#navigate(async () => { await this.send('Page.reload'); }, timeout);
+  reload({ timeout, waitUntil } = {}) {
+    return this.#navigate(async () => { await this.send('Page.reload'); }, timeout, waitUntil);
   }
 
   async #history(offset, timeout) {
@@ -240,18 +251,7 @@ export class DirectPage extends EventEmitter {
   }
 
   locator(selector) {
-    const resolveObject = async () => {
-      const response = await this.send('Runtime.evaluate', {
-        expression: `(() => {
-          const matches = document.querySelectorAll(${JSON.stringify(selector)});
-          if (matches.length > 1) throw new Error('CSS selector matched multiple elements');
-          return matches[0];
-        })()`,
-      });
-      evaluated(response);
-      return response.result.objectId;
-    };
-    return new DirectElement(this, resolveObject, true);
+    return new DirectSelector(this, selector);
   }
 
   async withRef(backendNodeId, operation) {
@@ -259,7 +259,7 @@ export class DirectPage extends EventEmitter {
     try {
       return await operation(new DirectElement(this, () => objectId), true);
     } finally {
-      await this.release(objectId);
+      void this.release(objectId);
     }
   }
 
@@ -317,9 +317,137 @@ export class DirectPage extends EventEmitter {
     const text = !(mask & 7) ? char ? value : value === 'Enter' ? '\r' : undefined : undefined;
     const params = { key: value, modifiers: mask, windowsVirtualKeyCode: virtualKey };
     if (keyCode) params.code = keyCode;
-    await this.send('Input.dispatchKeyEvent', { ...params, type: text ? 'keyDown' : 'rawKeyDown', text });
-    await this.send('Input.dispatchKeyEvent', { ...params, type: 'keyUp' });
+    // Pipeline keyDown + keyUp in one burst (CDP preserves FIFO ordering per session).
+    await Promise.all([
+      this.send('Input.dispatchKeyEvent', { ...params, type: text ? 'keyDown' : 'rawKeyDown', text }),
+      this.send('Input.dispatchKeyEvent', { ...params, type: 'keyUp' }),
+    ]);
   }
+}
+
+// Fast single-round-trip CSS selector target: eliminates objectId allocation,
+// DOM.scrollIntoViewIfNeeded, DOM.getContentQuads, and Runtime.releaseObject round-trips!
+class DirectSelector {
+  constructor(page, selector) {
+    this.page = page;
+    this.selector = selector;
+  }
+
+  async #evalCheck(state, bodySrc, timeout) {
+    const until = deadline(timeout);
+    const expr = `(() => {
+      const matches = document.querySelectorAll(${JSON.stringify(this.selector)});
+      if (matches.length > 1) throw new Error('CSS selector matched multiple elements');
+      const el = matches[0];
+      if (!el || !el.isConnected) return { ready: false };
+      const state = ${JSON.stringify(state)};
+      if (state !== 'attached') {
+        const rect = el.getBoundingClientRect();
+        if (!rect.width || !rect.height || getComputedStyle(el).visibility !== 'visible') return { ready: false };
+        if (state === 'enabled' && (el.matches(':disabled') || el.closest('[aria-disabled="true"]'))) return { ready: false };
+      }
+      ${bodySrc}
+    })()`;
+    let wait = 8;
+    while (true) {
+      const response = await this.page.send('Runtime.evaluate', { expression: expr, returnByValue: true });
+      const res = evaluated(response);
+      if (res && res.ready) return res;
+      if (res === undefined && response.result?.objectId) {
+        return { ready: true, objectId: response.result.objectId };
+      }
+      if (performance.now() >= until) throw new Error('Timed out waiting for target to be ' + state);
+      await delay(Math.min(wait, until - performance.now()));
+      if (wait < 40) wait = Math.min(40, wait * 2);
+    }
+  }
+
+  async click({ timeout } = {}) {
+    const { x, y } = await this.#evalCheck('enabled', `
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) throw new Error('Target has no visible content');
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      const hit = el.ownerDocument.elementFromPoint(x, y);
+      if (hit !== el && !el.contains(hit)) throw new Error('Cannot click target: another element obscures it');
+      return { ready: true, x, y };
+    `, timeout);
+    await Promise.all([
+      this.page.send('Input.dispatchMouseEvent', { x, y, type: 'mouseMoved' }),
+      this.page.send('Input.dispatchMouseEvent', { x, y, type: 'mousePressed', button: 'left', clickCount: 1 }),
+      this.page.send('Input.dispatchMouseEvent', { x, y, type: 'mouseReleased', button: 'left', clickCount: 1 }),
+    ]);
+  }
+
+  async hover({ timeout } = {}) {
+    const { x, y } = await this.#evalCheck('visible', `
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) throw new Error('Target has no visible content');
+      return { ready: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    `, timeout);
+    await this.page.send('Input.dispatchMouseEvent', { x, y, type: 'mouseMoved' });
+  }
+
+  async fill(value, { timeout } = {}) {
+    await this.#evalCheck('enabled', `
+      if (el.readOnly || !(el.isContentEditable || el.matches('textarea, input:not([type]), input:is([type=text], [type=search], [type=url], [type=tel], [type=email], [type=password], [type=number])'))) {
+        throw new Error('Target is not an editable text field');
+      }
+      el.focus();
+      if (el.isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      } else el.select();
+      return { ready: true };
+    `, timeout);
+    if (value) await this.page.send('Input.insertText', { text: value });
+    else await this.page.press('Backspace');
+  }
+
+  async pressSequentially(text, { timeout } = {}) {
+    await this.#evalCheck('enabled', `el.focus(); return { ready: true };`, timeout);
+    // Pipeline every keyDown/keyUp in a single burst (CDP preserves FIFO order per session!)
+    const ops = [];
+    for (const char of text) {
+      const key = char === '\n' ? 'Enter' : char === '\t' ? 'Tab' : char;
+      ops.push(this.page.press(key));
+    }
+    await Promise.all(ops);
+  }
+
+  type(text, options) { return this.pressSequentially(text, options); }
+
+  async press(key, { timeout } = {}) {
+    await this.#evalCheck('enabled', `el.focus(); return { ready: true };`, timeout);
+    await this.page.press(key);
+  }
+
+  async selectOption(value, { timeout } = {}) {
+    const { selected } = await this.#evalCheck('enabled', `
+      if (el.localName !== 'select') throw new Error('Target is not a select element');
+      const v = ${JSON.stringify(value)};
+      const option = [...el.options].find(o => o.value === v && !o.disabled && !o.closest('optgroup')?.disabled);
+      if (!option) throw new Error('No enabled option with value: ' + v);
+      el.selectedIndex = option.index;
+      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return { ready: true, selected: [el.value] };
+    `, timeout);
+    return selected;
+  }
+
+  async innerText({ timeout } = {}) {
+    const { text } = await this.#evalCheck('attached', `return { ready: true, text: el.innerText ?? el.textContent };`, timeout);
+    return text;
+  }
+
+  async waitFor({ timeout } = {}) {
+    await this.#evalCheck('visible', `return { ready: true };`, timeout);
+  }
+  waitForElementState(_, options) { return this.waitFor(options); }
 }
 
 class DirectElement {
@@ -337,58 +465,71 @@ class DirectElement {
 
   async #use(action, timeout, state = 'visible') {
     const until = deadline(timeout);
+    let wait = 8;
     while (true) {
       const id = await this.resolveObject();
       if (id) {
         try {
-          if (await this.#call(id, function (state) {
-            if (!this.isConnected) return false;
-            if (state === 'attached') return true;
-            const rect = this.getBoundingClientRect();
-            if (!rect.width || !rect.height || getComputedStyle(this).visibility !== 'visible') return false;
-            return state !== 'enabled' || !(this.matches(':disabled') || this.closest('[aria-disabled="true"]'));
-          }, state)) return await action(id);
+          const result = await action(id, state);
+          if (result !== undefined) return result;
         } finally {
-          if (this.release) await this.page.release(id);
+          if (this.release) void this.page.release(id);
         }
       }
       if (performance.now() >= until) throw new Error('Timed out waiting for target to be ' + state);
-      await delay(Math.min(50, until - performance.now()));
+      await delay(Math.min(wait, until - performance.now()));
+      if (wait < 40) wait = Math.min(40, wait * 2);
     }
   }
 
-  async #point(id) {
-    await this.page.send('DOM.scrollIntoViewIfNeeded', { objectId: id });
-    const { quads } = await this.page.send('DOM.getContentQuads', { objectId: id });
-    if (!quads?.length) throw new Error('Target has no visible content');
-    const [x1, y1, x2, y2, x3, y3, x4, y4] = quads[0];
-    return { x: (x1 + x2 + x3 + x4) / 4, y: (y1 + y2 + y3 + y4) / 4 };
-  }
-
   click({ timeout } = {}) {
-    return this.#use(async id => {
-      const point = await this.#point(id);
-      await this.page.send('Input.dispatchMouseEvent', { ...point, type: 'mouseMoved' });
-      const receivesClick = await this.#call(id, function (x, y) {
+    return this.#use(async (id, state) => {
+      const res = await this.#call(id, function (st) {
+        if (!this.isConnected) return null;
+        const rect = this.getBoundingClientRect();
+        if (!rect.width || !rect.height || getComputedStyle(this).visibility !== 'visible') return null;
+        if (st === 'enabled' && (this.matches(':disabled') || this.closest('[aria-disabled="true"]'))) return null;
+        this.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const r = this.getBoundingClientRect();
+        if (!r.width || !r.height) throw new Error('Target has no visible content');
+        const x = r.left + r.width / 2, y = r.top + r.height / 2;
         const hit = this.ownerDocument.elementFromPoint(x, y);
-        return hit === this || this.contains(hit);
-      }, point.x, point.y);
-      if (!receivesClick) throw new Error('Cannot click target: another element obscures it');
-      for (const type of ['mousePressed', 'mouseReleased']) {
-        await this.page.send('Input.dispatchMouseEvent', { ...point, type, button: 'left', clickCount: 1 });
-      }
+        if (hit !== this && !this.contains(hit)) throw new Error('Cannot click target: another element obscures it');
+        return { x, y };
+      }, state);
+      if (!res) return undefined;
+      await Promise.all([
+        this.page.send('Input.dispatchMouseEvent', { x: res.x, y: res.y, type: 'mouseMoved' }),
+        this.page.send('Input.dispatchMouseEvent', { x: res.x, y: res.y, type: 'mousePressed', button: 'left', clickCount: 1 }),
+        this.page.send('Input.dispatchMouseEvent', { x: res.x, y: res.y, type: 'mouseReleased', button: 'left', clickCount: 1 }),
+      ]);
+      return true;
     }, timeout, 'enabled');
   }
 
   hover({ timeout } = {}) {
-    return this.#use(async id => {
-      await this.page.send('Input.dispatchMouseEvent', { ...await this.#point(id), type: 'mouseMoved' });
+    return this.#use(async (id) => {
+      const res = await this.#call(id, function () {
+        if (!this.isConnected) return null;
+        const rect = this.getBoundingClientRect();
+        if (!rect.width || !rect.height || getComputedStyle(this).visibility !== 'visible') return null;
+        this.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const r = this.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      });
+      if (!res) return undefined;
+      await this.page.send('Input.dispatchMouseEvent', { x: res.x, y: res.y, type: 'mouseMoved' });
+      return true;
     }, timeout);
   }
 
   fill(value, { timeout } = {}) {
-    return this.#use(async id => {
-      await this.#call(id, function () {
+    return this.#use(async (id, state) => {
+      const ok = await this.#call(id, function (st) {
+        if (!this.isConnected) return false;
+        const rect = this.getBoundingClientRect();
+        if (!rect.width || !rect.height || getComputedStyle(this).visibility !== 'visible') return false;
+        if (st === 'enabled' && (this.matches(':disabled') || this.closest('[aria-disabled="true"]'))) return false;
         if (this.readOnly || !(this.isContentEditable || this.matches('textarea, input:not([type]), input:is([type=text], [type=search], [type=url], [type=tel], [type=email], [type=password], [type=number])'))) {
           throw new Error('Target is not an editable text field');
         }
@@ -399,48 +540,92 @@ class DirectElement {
           getSelection().removeAllRanges();
           getSelection().addRange(range);
         } else this.select();
-      });
+        return true;
+      }, state);
+      if (!ok) return undefined;
       if (value) await this.page.send('Input.insertText', { text: value });
       else await this.page.press('Backspace');
+      return true;
     }, timeout, 'enabled');
   }
 
   pressSequentially(text, { timeout } = {}) {
-    return this.#use(async id => {
-      await this.page.send('DOM.focus', { objectId: id });
+    return this.#use(async (id, state) => {
+      const ok = await this.#call(id, function (st) {
+        if (!this.isConnected) return false;
+        const rect = this.getBoundingClientRect();
+        if (!rect.width || !rect.height || getComputedStyle(this).visibility !== 'visible') return false;
+        if (st === 'enabled' && (this.matches(':disabled') || this.closest('[aria-disabled="true"]'))) return false;
+        this.focus();
+        return true;
+      }, state);
+      if (!ok) return undefined;
+      const ops = [];
       for (const char of text) {
         const key = char === '\n' ? 'Enter' : char === '\t' ? 'Tab' : char;
-        await this.page.press(key);
+        ops.push(this.page.press(key));
       }
+      await Promise.all(ops);
+      return true;
     }, timeout, 'enabled');
   }
 
   type(text, options) { return this.pressSequentially(text, options); }
 
   press(key, { timeout } = {}) {
-    return this.#use(async id => {
-      await this.page.send('DOM.focus', { objectId: id });
+    return this.#use(async (id, state) => {
+      const ok = await this.#call(id, function (st) {
+        if (!this.isConnected) return false;
+        const rect = this.getBoundingClientRect();
+        if (!rect.width || !rect.height || getComputedStyle(this).visibility !== 'visible') return false;
+        if (st === 'enabled' && (this.matches(':disabled') || this.closest('[aria-disabled="true"]'))) return false;
+        this.focus();
+        return true;
+      }, state);
+      if (!ok) return undefined;
       await this.page.press(key);
+      return true;
     }, timeout, 'enabled');
   }
 
   selectOption(value, { timeout } = {}) {
-    return this.#use(id => this.#call(id, function (value) {
-      if (this.localName !== 'select') throw new Error('Target is not a select element');
-      const option = [...this.options].find(option =>
-        option.value === value && !option.disabled && !option.closest('optgroup')?.disabled);
-      if (!option) throw new Error('No enabled option with value: ' + value);
-      this.selectedIndex = option.index;
-      this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-      this.dispatchEvent(new Event('change', { bubbles: true }));
-      return [this.value];
-    }, value), timeout, 'enabled');
+    return this.#use(async (id, state) => {
+      const res = await this.#call(id, function (st, v) {
+        if (!this.isConnected) return null;
+        const rect = this.getBoundingClientRect();
+        if (!rect.width || !rect.height || getComputedStyle(this).visibility !== 'visible') return null;
+        if (st === 'enabled' && (this.matches(':disabled') || this.closest('[aria-disabled="true"]'))) return null;
+        if (this.localName !== 'select') throw new Error('Target is not a select element');
+        const option = [...this.options].find(o => o.value === v && !o.disabled && !o.closest('optgroup')?.disabled);
+        if (!option) throw new Error('No enabled option with value: ' + v);
+        this.selectedIndex = option.index;
+        this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+        return [this.value];
+      }, state, value);
+      return res ?? undefined;
+    }, timeout, 'enabled');
   }
 
   innerText({ timeout } = {}) {
-    return this.#use(id => this.#call(id, function () { return this.innerText ?? this.textContent; }), timeout, 'attached');
+    return this.#use(async (id) => {
+      const res = await this.#call(id, function () {
+        if (!this.isConnected) return null;
+        return this.innerText ?? this.textContent;
+      });
+      return res === null ? undefined : res;
+    }, timeout, 'attached');
   }
 
-  waitFor({ timeout } = {}) { return this.#use(() => {}, timeout); }
+  waitFor({ timeout } = {}) {
+    return this.#use(async (id) => {
+      const ok = await this.#call(id, function () {
+        if (!this.isConnected) return false;
+        const rect = this.getBoundingClientRect();
+        return Boolean(rect.width && rect.height && getComputedStyle(this).visibility === 'visible');
+      });
+      return ok ? true : undefined;
+    }, timeout);
+  }
   waitForElementState(_, options) { return this.waitFor(options); }
 }
