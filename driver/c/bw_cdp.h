@@ -87,7 +87,9 @@ void   bw_rmdir_rf(const char *path);
 int bw_discover_browser(const char *engine, const char *exec_override,
                         char *out_path, size_t out_cap, int *out_is_blood);
 
-// Launch local browser OR attach to cdp_url (ws:// or http://)
+// Launch local browser OR attach to cdp_url (ws:// or http://).
+// Precondition: `c` MUST be zero-initialized (e.g. via calloc/memset); any pre-set
+// `c->cancel_cb` / `c->cancel_ud` is preserved across initialization so launch can be cancelled.
 int bw_cdp_launch(BwCdp *c,
                   const char *engine,
                   const char *exec_override,

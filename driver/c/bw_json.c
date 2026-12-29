@@ -111,14 +111,66 @@ int bw_buf_put_json_cstr(BwBuf *b, const char *s) {
 }
 
 // ============================================================================
-// JSON Parser
+// Bump-Pointer Slab Arena + JSON Parser (1 free() per slab instead of 1000s!)
 // ============================================================================
 
+typedef struct BwJsonSlab {
+    struct BwJsonSlab *next;
+    size_t             used;
+    size_t             cap;
+    _Alignas(8) uint8_t data[];
+} BwJsonSlab;
+
 typedef struct {
-    const char *s;
-    size_t      len;
-    size_t      pos;
-    int         depth;
+    BwJsonSlab *head;
+} BwJsonArena;
+
+static void arena_free(BwJsonArena *a) {
+    if (!a) return;
+    BwJsonSlab *s = a->head;
+    while (s) {
+        BwJsonSlab *nxt = s->next;
+        free(s);
+        s = nxt;
+    }
+    free(a);
+}
+
+static void *arena_alloc(BwJsonArena *a, size_t n) {
+    if (n == 0) n = 1;
+    if (n > (SIZE_MAX - sizeof(BwJsonSlab) - 16)) return NULL;
+    BwJsonSlab *s = a->head;
+    if (s) {
+        size_t aligned = (s->used + 7u) & ~(size_t)7u;
+        if (aligned <= s->cap && n <= s->cap - aligned) {
+            s->used = aligned + n;
+            return s->data + aligned;
+        }
+    }
+    size_t cap = (n > 16384u) ? ((n + 7u) & ~(size_t)7u) : 16384u;
+    BwJsonSlab *ns = (BwJsonSlab *)malloc(sizeof(BwJsonSlab) + cap);
+    if (!ns) return NULL;
+    ns->next = a->head;
+    ns->used = n;
+    ns->cap = cap;
+    a->head = ns;
+    return ns->data;
+}
+
+static BwJson *arena_node(BwJsonArena *a, BwJsonType t) {
+    BwJson *j = (BwJson *)arena_alloc(a, sizeof(BwJson));
+    if (!j) return NULL;
+    memset(j, 0, sizeof(*j));
+    j->type = t;
+    return j;
+}
+
+typedef struct {
+    const char  *s;
+    size_t       len;
+    size_t       pos;
+    int          depth;
+    BwJsonArena *arena;
 } JParser;
 
 static void skip_ws(JParser *p) {
@@ -176,7 +228,7 @@ static char *parse_string_raw(JParser *p, size_t *out_len) {
         unsigned char c = (unsigned char)p->s[p->pos];
         if (c == '"') {
             size_t n = p->pos - start;
-            char *r = (char *)malloc(n + 1);
+            char *r = (char *)arena_alloc(p->arena, n + 1);
             if (!r) return NULL;
             if (n > 0) memcpy(r, p->s + start, n);
             r[n] = '\0';
@@ -190,13 +242,17 @@ static char *parse_string_raw(JParser *p, size_t *out_len) {
     }
     BwBuf b;
     bw_buf_init(&b, (p->pos - start) + 32);
-    if (p->pos > start) bw_buf_append(&b, p->s + start, p->pos - start);
+    if (p->pos > start && !bw_buf_append(&b, p->s + start, p->pos - start)) { bw_buf_free(&b); return NULL; }
     while (p->pos < p->len) {
         unsigned char c = (unsigned char)p->s[p->pos++];
         if (c == '"') {
+            char *r = (char *)arena_alloc(p->arena, b.len + 1);
+            if (!r) { bw_buf_free(&b); return NULL; }
+            if (b.len > 0 && b.data) memcpy(r, b.data, b.len);
+            r[b.len] = '\0';
             if (out_len) *out_len = b.len;
-            if (!b.data) { char *e = (char *)calloc(1, 1); return e; }
-            return b.data;
+            bw_buf_free(&b);
+            return r;
         }
         if (c < 0x20) { bw_buf_free(&b); return NULL; }
         if (c == '\\') {
@@ -223,7 +279,6 @@ static char *parse_string_raw(JParser *p, size_t *out_len) {
                     if (lo >= 0xDC00 && lo <= 0xDFFF) {
                         cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
                     } else {
-                        // Not a low surrogate: rewind so the next \uXXXX is parsed normally!
                         p->pos = saved;
                     }
                 }
@@ -244,18 +299,18 @@ static BwJson *parse_val(JParser *p);
 
 static BwJson *parse_arr(JParser *p) {
     p->pos++; // '['
-    BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
+    BwJson *j = arena_node(p->arena, BW_J_ARR);
     if (!j) return NULL;
-    j->type = BW_J_ARR;
     skip_ws(p);
     if (p->pos < p->len && p->s[p->pos] == ']') { p->pos++; return j; }
     while (p->pos < p->len) {
         BwJson *item = parse_val(p);
-        if (!item) { bw_json_free(j); return NULL; }
+        if (!item) return NULL;
         if (j->u.arr.len == j->u.arr.cap) {
             size_t nc = j->u.arr.cap ? j->u.arr.cap * 2 : 8;
-            BwJson **ni = (BwJson **)realloc(j->u.arr.items, nc * sizeof(BwJson *));
-            if (!ni) { bw_json_free(item); bw_json_free(j); return NULL; }
+            BwJson **ni = (BwJson **)arena_alloc(p->arena, nc * sizeof(BwJson *));
+            if (!ni) return NULL;
+            if (j->u.arr.len > 0) memcpy(ni, j->u.arr.items, j->u.arr.len * sizeof(BwJson *));
             j->u.arr.items = ni;
             j->u.arr.cap = nc;
         }
@@ -265,30 +320,29 @@ static BwJson *parse_arr(JParser *p) {
         if (p->pos < p->len && p->s[p->pos] == ']') { p->pos++; return j; }
         break;
     }
-    bw_json_free(j);
     return NULL;
 }
 
 static BwJson *parse_obj(JParser *p) {
     p->pos++; // '{'
-    BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
+    BwJson *j = arena_node(p->arena, BW_J_OBJ);
     if (!j) return NULL;
-    j->type = BW_J_OBJ;
     skip_ws(p);
     if (p->pos < p->len && p->s[p->pos] == '}') { p->pos++; return j; }
     while (p->pos < p->len) {
         skip_ws(p);
         char *key = parse_string_raw(p, NULL);
-        if (!key) { bw_json_free(j); return NULL; }
+        if (!key) return NULL;
         skip_ws(p);
-        if (p->pos >= p->len || p->s[p->pos] != ':') { free(key); bw_json_free(j); return NULL; }
+        if (p->pos >= p->len || p->s[p->pos] != ':') return NULL;
         p->pos++;
         BwJson *val = parse_val(p);
-        if (!val) { free(key); bw_json_free(j); return NULL; }
+        if (!val) return NULL;
         if (j->u.obj.len == j->u.obj.cap) {
             size_t nc = j->u.obj.cap ? j->u.obj.cap * 2 : 8;
-            BwJsonKV *np = (BwJsonKV *)realloc(j->u.obj.pairs, nc * sizeof(BwJsonKV));
-            if (!np) { free(key); bw_json_free(val); bw_json_free(j); return NULL; }
+            BwJsonKV *np = (BwJsonKV *)arena_alloc(p->arena, nc * sizeof(BwJsonKV));
+            if (!np) return NULL;
+            if (j->u.obj.len > 0) memcpy(np, j->u.obj.pairs, j->u.obj.len * sizeof(BwJsonKV));
             j->u.obj.pairs = np;
             j->u.obj.cap = nc;
         }
@@ -300,7 +354,6 @@ static BwJson *parse_obj(JParser *p) {
         if (p->pos < p->len && p->s[p->pos] == '}') { p->pos++; return j; }
         break;
     }
-    bw_json_free(j);
     return NULL;
 }
 
@@ -315,30 +368,27 @@ static BwJson *parse_val(JParser *p) {
         size_t sl = 0;
         char *s = parse_string_raw(p, &sl);
         if (!s) return NULL;
-        BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
-        if (!j) { free(s); return NULL; }
-        j->type = BW_J_STR;
+        BwJson *j = arena_node(p->arena, BW_J_STR);
+        if (!j) return NULL;
         j->u.str.s = s;
         j->u.str.len = sl;
         return j;
     }
     if (c == 't' && p->pos + 4 <= p->len && memcmp(p->s + p->pos, "true", 4) == 0) {
         p->pos += 4;
-        BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
-        if (j) { j->type = BW_J_BOOL; j->u.b = 1; }
+        BwJson *j = arena_node(p->arena, BW_J_BOOL);
+        if (j) j->u.b = 1;
         return j;
     }
     if (c == 'f' && p->pos + 5 <= p->len && memcmp(p->s + p->pos, "false", 5) == 0) {
         p->pos += 5;
-        BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
-        if (j) { j->type = BW_J_BOOL; j->u.b = 0; }
+        BwJson *j = arena_node(p->arena, BW_J_BOOL);
+        if (j) j->u.b = 0;
         return j;
     }
     if (c == 'n' && p->pos + 4 <= p->len && memcmp(p->s + p->pos, "null", 4) == 0) {
         p->pos += 4;
-        BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
-        if (j) j->type = BW_J_NULL;
-        return j;
+        return arena_node(p->arena, BW_J_NULL);
     }
     if (c == '-' || (c >= '0' && c <= '9')) {
         size_t start = p->pos;
@@ -365,8 +415,8 @@ static BwJson *parse_val(JParser *p) {
         int ok = (ep == tmp + nl);
         if (tmp != stack_tmp) free(tmp);
         if (!ok) return NULL;
-        BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
-        if (j) { j->type = BW_J_NUM; j->u.n = val; }
+        BwJson *j = arena_node(p->arena, BW_J_NUM);
+        if (j) j->u.n = val;
         return j;
     }
     return NULL;
@@ -374,29 +424,23 @@ static BwJson *parse_val(JParser *p) {
 
 BwJson *bw_json_parse(const char *src, size_t len) {
     if (!src || len == 0) return NULL;
-    JParser p = { src, len, 0, 0 };
+    BwJsonArena *arena = (BwJsonArena *)calloc(1, sizeof(BwJsonArena));
+    if (!arena) return NULL;
+    JParser p = { src, len, 0, 0, arena };
     BwJson *v = parse_val(&p);
-    if (!v) return NULL;
+    if (!v) { arena_free(arena); return NULL; }
     skip_ws(&p);
-    if (p.pos != p.len) { bw_json_free(v); return NULL; }
+    if (p.pos != p.len) { arena_free(arena); return NULL; }
+    v->arena = arena;
     return v;
 }
 
 void bw_json_free(BwJson *v) {
     if (!v) return;
-    if (v->type == BW_J_STR) {
-        free(v->u.str.s);
-    } else if (v->type == BW_J_ARR) {
-        for (size_t i = 0; i < v->u.arr.len; i++) bw_json_free(v->u.arr.items[i]);
-        free(v->u.arr.items);
-    } else if (v->type == BW_J_OBJ) {
-        for (size_t i = 0; i < v->u.obj.len; i++) {
-            free(v->u.obj.pairs[i].key);
-            bw_json_free(v->u.obj.pairs[i].val);
-        }
-        free(v->u.obj.pairs);
+    if (v->arena) {
+        BwJsonArena *a = (BwJsonArena *)v->arena;
+        arena_free(a);
     }
-    free(v);
 }
 
 const BwJson *bw_json_get(const BwJson *obj, const char *key) {

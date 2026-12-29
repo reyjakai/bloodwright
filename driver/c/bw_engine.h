@@ -6,6 +6,28 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define BW_CONSOLE_RING_CAP 256
+#define BW_NET_RING_CAP     256
+
+typedef struct {
+    char   level[16];
+    char   text[1024];
+    double ts;
+} BwConsoleEntry;
+
+typedef struct {
+    char   req_id[64];
+    char   method[16];
+    char   url[1024];
+    char   resource_type[32];
+    int    status;
+    char   status_text[64];
+    char   mime_type[128];
+    char   error_text[256];
+    int    failed;
+    double ts;
+} BwNetEntry;
+
 typedef struct {
     char            target_id[128];
     char            session_id[128];
@@ -19,9 +41,17 @@ typedef struct {
     int64_t         rt_context_id;
     BwAriaSnapshot  last_snap;
     int             has_snap;
+    // Lazily allocated per-tab console & network ring buffers (0 bytes until first event)
+    BwConsoleEntry *console_ring;
+    size_t          console_head;
+    size_t          console_count;
+    BwNetEntry     *net_ring;
+    size_t          net_head;
+    size_t          net_count;
 } BwTab;
 
 typedef struct BwEngine BwEngine;
+typedef struct BwWarmPool BwWarmPool;
 
 typedef struct {
     char            name[256];
@@ -72,14 +102,20 @@ struct BwEngine {
     char            profile_dir[4096];
     BwCancelCheckFn cancel_cb;
     void           *cancel_ud;
+    BwWarmPool     *warm_pool;  // optional shared standby browser pool (--warm / BLOODWRIGHT_WARM=1)
 };
 
 void bw_engine_init(BwEngine *e, const char *profile_dir);
 void bw_engine_close_all(BwEngine *e);
 
+// Optional shared standby Chromium pool (1 pre-launched headless browser ready for ~10ms open).
+BwWarmPool *bw_warm_pool_create(const char *profile_dir, const char *engine_hint);
+void        bw_warm_pool_destroy(BwWarmPool *pool);
+
 // Dispatches a session method (`open`, `snapshot`, `click`, `fill`, `type`, `press`,
 // `hover`, `select`, `text`, `eval`, `screenshot`, `back`, `forward`, `reload`,
-// `tabs`, `newTab`, `switchTab`, `closeTab`, `wait`, `listSessions`, `status`, `close`).
+// `tabs`, `newTab`, `switchTab`, `closeTab`, `wait`, `console`, `network`, `batch`,
+// `status`, `listSessions`, `close`).
 // On success: returns 1, writes JSON result into `out_json` (or leaves empty with *out_has_result=0
 // when the method returns JS `undefined`).
 // On error: returns 0, writes error message into `err_buf`.

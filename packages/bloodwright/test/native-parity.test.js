@@ -155,7 +155,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.equal(init.result.serverInfo.name, 'bloodwright');
 
       const listed = await mcp.rpc('tools/list', {});
-      assert.equal(listed.result.tools.length, 20);
+      assert.equal(listed.result.tools.length, 23);
       const openTool = listed.result.tools.find(t => t.name === 'browser_open');
       assert.deepEqual(openTool.inputSchema.properties.waitUntil.enum, ['load', 'domcontentloaded', 'commit']);
       assert.equal(openTool.inputSchema.additionalProperties, false);
@@ -601,7 +601,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
       const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
       assert.equal(i1.result.protocolVersion, '2025-11-25');
-      assert.equal(i1.result.serverInfo.version, '0.3.0');
+      assert.equal(i1.result.serverInfo.version, '0.4.0');
       const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
       assert.equal(i2.result.protocolVersion, '2025-06-18');
       const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
@@ -772,6 +772,223 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.equal(lines.length, 4, 'All 4 piped MCP requests must complete cleanly before EOF exit');
       assert.equal(lines.find(m => m.id === 3).result.isError, undefined);
       assert.equal(JSON.parse(lines.find(m => m.id === 3).result.content[0].text).value, 42);
+    } finally {
+      await new Promise(r => srv.close(r));
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it('exercises v0.4.0 console/network rings, browser_batch security, CLI run, and --warm standby pool', async () => {
+    const outDir = await mkdtemp(join(tmpdir(), 'bw-v040-out-'));
+    const srv = createServer((req, res) => {
+      if (req.url === '/ok-api') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+        return;
+      }
+      if (req.url === '/missing-api') {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end('{"error":"not found"}');
+        return;
+      }
+      if (req.url === '/boom-api') {
+        res.writeHead(500, { 'content-type': 'text/plain' });
+        res.end('server crash');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>v0.4.0 Telemetry</title></head>
+        <body>
+          <h1>Telemetry App</h1>
+          <input id="q" aria-label="Query">
+          <button id="go" onclick="document.getElementById('res').textContent='ran:' + document.getElementById('q').value">Run</button>
+          <div id="res">idle</div>
+          <script>
+            console.log('boot', 42, null);
+            console.warn('careful-warn');
+            console.error('fatal-console-err');
+            setTimeout(() => { throw new Error('uncaught-boom'); }, 10);
+            fetch('/ok-api');
+            fetch('/missing-api');
+            fetch('/boom-api');
+          </script>
+        </body></html>`);
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      // 1. --warm standby MCP server: warm-up in background -> fast browser_open + console + network + batch
+      const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir, BLOODWRIGHT_WARM: '1' });
+      try {
+        const init = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
+        assert.equal(init.result.serverInfo.version, '0.4.0');
+        // Allow standby Chromium to finish pre-warming
+        await new Promise(r => setTimeout(r, 600));
+
+        const tOpen = performance.now();
+        const opened = await mcp.callTool('browser_open', { url: base + '/' });
+        const openMs = performance.now() - tOpen;
+        assert.equal(opened.isError, undefined);
+        assert.equal(JSON.parse(opened.content[0].text).title, 'v0.4.0 Telemetry');
+        assert.ok(openMs < 1500, `warm open should be fast, got ${openMs.toFixed(1)}ms`);
+
+        // Let async fetches & uncaught error fire
+        await mcp.callTool('browser_wait', { target: 150 });
+
+        // 2. browser_console ring buffer + level filter + clear
+        const allCon = JSON.parse((await mcp.callTool('browser_console', {})).content[0].text);
+        assert.ok(allCon.messages.some(m => m.level === 'log' && m.text.includes('boot 42 null')));
+        assert.ok(allCon.messages.some(m => m.level === 'warning' && m.text.includes('careful-warn')));
+        assert.ok(allCon.messages.some(m => m.level === 'error' && m.text.includes('fatal-console-err')));
+        assert.ok(allCon.messages.some(m => m.level === 'error' && m.text.includes('uncaught-boom')));
+
+        const errCon = JSON.parse((await mcp.callTool('browser_console', { level: 'error', clear: true })).content[0].text);
+        assert.ok(errCon.messages.length >= 2);
+        assert.ok(errCon.messages.every(m => m.level === 'error'));
+        const afterClearCon = JSON.parse((await mcp.callTool('browser_console', {})).content[0].text);
+        assert.equal(afterClearCon.count, 0);
+
+        // 3. browser_network ring buffer + filter + clear
+        const allNet = JSON.parse((await mcp.callTool('browser_network', {})).content[0].text);
+        assert.ok(allNet.requests.some(r => r.url.endsWith('/ok-api') && r.status === 200));
+        assert.ok(allNet.requests.some(r => r.url.endsWith('/missing-api') && r.status === 404));
+        assert.ok(allNet.requests.some(r => r.url.endsWith('/boom-api') && r.status === 500));
+
+        const errNet = JSON.parse((await mcp.callTool('browser_network', { filter: 'errors' })).content[0].text);
+        assert.ok(errNet.requests.length >= 2);
+        assert.ok(errNet.requests.every(r => r.failed || r.status >= 400));
+        const only5xx = JSON.parse((await mcp.callTool('browser_network', { filter: '5xx', clear: true })).content[0].text);
+        assert.equal(only5xx.requests.length, 1);
+        assert.equal(only5xx.requests[0].status, 500);
+        const afterClearNet = JSON.parse((await mcp.callTool('browser_network', {})).content[0].text);
+        assert.equal(afterClearNet.count, 0);
+
+        // 4. browser_batch security & multi-step execution
+        const nestedReject = await mcp.callTool('browser_batch', {
+          steps: [{ tool: 'browser_batch', arguments: { steps: [{ tool: 'browser_tabs', arguments: {} }] } }],
+        });
+        assert.equal(nestedReject.isError, true);
+        assert.match(nestedReject.content[0].text, /Nested browser_batch/);
+
+        const urlReject = await mcp.callTool('browser_batch', {
+          steps: [{ tool: 'browser_open', arguments: { url: 'file:///etc/passwd' } }],
+        });
+        assert.equal(urlReject.isError, true);
+        assert.match(urlReject.content[0].text, /scheme not allowed/);
+
+        const pathReject = await mcp.callTool('browser_batch', {
+          steps: [{ tool: 'browser_screenshot', arguments: { path: '../escape.png' } }],
+        });
+        assert.equal(pathReject.isError, true);
+        assert.match(pathReject.content[0].text, /MCP output directory/);
+
+        const crossSessReject = await mcp.callTool('browser_batch', {
+          session: 'default',
+          steps: [{ tool: 'browser_eval', arguments: { session: 'other', expression: '1' } }],
+        });
+        assert.equal(crossSessReject.isError, true);
+        assert.match(crossSessReject.content[0].text, /switch sessions/);
+
+        // Duplicate JSON keys must be rejected (prevents C1 session-pinning bypass)
+        mcp.rawWrite('{"jsonrpc":"2.0","id":8801,"method":"tools/call","params":{"name":"browser_eval","arguments":{"session":"","session":"other","expression":"1"}}}\n');
+        const dupMsg = await mcp.nextMsg(4000);
+        assert.equal(dupMsg.id, 8801);
+        assert.equal(dupMsg.result.isError, true);
+        assert.match(dupMsg.result.content[0].text, /Duplicate tool argument keys/);
+
+        const batchOk = await mcp.callTool('browser_batch', {
+          steps: [
+            { tool: 'browser_fill', arguments: { target: '#q', value: 'turbo' } },
+            { tool: 'browser_click', arguments: { target: '#go' } },
+            { tool: 'browser_text', arguments: { target: '#res' } },
+            { tool: 'browser_eval', arguments: { expression: 'document.getElementById("res").textContent' } },
+          ],
+        });
+        assert.equal(batchOk.isError, undefined);
+        const batchData = JSON.parse(batchOk.content[0].text);
+        assert.equal(batchData.ok, true);
+        assert.equal(batchData.completed, 4);
+        assert.equal(batchData.results[2].result.text, 'ran:turbo');
+        assert.equal(batchData.results[3].result.value, 'ran:turbo');
+
+        // stopOnError: true halts at failing step
+        const batchStop = await mcp.callTool('browser_batch', {
+          stopOnError: true,
+          steps: [
+            { tool: 'browser_eval', arguments: { expression: '1 + 1' } },
+            { tool: 'browser_eval', arguments: { expression: '(() => { throw new Error("step-fail"); })()' } },
+            { tool: 'browser_eval', arguments: { expression: '2 + 2' } },
+          ],
+        });
+        assert.equal(batchStop.isError, true);
+        const stopData = JSON.parse(batchStop.content[0].text);
+        assert.equal(stopData.ok, false);
+        assert.equal(stopData.completed, 1);
+        assert.equal(stopData.results.length, 2);
+
+        await mcp.callTool('browser_close', {});
+      } finally {
+        await mcp.stop();
+      }
+
+      // 5. CLI `bloodwright run` (pretty-printed JSON file & stdin) + `console` + `network`
+      const ddir = await mkdtemp(join(tmpdir(), 'bw-v040-cli-'));
+      const runEnv = {
+        ...process.env,
+        BLOODWRIGHT_DAEMON_DIR: ddir,
+        ...(process.env.BLOODWRIGHT_TEST_CHROME ? { BLOODWRIGHT_BROWSER_PATH: process.env.BLOODWRIGHT_TEST_CHROME } : {}),
+      };
+      const cliRun = (args, stdinData) => new Promise((res, rej) => {
+        const c = spawn(nativeBin, args, { env: runEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+        const o = [], e = [];
+        c.stdout.on('data', d => o.push(d));
+        c.stderr.on('data', d => e.push(d));
+        c.on('error', rej);
+        c.on('exit', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
+        if (stdinData !== undefined) c.stdin.end(stdinData);
+        else c.stdin.end();
+      });
+      try {
+        const prettySteps = JSON.stringify([
+          { method: 'open', params: { url: base + '/', engine: 'chromium' } },
+          { method: 'wait', params: { target: 120 } },
+          { method: 'fill', params: { target: '#q', value: 'cli-batch' } },
+          { method: 'click', params: { target: '#go' } },
+          { method: 'text', params: { target: '#res' } },
+        ], null, 2);
+        const rBatch = await cliRun(['--json', 'run', '-'], prettySteps);
+        assert.equal(rBatch.code, 0, rBatch.err);
+        const bRes = JSON.parse(rBatch.out);
+        assert.equal(bRes.ok, true);
+        assert.equal(bRes.completed, 5);
+        assert.equal(bRes.results[4].result.text, 'ran:cli-batch');
+
+        const rCon = await cliRun(['console', '--level', 'error']);
+        assert.equal(rCon.code, 0, rCon.err);
+        assert.match(rCon.out, /fatal-console-err/);
+
+        const rNet = await cliRun(['network', '--errors']);
+        assert.equal(rNet.code, 0, rNet.err);
+        assert.match(rNet.out, /404/);
+        assert.match(rNet.out, /500/);
+
+        // Failed batch must return non-zero exit code and report step error, and object scripts honor CLI flags
+        const objFailScript = JSON.stringify({
+          steps: [
+            { method: 'eval', params: { expression: '(() => { throw new Error("cli-boom"); })()' } },
+            { method: 'eval', params: { expression: '99' } },
+          ],
+        }, null, 2);
+        const rFail = await cliRun(['--continue-on-error', 'run', '-'], objFailScript);
+        assert.equal(rFail.code, 1, 'Failed batch must exit non-zero');
+        assert.match(rFail.out, /batch failed: 1\/2 steps completed/);
+        assert.match(rFail.out, /cli-boom/);
+
+        await cliRun(['close']);
+      } finally {
+        await cliRun(['daemon', 'stop']).catch(() => {});
+        await rm(ddir, { recursive: true, force: true }).catch(() => {});
+      }
     } finally {
       await new Promise(r => srv.close(r));
       await rm(outDir, { recursive: true, force: true });

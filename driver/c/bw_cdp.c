@@ -449,12 +449,23 @@ static void sock_close(bw_sock_t s) {
 #endif
 }
 
+static void sock_set_cloexec(bw_sock_t s) {
+    if (s == BW_BAD_SOCK) return;
+#ifdef _WIN32
+    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+#else
+    int fl = fcntl(s, F_GETFD);
+    if (fl >= 0) fcntl(s, F_SETFD, fl | FD_CLOEXEC);
+#endif
+}
+
 static bw_sock_t tcp_connect_host(const char *host, int port, int timeout_ms) {
     wsa_ensure();
     // Fast-path 127.0.0.1 loopback (skips getaddrinfo DNS/hosts lookup overhead!)
     if (strcmp(host, "127.0.0.1") == 0) {
         bw_sock_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == BW_BAD_SOCK) return BW_BAD_SOCK;
+        sock_set_cloexec(s);
         int one = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
         if (timeout_ms > 0) {
@@ -492,6 +503,7 @@ static bw_sock_t tcp_connect_host(const char *host, int port, int timeout_ms) {
     for (struct addrinfo *rp = res; rp; rp = rp->ai_next) {
         s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (s == BW_BAD_SOCK) continue;
+        sock_set_cloexec(s);
         int one = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
         if (timeout_ms > 0) {
@@ -1051,11 +1063,14 @@ static void handle_cdp_json_msg(BwCdp *c, const char *msg, size_t len) {
                     const char *em = bw_json_str(bw_json_get(err, "message"), "CDP protocol error");
                     c->pending[i].error_msg = _strdup(em);
                 } else {
-                    // Steal ownership of `result` by detaching it from `j`
+                    // Steal ownership of `result` (and its backing slab arena) from `j`
                     if (j->type == BW_J_OBJ) {
                         for (size_t k = 0; k < j->u.obj.len; k++) {
-                            if (strcmp(j->u.obj.pairs[k].key, "result") == 0) {
-                                c->pending[i].result = j->u.obj.pairs[k].val;
+                            if (strcmp(j->u.obj.pairs[k].key, "result") == 0 && j->u.obj.pairs[k].val) {
+                                BwJson *res = j->u.obj.pairs[k].val;
+                                res->arena = j->arena;
+                                j->arena = NULL;
+                                c->pending[i].result = res;
                                 j->u.obj.pairs[k].val = NULL;
                                 break;
                             }
@@ -1655,6 +1670,10 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
 
         double rem = until - bw_now_ms();
         if (rem <= 0.0) break;
+        if (c->cancel_cb && c->cancel_cb(c->cancel_ud)) {
+            snprintf(err_buf, err_cap, "Operation cancelled");
+            break;
+        }
         DWORD slice = (rem > 50.0) ? 50 : (DWORD)rem;
         HANDLE wh[2] = { ev, pi.hProcess };
         DWORD wr = WaitForMultipleObjects(2, wh, FALSE, slice);
@@ -1894,6 +1913,10 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     snprintf(dap_path, sizeof(dap_path), "%s/DevToolsActivePort", c->profile_dir);
 
     while (!ws_url[0] && bw_now_ms() < until) {
+        if (c->cancel_cb && c->cancel_cb(c->cancel_ud)) {
+            snprintf(err_buf, err_cap, "Operation cancelled");
+            break;
+        }
         char buf[2048];
         ssize_t n = read(p_err[0], buf, sizeof(buf));
         if (n > 0) {
@@ -1966,7 +1989,11 @@ int bw_cdp_launch(BwCdp *c,
                   const char *initial_url,
                   int timeout_ms,
                   char *err_buf, size_t err_cap) {
+    int (*saved_cancel)(void *) = c->cancel_cb;
+    void *saved_cancel_ud = c->cancel_ud;
     memset(c, 0, sizeof(*c));
+    c->cancel_cb = saved_cancel;
+    c->cancel_ud = saved_cancel_ud;
     c->sock = BW_BAD_SOCK;
     c->pipe_wfd = -1;
     c->pipe_rfd = -1;

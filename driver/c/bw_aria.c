@@ -210,7 +210,11 @@ static int collect_text_children(AxNode *nodes, int ni, IdxList *out, int depth)
 
 void bw_aria_free(BwAriaSnapshot *s) {
     if (!s) return;
-    for (size_t i = 0; i < s->line_count; i++) free(s->lines[i]);
+    if (s->text_slab) {
+        free(s->text_slab);
+    } else {
+        for (size_t i = 0; i < s->line_count; i++) free(s->lines[i]);
+    }
     free(s->lines);
     free(s->refs);
     free(s->root_title);
@@ -463,14 +467,44 @@ int bw_aria_format_ex(const BwJson *nodes_arr, int interactive, int base_depth, 
 int bw_aria_append(BwAriaSnapshot *dst, BwAriaSnapshot *src) {
     if (!dst || !src) return 0;
     if (src->line_count > 0) {
+        // If either snapshot uses a single-slab text_slab, materialize dst lines to owned strdup
+        // buffers first so freeing src->text_slab never leaves dangling/mixed pointers.
+        if (dst->text_slab != NULL) {
+            char **owned = (char **)malloc(dst->line_count * sizeof(char *));
+            if (!owned) return 0;
+            for (size_t i = 0; i < dst->line_count; i++) {
+                owned[i] = strdup(dst->lines[i] ? dst->lines[i] : "");
+                if (!owned[i]) {
+                    for (size_t j = 0; j < i; j++) free(owned[j]);
+                    free(owned);
+                    return 0;
+                }
+            }
+            free(dst->lines);
+            free(dst->text_slab);
+            dst->text_slab = NULL;
+            dst->lines = owned;
+        }
         char **nl = (char **)realloc(dst->lines, (dst->line_count + src->line_count) * sizeof(char *));
         if (!nl) return 0;
         dst->lines = nl;
-        memcpy(dst->lines + dst->line_count, src->lines, src->line_count * sizeof(char *));
-        dst->line_count += src->line_count;
-        free(src->lines);
-        src->lines = NULL;
-        src->line_count = 0;
+        if (src->text_slab != NULL) {
+            size_t base = dst->line_count;
+            for (size_t i = 0; i < src->line_count; i++) {
+                dst->lines[base + i] = strdup(src->lines[i] ? src->lines[i] : "");
+                if (!dst->lines[base + i]) {
+                    for (size_t j = 0; j < i; j++) free(dst->lines[base + j]);
+                    return 0;
+                }
+            }
+            dst->line_count += src->line_count;
+        } else {
+            memcpy(dst->lines + dst->line_count, src->lines, src->line_count * sizeof(char *));
+            dst->line_count += src->line_count;
+            free(src->lines);
+            src->lines = NULL;
+            src->line_count = 0;
+        }
     }
     if (src->ref_count > 0) {
         BwAriaRef *nr = (BwAriaRef *)realloc(dst->refs, (dst->ref_count + src->ref_count) * sizeof(BwAriaRef));

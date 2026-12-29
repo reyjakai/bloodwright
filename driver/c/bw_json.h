@@ -41,6 +41,7 @@ typedef struct {
 
 struct BwJson {
     BwJsonType type;
+    void      *arena; // non-NULL only on root (or detached result) owning the slab arena
     union {
         int      b;
         double   n;

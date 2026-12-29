@@ -3,6 +3,7 @@
 // Linux:   POSIX AF_UNIX stream socket + setsid daemon.js spawn (<2ms per CLI call!)
 
 #include "bw_ipc.h"
+#include "bw_json.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -58,6 +59,135 @@ int64_t bw_last_response_copy(uint8_t *out_buf, size_t out_cap) {
     size_t n = g_resp_len < out_cap ? g_resp_len : out_cap;
     memcpy(out_buf, g_resp, n);
     return (int64_t)n;
+}
+
+int64_t bw_prepare_batch_params(const uint8_t *path, size_t path_len,
+                                const uint8_t *session, size_t session_len,
+                                int32_t timeout_ms, int32_t has_timeout,
+                                int32_t continue_on_err) {
+    // Reserve 4 KiB headroom for daemon JSON-RPC envelope (id, method, token, timeout, newline)
+    const size_t MAX_SCRIPT = 1048576 - 4096;
+    if (!path || path_len == 0) { set_err("Missing script path"); return -1; }
+    FILE *f = NULL;
+    int close_f = 0;
+    if (path_len == 1 && path[0] == '-') {
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+#endif
+        f = stdin;
+    } else {
+        char pbuf[4096];
+        if (path_len >= sizeof(pbuf)) { set_err("Script path exceeds maximum length"); return -1; }
+        memcpy(pbuf, path, path_len);
+        pbuf[path_len] = '\0';
+        f = fopen(pbuf, "rb");
+        if (!f) { set_err("Failed to open script file"); return -1; }
+        close_f = 1;
+    }
+    size_t cap = 16384, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { if (close_f) fclose(f); set_err("Out of memory"); return -1; }
+    char chunk[8192];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (len + got > MAX_SCRIPT) {
+            free(buf);
+            if (close_f) fclose(f);
+            set_err("Batch script exceeds 1 MiB daemon limit");
+            return -1;
+        }
+        if (len + got + 1 > cap) {
+            while (len + got + 1 > cap) cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); if (close_f) fclose(f); set_err("Out of memory"); return -1; }
+            buf = nb;
+        }
+        memcpy(buf + len, chunk, got);
+        len += got;
+    }
+    int read_err = ferror(f);
+    if (close_f) fclose(f);
+    if (read_err) { free(buf); set_err("Error reading batch script"); return -1; }
+    buf[len] = '\0';
+
+    BwJson *parsed = bw_json_parse(buf, len);
+    free(buf);
+    if (!parsed) {
+        set_err("Invalid JSON in batch script");
+        return -1;
+    }
+    if (parsed->type != BW_J_ARR && parsed->type != BW_J_OBJ) {
+        bw_json_free(parsed);
+        set_err("run script must be a JSON array of steps or object with steps");
+        return -1;
+    }
+
+    char sess_s[256] = {0};
+    if (session && session_len > 0) {
+        size_t sl = session_len < sizeof(sess_s) - 1 ? session_len : sizeof(sess_s) - 1;
+        memcpy(sess_s, session, sl);
+        sess_s[sl] = '\0';
+    }
+
+    BwBuf out;
+    bw_buf_init(&out, len + 256);
+    int ok = 1;
+    if (parsed->type == BW_J_ARR) {
+        ok &= bw_buf_puts(&out, "{\"steps\":");
+        bw_json_serialize(parsed, &out);
+        ok &= bw_buf_puts(&out, continue_on_err ? ",\"stopOnError\":false" : ",\"stopOnError\":true");
+        if (sess_s[0]) {
+            ok &= bw_buf_puts(&out, ",\"session\":");
+            ok &= bw_buf_put_json_cstr(&out, sess_s);
+        }
+        if (has_timeout) {
+            ok &= bw_buf_puts(&out, ",\"timeout\":");
+            ok &= bw_buf_put_i64(&out, timeout_ms);
+        }
+        ok &= bw_buf_putc(&out, '}');
+    } else {
+        ok &= bw_buf_putc(&out, '{');
+        int first = 1;
+        for (size_t k = 0; k < parsed->u.obj.len; k++) {
+            const char *key = parsed->u.obj.pairs[k].key;
+            if (sess_s[0] && strcmp(key, "session") == 0) continue;
+            if (has_timeout && strcmp(key, "timeout") == 0) continue;
+            if (continue_on_err && strcmp(key, "stopOnError") == 0) continue;
+            if (!first) ok &= bw_buf_putc(&out, ',');
+            first = 0;
+            ok &= bw_buf_put_json_cstr(&out, key);
+            ok &= bw_buf_putc(&out, ':');
+            bw_json_serialize(parsed->u.obj.pairs[k].val, &out);
+        }
+        if (sess_s[0]) {
+            if (!first) ok &= bw_buf_putc(&out, ',');
+            first = 0;
+            ok &= bw_buf_puts(&out, "\"session\":");
+            ok &= bw_buf_put_json_cstr(&out, sess_s);
+        }
+        if (has_timeout) {
+            if (!first) ok &= bw_buf_putc(&out, ',');
+            first = 0;
+            ok &= bw_buf_puts(&out, "\"timeout\":");
+            ok &= bw_buf_put_i64(&out, timeout_ms);
+        }
+        if (continue_on_err) {
+            if (!first) ok &= bw_buf_putc(&out, ',');
+            first = 0;
+            ok &= bw_buf_puts(&out, "\"stopOnError\":false");
+        }
+        ok &= bw_buf_putc(&out, '}');
+    }
+    bw_json_free(parsed);
+    if (!ok || !out.data || out.len > MAX_SCRIPT) {
+        bw_buf_free(&out);
+        set_err(!ok ? "Out of memory serializing batch script" : "Batch script exceeds 1 MiB daemon limit");
+        return -1;
+    }
+    set_resp(out.data, out.len);
+    int64_t out_len = (int64_t)out.len;
+    bw_buf_free(&out);
+    return out_len;
 }
 
 int32_t bw_write_stdout(const uint8_t *buf, size_t len) {
@@ -235,8 +365,8 @@ static void ipc_append_win_arg(char *dst, size_t cap, size_t *pos, const char *a
 }
 #endif
 
-static int spawn_daemon_detached(const char *daemon_dir) {
-    // Spawn THIS native Bloodwright binary directly with `--serve <daemon_dir>` (zero Node.js!).
+static int spawn_daemon_detached(const char *daemon_dir, int warm) {
+    // Spawn THIS native Bloodwright binary directly with `--serve <daemon_dir> [idle] [--warm]` (zero Node.js!).
     char self[4096];
 #ifdef _WIN32
     DWORD sn = GetModuleFileNameA(NULL, self, (DWORD)sizeof(self));
@@ -250,6 +380,7 @@ static int spawn_daemon_detached(const char *daemon_dir) {
     ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, self);
     ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, "--serve");
     ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, daemon_dir);
+    if (warm) ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, "--warm");
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -283,7 +414,8 @@ static int spawn_daemon_detached(const char *daemon_dir) {
             dup2(dn, STDERR_FILENO);
             close(dn);
         }
-        execl(self, self, "--serve", daemon_dir, (char *)NULL);
+        if (warm) execl(self, self, "--serve", daemon_dir, "--warm", (char *)NULL);
+        else execl(self, self, "--serve", daemon_dir, (char *)NULL);
         _exit(127);
     }
     return 1;
@@ -508,7 +640,10 @@ int64_t bw_daemon_call(const uint8_t *daemon_dir, size_t dir_len,
     if (ready_ev && ev_err != ERROR_ALREADY_EXISTS) ResetEvent(ready_ev);
 #endif
 
-    if (!spawn_daemon_detached(dir)) {
+    // auto_start: 0 = no auto-start, 1 = normal daemon, 2 = warm standby daemon
+    const char *env_warm = getenv("BLOODWRIGHT_WARM");
+    int warm_flag = (auto_start == 2) || (env_warm && strcmp(env_warm, "1") == 0);
+    if (!spawn_daemon_detached(dir, warm_flag)) {
 #ifdef _WIN32
         if (ready_ev) CloseHandle(ready_ev);
 #endif

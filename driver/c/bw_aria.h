@@ -10,6 +10,7 @@ typedef struct {
 } BwAriaRef;
 
 typedef struct {
+    char       *text_slab;      // Optional single contiguous NUL-separated buffer owning all lines[]
     char      **lines;
     size_t      line_count;
     BwAriaRef  *refs;

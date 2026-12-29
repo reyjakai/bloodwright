@@ -112,18 +112,20 @@ export class CDPClient extends EventEmitter {
   #id = 0;
   #finished = false;
   #local;
+  #pid;
 
-  constructor(transport, timeout, local) {
+  constructor(transport, timeout, local, pid) {
     super();
     this.#transport = typeof transport.addEventListener === 'function' ? webSocketTransport(transport) : transport;
     this.#timeout = timeout;
     this.#local = local;
+    this.#pid = pid;
     const finish = reason => this.#finish(reason);
     this.#transport.listen({ message: data => this.#handle(data), error: finish, close: finish });
   }
 
   get pid() {
-    return this.#local?.pid;
+    return this.#local?.pid ?? this.#pid;
   }
 
   #finish(reason) {
@@ -192,10 +194,10 @@ export class CDPClient extends EventEmitter {
   }
 }
 
-async function connect(endpoint, timeout, local, signal) {
+async function connect(endpoint, timeout, local, signal, pid) {
   const url = await discoverWebSocket(endpoint, timeout, signal);
   const socket = await openWebSocket(url, timeout, signal);
-  return new CDPClient(socket, timeout, local);
+  return new CDPClient(socket, timeout, local, pid);
 }
 
 async function launchPipe(options, timeout, signal) {
@@ -222,7 +224,7 @@ export async function connectDirect(endpoint, { timeout } = {}) {
 
 export async function launchDirect(options = {}, signal) {
   const timeout = operationTimeout(options.timeout);
-  if (options.cdpUrl !== undefined) return connect(options.cdpUrl, timeout, undefined, signal);
+  if (options.cdpUrl !== undefined) return connect(options.cdpUrl, timeout, undefined, signal, options.sharedPid);
   if (options.transport === 'pipe' || (options.transport !== 'websocket' && process.platform !== 'win32')) {
     return launchPipe(options, timeout, signal);
   }

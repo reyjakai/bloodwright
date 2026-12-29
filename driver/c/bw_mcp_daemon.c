@@ -60,7 +60,7 @@ static void bw_cv_broadcast(bw_cond_t *c) { pthread_cond_broadcast(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { pthread_cond_wait(c, m); }
 #endif
 
-#define BW_APP_VERSION "0.3.0"
+#define BW_APP_VERSION "0.4.0"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16
@@ -80,7 +80,8 @@ static void on_term_signal(int sig) {
 }
 
 // ============================================================================
-// MCP Tool Definitions (exact schema match with packages/bloodwright/mcp.js)
+// MCP Tool Definitions (23 native MCP tools: full 20-tool Playwright parity
+// plus v0.4.0 browser_console, browser_network, and browser_batch)
 // ============================================================================
 
 static const char *MCP_TOOLS_LIST_JSON =
@@ -192,7 +193,30 @@ static const char *MCP_TOOLS_LIST_JSON =
 
 "{\"name\":\"browser_close\",\"description\":\"Close a browser session and all of its tabs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
-"},\"additionalProperties\":false}}"
+"},\"additionalProperties\":false}},"
+
+"{\"name\":\"browser_console\",\"description\":\"Read captured browser console messages and uncaught page exceptions from the active tab ring buffer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"level\":{\"type\":\"string\",\"maxLength\":32,\"enum\":[\"all\",\"error\",\"warning\",\"info\",\"log\",\"debug\"],\"description\":\"Filter messages by console level (default all).\"},"
+  "\"clear\":{\"type\":\"boolean\",\"description\":\"Clear the console ring buffer after reading (default false).\"},"
+  "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"description\":\"Maximum number of most-recent entries to return (default 100).\"},"
+  "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
+"},\"additionalProperties\":false}},"
+
+"{\"name\":\"browser_network\",\"description\":\"Read captured network requests and HTTP responses/failures from the active tab ring buffer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"filter\":{\"type\":\"string\",\"maxLength\":32,\"enum\":[\"all\",\"errors\",\"4xx\",\"5xx\",\"failed\"],\"description\":\"Filter requests by status or failure (default all).\"},"
+  "\"clear\":{\"type\":\"boolean\",\"description\":\"Clear the network ring buffer after reading (default false).\"},"
+  "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"description\":\"Maximum number of most-recent entries to return (default 100).\"},"
+  "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
+"},\"additionalProperties\":false}},"
+
+"{\"name\":\"browser_batch\",\"description\":\"Execute up to 64 browser tool steps sequentially in a single MCP round-trip with full argument and security validation.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"description\":\"Ordered list of {tool, arguments} steps to execute.\",\"items\":{\"type\":\"object\",\"properties\":{"
+    "\"tool\":{\"type\":\"string\",\"maxLength\":64,\"description\":\"MCP tool name (e.g. browser_open, browser_click, browser_snapshot). Nested browser_batch is forbidden.\"},"
+    "\"arguments\":{\"type\":\"object\",\"description\":\"Arguments object for the tool.\"}"
+  "},\"required\":[\"tool\"],\"additionalProperties\":false}},"
+  "\"stopOnError\":{\"type\":\"boolean\",\"description\":\"Stop executing remaining steps on the first error (default true).\"},"
+  "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session shared by all steps in the batch.\"}"
+"},\"required\":[\"steps\"],\"additionalProperties\":false}}"
 "]}";
 
 // ============================================================================
@@ -324,6 +348,14 @@ static int path_is_inside(const char *root, const char *cand) {
 
 static int canonicalize_existing_or_parent(const char *path, char *out, size_t cap) {
 #ifdef _WIN32
+    DWORD raw_attr = GetFileAttributesA(path);
+    if (raw_attr != INVALID_FILE_ATTRIBUTES && (raw_attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        // Follow valid reparse targets via CreateFileA below; reject dangling symlinks/junctions!
+        HANDLE rh = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (rh == INVALID_HANDLE_VALUE) return 0;
+        CloseHandle(rh);
+    }
     HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (h != INVALID_HANDLE_VALUE) {
@@ -647,6 +679,20 @@ static const ToolSpec TOOL_SPECS[] = {
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
+    {"browser_console", "console", {
+        {"level", T_STR, 0, 32, "all|error|warning|info|log|debug"},
+        {"clear", T_BOOL, 0, 0, NULL},
+        {"limit", T_INT, 0, 0, NULL},
+        {"session", T_STR, 0, 256, NULL},
+        {NULL, T_STR, 0, 0, NULL}
+    }},
+    {"browser_network", "network", {
+        {"filter", T_STR, 0, 32, "all|errors|4xx|5xx|failed"},
+        {"clear", T_BOOL, 0, 0, NULL},
+        {"limit", T_INT, 0, 0, NULL},
+        {"session", T_STR, 0, 256, NULL},
+        {NULL, T_STR, 0, 0, NULL}
+    }},
     {NULL, NULL, {{NULL, T_STR, 0, 0, NULL}}}
 };
 
@@ -671,9 +717,23 @@ static int is_valid_nonneg_int(const BwJson *v, int64_t max_val) {
     return ((double)iv == d);
 }
 
+static int obj_has_duplicate_keys(const BwJson *obj) {
+    if (!obj || obj->type != BW_J_OBJ) return 0;
+    for (size_t i = 0; i < obj->u.obj.len; i++) {
+        for (size_t j = i + 1; j < obj->u.obj.len; j++) {
+            if (strcmp(obj->u.obj.pairs[i].key, obj->u.obj.pairs[j].key) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
 static int validate_tool_args(const ToolSpec *spec, const BwJson *args, char *err, size_t err_cap) {
     if (!args || args->type != BW_J_OBJ) {
         snprintf(err, err_cap, "Tool arguments must be an object");
+        return 0;
+    }
+    if (obj_has_duplicate_keys(args)) {
+        snprintf(err, err_cap, "Duplicate tool argument keys are not allowed");
         return 0;
     }
     for (int i = 0; spec->rules[i].name; i++) {
@@ -743,6 +803,293 @@ static void write_mcp_tool_err(BwBuf *out, const BwJson *id, const char *msg) {
     bw_buf_puts(out, "}],\"isError\":true}}");
 }
 
+static int build_validated_mcp_params(const ToolSpec *spec, const BwJson *raw_args,
+                                      const McpConfig *cfg, const char *forced_session,
+                                      BwJson **out_eff, char *err, size_t err_cap) {
+    *out_eff = NULL;
+    if (!validate_tool_args(spec, raw_args, err, err_cap)) return 0;
+
+    // Enforce extra bounds for console/network limit (1..256)
+    if (strcmp(spec->method, "console") == 0 || strcmp(spec->method, "network") == 0) {
+        const BwJson *lim = bw_json_get(raw_args, "limit");
+        if (lim) {
+            int64_t lv = bw_json_i64(lim, -1);
+            if (lv < 1 || lv > 256) {
+                snprintf(err, err_cap, "Invalid tool argument: limit");
+                return 0;
+            }
+        }
+    }
+
+    const BwJson *url_v = bw_json_get(raw_args, "url");
+    if (url_v && url_v->type == BW_J_STR &&
+        !validate_mcp_url(url_v->u.str.s, url_v->u.str.len, "url", cfg->allow_unsafe_urls, err, err_cap)) {
+        return 0;
+    }
+    const BwJson *cdp_v = bw_json_get(raw_args, "cdpUrl");
+    if (cdp_v && cdp_v->type == BW_J_STR &&
+        !validate_mcp_url(cdp_v->u.str.s, cdp_v->u.str.len, "cdpUrl", cfg->allow_unsafe_urls, err, err_cap)) {
+        return 0;
+    }
+
+    char safe_shot_path[4096] = {0};
+    const BwJson *path_v = bw_json_get(raw_args, "path");
+    if (path_v && path_v->type == BW_J_STR) {
+        if (!validate_screenshot_path(path_v->u.str.s, path_v->u.str.len, cfg->output_dir,
+                                      safe_shot_path, sizeof(safe_shot_path), err, err_cap)) {
+            return 0;
+        }
+    }
+
+    const char *arg_sess = bw_json_str(bw_json_get(raw_args, "session"), "");
+    if (forced_session && forced_session[0] && arg_sess[0] && strcmp(arg_sess, forced_session) != 0) {
+        snprintf(err, err_cap, "Batch steps cannot switch sessions");
+        return 0;
+    }
+
+    BwBuf merged_src;
+    bw_buf_init(&merged_src, 512);
+    bw_buf_putc(&merged_src, '{');
+    int first = 1;
+    for (size_t k = 0; k < raw_args->u.obj.len; k++) {
+        const char *key = raw_args->u.obj.pairs[k].key;
+        if (strcmp(key, "path") == 0 && safe_shot_path[0]) continue;
+        // Always omit raw "session" keys here and emit a single validated session below
+        if (strcmp(key, "session") == 0) continue;
+        if (!first) bw_buf_putc(&merged_src, ',');
+        first = 0;
+        bw_buf_put_json_cstr(&merged_src, key);
+        bw_buf_putc(&merged_src, ':');
+        bw_json_serialize(raw_args->u.obj.pairs[k].val, &merged_src);
+    }
+    if (safe_shot_path[0]) {
+        if (!first) bw_buf_putc(&merged_src, ',');
+        first = 0;
+        bw_buf_puts(&merged_src, "\"path\":");
+        bw_buf_put_json_cstr(&merged_src, safe_shot_path);
+    }
+    const char *final_sess = arg_sess[0] ? arg_sess :
+        ((forced_session && forced_session[0]) ? forced_session : cfg->def_session);
+    if (final_sess && final_sess[0]) {
+        if (!first) bw_buf_putc(&merged_src, ',');
+        first = 0;
+        bw_buf_puts(&merged_src, "\"session\":");
+        bw_buf_put_json_cstr(&merged_src, final_sess);
+    }
+    if (!bw_json_has(raw_args, "timeout") && cfg->def_timeout >= 0) {
+        if (!first) bw_buf_putc(&merged_src, ',');
+        first = 0;
+        bw_buf_puts(&merged_src, "\"timeout\":");
+        bw_buf_put_i64(&merged_src, cfg->def_timeout);
+    }
+    if (strcmp(spec->method, "open") == 0) {
+        if (!bw_json_has(raw_args, "engine") && cfg->def_engine[0]) {
+            if (!first) bw_buf_putc(&merged_src, ',');
+            first = 0;
+            bw_buf_puts(&merged_src, "\"engine\":");
+            bw_buf_put_json_cstr(&merged_src, cfg->def_engine);
+        }
+        if (!bw_json_has(raw_args, "headless") && cfg->has_def_headless) {
+            if (!first) bw_buf_putc(&merged_src, ',');
+            first = 0;
+            bw_buf_puts(&merged_src, cfg->def_headless ? "\"headless\":true" : "\"headless\":false");
+        }
+        if (!bw_json_has(raw_args, "cdpUrl") && cfg->def_cdp_url[0]) {
+            if (!first) bw_buf_putc(&merged_src, ',');
+            first = 0;
+            bw_buf_puts(&merged_src, "\"cdpUrl\":");
+            bw_buf_put_json_cstr(&merged_src, cfg->def_cdp_url);
+        }
+    }
+    bw_buf_putc(&merged_src, '}');
+
+    *out_eff = bw_json_parse(merged_src.data, merged_src.len);
+    bw_buf_free(&merged_src);
+    if (!*out_eff) {
+        snprintf(err, err_cap, "Out of memory");
+        return 0;
+    }
+    return 1;
+}
+
+static int handle_mcp_batch(BwEngine *eng, const McpConfig *cfg, const BwJson *id,
+                            const BwJson *raw_args, BwBuf *out) {
+    if (!raw_args || raw_args->type != BW_J_OBJ) {
+        write_mcp_tool_err(out, id, "Tool arguments must be an object");
+        return 1;
+    }
+    if (obj_has_duplicate_keys(raw_args)) {
+        write_mcp_tool_err(out, id, "Duplicate tool argument keys are not allowed");
+        return 1;
+    }
+    for (size_t k = 0; k < raw_args->u.obj.len; k++) {
+        const char *key = raw_args->u.obj.pairs[k].key;
+        const BwJson *val = raw_args->u.obj.pairs[k].val;
+        if (strcmp(key, "steps") == 0) {
+            if (!val || val->type != BW_J_ARR || val->u.arr.len == 0 || val->u.arr.len > 64) {
+                write_mcp_tool_err(out, id, "Invalid tool argument: steps (must be array of 1..64 items)");
+                return 1;
+            }
+        } else if (strcmp(key, "stopOnError") == 0) {
+            if (!val || val->type != BW_J_BOOL) {
+                write_mcp_tool_err(out, id, "Invalid tool argument: stopOnError");
+                return 1;
+            }
+        } else if (strcmp(key, "session") == 0) {
+            if (!val || val->type != BW_J_STR || val->u.str.len > 256) {
+                write_mcp_tool_err(out, id, "Invalid tool argument: session");
+                return 1;
+            }
+        } else {
+            char em[256];
+            snprintf(em, sizeof(em), "Invalid tool argument: %s", key);
+            write_mcp_tool_err(out, id, em);
+            return 1;
+        }
+    }
+
+    const BwJson *steps = bw_json_get(raw_args, "steps");
+    if (!steps || steps->type != BW_J_ARR || steps->u.arr.len == 0) {
+        write_mcp_tool_err(out, id, "Missing required tool argument: steps");
+        return 1;
+    }
+    int stop_on_err = bw_json_bool(bw_json_get(raw_args, "stopOnError"), 1);
+    const char *batch_sess = bw_json_str(bw_json_get(raw_args, "session"), NULL);
+    if (!batch_sess || !batch_sess[0]) batch_sess = cfg->def_session[0] ? cfg->def_session : "default";
+
+    // Pre-validate EVERY step's schema, URL allowlist, and screenshot path BEFORE executing any step!
+    const ToolSpec *step_specs[64];
+    BwJson *step_params[64];
+    size_t nsteps = steps->u.arr.len;
+    memset(step_params, 0, sizeof(step_params));
+
+    char err[1024] = {0};
+    for (size_t i = 0; i < nsteps; i++) {
+        const BwJson *st = steps->u.arr.items[i];
+        if (!st || st->type != BW_J_OBJ) {
+            snprintf(err, sizeof(err), "Invalid batch step %zu: must be an object", i);
+            goto pre_err;
+        }
+        if (obj_has_duplicate_keys(st)) {
+            snprintf(err, sizeof(err), "Duplicate keys in batch step %zu", i);
+            goto pre_err;
+        }
+        for (size_t k = 0; k < st->u.obj.len; k++) {
+            const char *sk = st->u.obj.pairs[k].key;
+            if (strcmp(sk, "tool") != 0 && strcmp(sk, "arguments") != 0) {
+                snprintf(err, sizeof(err), "Invalid batch step %zu field: %s", i, sk);
+                goto pre_err;
+            }
+        }
+        const char *st_tool = bw_json_str(bw_json_get(st, "tool"), NULL);
+        if (!st_tool || !st_tool[0]) {
+            snprintf(err, sizeof(err), "Batch step %zu missing required field: tool", i);
+            goto pre_err;
+        }
+        if (strcmp(st_tool, "browser_batch") == 0) {
+            snprintf(err, sizeof(err), "Nested browser_batch is forbidden at step %zu", i);
+            goto pre_err;
+        }
+        const ToolSpec *sp = NULL;
+        for (int j = 0; TOOL_SPECS[j].mcp_name; j++) {
+            if (strcmp(TOOL_SPECS[j].mcp_name, st_tool) == 0) { sp = &TOOL_SPECS[j]; break; }
+        }
+        if (!sp) {
+            snprintf(err, sizeof(err), "Unknown tool at batch step %zu: %s", i, st_tool);
+            goto pre_err;
+        }
+        step_specs[i] = sp;
+        const BwJson *st_args = bw_json_get(st, "arguments");
+        BwJson *empty_a = NULL;
+        if (!st_args || st_args->type == BW_J_NULL) {
+            empty_a = bw_json_parse("{}", 2);
+            st_args = empty_a;
+        }
+        int vok = build_validated_mcp_params(sp, st_args, cfg, batch_sess, &step_params[i], err, sizeof(err));
+        if (empty_a) bw_json_free(empty_a);
+        if (!vok) goto pre_err;
+    }
+
+    // Execute validated steps sequentially on eng
+    BwBuf payload;
+    bw_buf_init(&payload, 2048);
+    BwBuf res_arr;
+    bw_buf_init(&res_arr, 2048);
+    bw_buf_putc(&res_arr, '[');
+
+    size_t completed = 0;
+    int all_ok = 1;
+    for (size_t i = 0; i < nsteps; i++) {
+        if (eng->cancel_cb && eng->cancel_cb(eng->cancel_ud, batch_sess)) {
+            all_ok = 0;
+            if (i > 0) bw_buf_putc(&res_arr, ',');
+            bw_buf_puts(&res_arr, "{\"index\":");
+            bw_buf_put_i64(&res_arr, (int64_t)i);
+            bw_buf_puts(&res_arr, ",\"tool\":");
+            bw_buf_put_json_cstr(&res_arr, step_specs[i]->mcp_name);
+            bw_buf_puts(&res_arr, ",\"ok\":false,\"error\":\"Operation cancelled\"}");
+            break;
+        }
+        BwBuf step_out;
+        bw_buf_init(&step_out, 1024);
+        int has_res = 0;
+        err[0] = '\0';
+        int sok = bw_engine_dispatch(eng, step_specs[i]->method, step_params[i],
+                                     &step_out, &has_res, err, sizeof(err));
+        if (i > 0) bw_buf_putc(&res_arr, ',');
+        bw_buf_puts(&res_arr, "{\"index\":");
+        bw_buf_put_i64(&res_arr, (int64_t)i);
+        bw_buf_puts(&res_arr, ",\"tool\":");
+        bw_buf_put_json_cstr(&res_arr, step_specs[i]->mcp_name);
+        bw_buf_puts(&res_arr, ",\"ok\":");
+        bw_buf_puts(&res_arr, sok ? "true" : "false");
+        if (sok) {
+            completed++;
+            bw_buf_puts(&res_arr, ",\"result\":");
+            if (has_res && step_out.len > 0) bw_buf_append(&res_arr, step_out.data, step_out.len);
+            else bw_buf_puts(&res_arr, "\"OK\"");
+        } else {
+            all_ok = 0;
+            bw_buf_puts(&res_arr, ",\"error\":");
+            bw_buf_put_json_cstr(&res_arr, err[0] ? err : "Tool execution failed");
+        }
+        bw_buf_putc(&res_arr, '}');
+        bw_buf_free(&step_out);
+        if (!sok && stop_on_err) break;
+    }
+    bw_buf_putc(&res_arr, ']');
+
+    for (size_t i = 0; i < nsteps; i++) {
+        if (step_params[i]) bw_json_free(step_params[i]);
+    }
+
+    bw_buf_puts(&payload, "{\"ok\":");
+    bw_buf_puts(&payload, all_ok ? "true" : "false");
+    bw_buf_puts(&payload, ",\"completed\":");
+    bw_buf_put_i64(&payload, (int64_t)completed);
+    bw_buf_puts(&payload, ",\"total\":");
+    bw_buf_put_i64(&payload, (int64_t)nsteps);
+    bw_buf_puts(&payload, ",\"results\":");
+    bw_buf_append(&payload, res_arr.data, res_arr.len);
+    bw_buf_putc(&payload, '}');
+    bw_buf_free(&res_arr);
+
+    bw_buf_puts(out, "{\"jsonrpc\":\"2.0\",\"id\":");
+    bw_json_serialize(id, out);
+    bw_buf_puts(out, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+    bw_buf_put_json_str(out, payload.data, payload.len);
+    bw_buf_puts(out, all_ok ? "}]}}" : "}],\"isError\":true}}");
+    bw_buf_free(&payload);
+    return 1;
+
+pre_err:
+    for (size_t i = 0; i < nsteps; i++) {
+        if (step_params[i]) bw_json_free(step_params[i]);
+    }
+    write_mcp_tool_err(out, id, err);
+    return 1;
+}
+
 static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson *req,
                               BwBuf *out, int *out_has_reply) {
     *out_has_reply = 1;
@@ -800,6 +1147,18 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
 
     // tools/call
     const char *tname = bw_json_str(bw_json_get(params, "name"), NULL);
+    if (tname && strcmp(tname, "browser_batch") == 0) {
+        const BwJson *raw_args = bw_json_get(params, "arguments");
+        BwJson *empty_args = NULL;
+        if (!raw_args || raw_args->type == BW_J_NULL) {
+            empty_args = bw_json_parse("{}", 2);
+            raw_args = empty_args;
+        }
+        int r = handle_mcp_batch(eng, cfg, id, raw_args, out);
+        if (empty_args) bw_json_free(empty_args);
+        return r;
+    }
+
     const ToolSpec *spec = NULL;
     if (tname) {
         for (int i = 0; TOOL_SPECS[i].mcp_name; i++) {
@@ -821,97 +1180,13 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
     }
 
     char err[1024] = {0};
-    if (!validate_tool_args(spec, raw_args, err, sizeof(err))) {
-        if (empty_args) bw_json_free(empty_args);
-        write_mcp_tool_err(out, id, err);
-        return 1;
-    }
-
-    const BwJson *url_v = bw_json_get(raw_args, "url");
-    if (url_v && url_v->type == BW_J_STR && !validate_mcp_url(url_v->u.str.s, url_v->u.str.len, "url", cfg->allow_unsafe_urls, err, sizeof(err))) {
-        if (empty_args) bw_json_free(empty_args);
-        write_mcp_tool_err(out, id, err);
-        return 1;
-    }
-    const BwJson *cdp_v = bw_json_get(raw_args, "cdpUrl");
-    if (cdp_v && cdp_v->type == BW_J_STR && !validate_mcp_url(cdp_v->u.str.s, cdp_v->u.str.len, "cdpUrl", cfg->allow_unsafe_urls, err, sizeof(err))) {
-        if (empty_args) bw_json_free(empty_args);
-        write_mcp_tool_err(out, id, err);
-        return 1;
-    }
-
-    char safe_shot_path[4096] = {0};
-    const BwJson *path_v = bw_json_get(raw_args, "path");
-    if (path_v && path_v->type == BW_J_STR) {
-        if (!validate_screenshot_path(path_v->u.str.s, path_v->u.str.len, cfg->output_dir,
-                                      safe_shot_path, sizeof(safe_shot_path), err, sizeof(err))) {
-            if (empty_args) bw_json_free(empty_args);
-            write_mcp_tool_err(out, id, err);
-            return 1;
-        }
-    }
-
-    // Build effective merged options JSON (defaults + validated args + safe_shot_path)
-    BwBuf merged_src;
-    bw_buf_init(&merged_src, 512);
-    bw_buf_putc(&merged_src, '{');
-    int first = 1;
-    for (size_t k = 0; k < raw_args->u.obj.len; k++) {
-        const char *key = raw_args->u.obj.pairs[k].key;
-        if (strcmp(key, "path") == 0 && safe_shot_path[0]) continue;
-        if (strcmp(key, "session") == 0) {
-            const BwJson *sv = raw_args->u.obj.pairs[k].val;
-            if (!sv || sv->type != BW_J_STR || sv->u.str.len == 0) continue;
-        }
-        if (!first) bw_buf_putc(&merged_src, ',');
-        first = 0;
-        bw_buf_put_json_cstr(&merged_src, key);
-        bw_buf_putc(&merged_src, ':');
-        bw_json_serialize(raw_args->u.obj.pairs[k].val, &merged_src);
-    }
-    if (safe_shot_path[0]) {
-        if (!first) bw_buf_putc(&merged_src, ',');
-        first = 0;
-        bw_buf_puts(&merged_src, "\"path\":");
-        bw_buf_put_json_cstr(&merged_src, safe_shot_path);
-    }
-    const char *arg_sess = bw_json_str(bw_json_get(raw_args, "session"), "");
-    if (!arg_sess[0] && cfg->def_session[0]) {
-        if (!first) bw_buf_putc(&merged_src, ',');
-        first = 0;
-        bw_buf_puts(&merged_src, "\"session\":");
-        bw_buf_put_json_cstr(&merged_src, cfg->def_session);
-    }
-    if (!bw_json_has(raw_args, "timeout") && cfg->def_timeout >= 0) {
-        if (!first) bw_buf_putc(&merged_src, ',');
-        first = 0;
-        bw_buf_puts(&merged_src, "\"timeout\":");
-        bw_buf_put_i64(&merged_src, cfg->def_timeout);
-    }
-    if (strcmp(spec->method, "open") == 0) {
-        if (!bw_json_has(raw_args, "engine") && cfg->def_engine[0]) {
-            if (!first) bw_buf_putc(&merged_src, ',');
-            first = 0;
-            bw_buf_puts(&merged_src, "\"engine\":");
-            bw_buf_put_json_cstr(&merged_src, cfg->def_engine);
-        }
-        if (!bw_json_has(raw_args, "headless") && cfg->has_def_headless) {
-            if (!first) bw_buf_putc(&merged_src, ',');
-            first = 0;
-            bw_buf_puts(&merged_src, cfg->def_headless ? "\"headless\":true" : "\"headless\":false");
-        }
-        if (!bw_json_has(raw_args, "cdpUrl") && cfg->def_cdp_url[0]) {
-            if (!first) bw_buf_putc(&merged_src, ',');
-            first = 0;
-            bw_buf_puts(&merged_src, "\"cdpUrl\":");
-            bw_buf_put_json_cstr(&merged_src, cfg->def_cdp_url);
-        }
-    }
-    bw_buf_putc(&merged_src, '}');
+    BwJson *eff_params = NULL;
+    int vok = build_validated_mcp_params(spec, raw_args, cfg, NULL, &eff_params, err, sizeof(err));
     if (empty_args) bw_json_free(empty_args);
-
-    BwJson *eff_params = bw_json_parse(merged_src.data, merged_src.len);
-    bw_buf_free(&merged_src);
+    if (!vok) {
+        write_mcp_tool_err(out, id, err);
+        return 1;
+    }
 
     BwBuf res_json;
     bw_buf_init(&res_json, 4096);
@@ -1014,6 +1289,7 @@ typedef struct McpRuntime {
     int             shutdown;
     McpSessionSlot *sessions[BW_MCP_MAX_SESSIONS];
     int             session_count;
+    BwWarmPool     *warm_pool;
 } McpRuntime;
 
 static void mcp_write_line_sync(McpRuntime *rt, const char *data, size_t len) {
@@ -1074,6 +1350,7 @@ static McpSessionSlot *mcp_get_or_create_slot_locked(McpRuntime *rt, const char 
     bw_engine_init(&slot->eng, NULL);
     slot->eng.cancel_cb = mcp_slot_cancel_check;
     slot->eng.cancel_ud = slot;
+    slot->eng.warm_pool = rt->warm_pool;
     rt->sessions[rt->session_count++] = slot;
     return slot;
 }
@@ -1383,7 +1660,7 @@ done:
 int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
                    const uint8_t *engine, size_t engine_len,
                    const uint8_t *cdp_url, size_t cdp_len,
-                   int32_t headed, int32_t timeout_ms) {
+                   int32_t headed, int32_t timeout_ms, int32_t warm) {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
@@ -1427,6 +1704,12 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
 #endif
     }
 
+    const char *env_warm = getenv("BLOODWRIGHT_WARM");
+    int enable_warm = (warm != 0) || (env_warm && strcmp(env_warm, "1") == 0);
+    if (enable_warm && !headed && !rt->cfg.def_cdp_url[0]) {
+        rt->warm_pool = bw_warm_pool_create(NULL, rt->cfg.def_engine[0] ? rt->cfg.def_engine : "auto");
+    }
+
 #ifdef _WIN32
     HANDLE workers[BW_MCP_WORKERS] = {0};
     for (int i = 0; i < BW_MCP_WORKERS; i++) {
@@ -1448,6 +1731,7 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
 #else
         for (int i = 0; i < workers_started; i++) pthread_join(workers[i], NULL);
 #endif
+        if (rt->warm_pool) { bw_warm_pool_destroy(rt->warm_pool); rt->warm_pool = NULL; }
         bw_mu_destroy(&rt->mu); bw_mu_destroy(&rt->out_mu); bw_cv_destroy(&rt->cv);
         free(rt);
         return 1;
@@ -1527,6 +1811,10 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
     for (int i = 0; i < rt->session_count; i++) {
         bw_engine_close_all(&rt->sessions[i]->eng);
         free(rt->sessions[i]);
+    }
+    if (rt->warm_pool) {
+        bw_warm_pool_destroy(rt->warm_pool);
+        rt->warm_pool = NULL;
     }
     bw_mu_destroy(&rt->mu);
     bw_mu_destroy(&rt->out_mu);
@@ -1797,7 +2085,17 @@ static int acquire_daemon_claim(const char *dir, const char *pid_file, int my_pi
     return ok;
 }
 
-int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_timeout_ms) {
+static void daemon_sock_cloexec(bw_sock_t s) {
+    if (s == BW_BAD_SOCK) return;
+#ifdef _WIN32
+    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+#else
+    int fl = fcntl(s, F_GETFD);
+    if (fl >= 0) fcntl(s, F_SETFD, fl | FD_CLOEXEC);
+#endif
+}
+
+int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_timeout_ms, int32_t warm) {
     signal(SIGINT, on_term_signal);
     signal(SIGTERM, on_term_signal);
 
@@ -1858,6 +2156,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) { DeleteFileA(pid_file); return 1; }
     srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (srv == BW_BAD_SOCK) { DeleteFileA(pid_file); return 1; }
+    daemon_sock_cloexec(srv);
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -1923,6 +2222,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     }
     srv = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0) { unlink(pid_file); return 1; }
+    daemon_sock_cloexec(srv);
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 64) != 0) {
@@ -1935,6 +2235,10 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
 
     BwEngine eng;
     bw_engine_init(&eng, profile_dir);
+    const char *env_warm = getenv("BLOODWRIGHT_WARM");
+    if (warm != 0 || (env_warm && strcmp(env_warm, "1") == 0)) {
+        eng.warm_pool = bw_warm_pool_create(profile_dir, "auto");
+    }
 
     DaemonClient clients[BW_MAX_DAEMON_CLIENTS];
     memset(clients, 0, sizeof(clients));
@@ -1991,6 +2295,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         if (srv_ready) {
             bw_sock_t cli = accept(srv, NULL, NULL);
             if (cli != BW_BAD_SOCK) {
+                daemon_sock_cloexec(cli);
                 last_activity = bw_now_ms();
 #ifdef _WIN32
                 int one = 1;
@@ -2087,6 +2392,10 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
                     bw_buf_puts(&resp, "}}\n");
                 } else if (strcmp(method, "daemonStop") == 0) {
                     bw_engine_close_all(&eng);
+                    if (eng.warm_pool) {
+                        bw_warm_pool_destroy(eng.warm_pool);
+                        eng.warm_pool = NULL;
+                    }
                     bw_buf_puts(&resp, "{\"id\":");
                     bw_json_serialize(id, &resp);
                     bw_buf_puts(&resp, ",\"result\":{\"running\":false}}\n");
@@ -2157,6 +2466,10 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         }
     }
     bw_engine_close_all(&eng);
+    if (eng.warm_pool) {
+        bw_warm_pool_destroy(eng.warm_pool);
+        eng.warm_pool = NULL;
+    }
 #ifdef _WIN32
     closesocket(srv);
     DeleteFileA(meta_file);

@@ -7,7 +7,7 @@ import { join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MessageChannel } from 'node:worker_threads';
 import { launchDirect } from './direct.js';
-import { operationTimeout } from './launcher.js';
+import { discoverBrowser, launchBrowser, operationTimeout } from './launcher.js';
 import { Page } from './runner-page.js';
 
 export { expect, Locator, Page } from './runner-page.js';
@@ -355,10 +355,50 @@ async function withSignalCleanup(run, worker = false) {
 
 const closeErrorText = error => error?.message ?? String(error);
 
+function requestSharedBrowser(signal) {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    function cleanup() {
+      process.off('message', onMessage);
+      process.off('disconnect', onDisconnect);
+      signal?.removeEventListener('abort', onAbort);
+    }
+    function onAbort() {
+      cleanup();
+      reject(signal.reason);
+    }
+    function onDisconnect() {
+      cleanup();
+      reject(new Error('Parent IPC channel disconnected while acquiring shared browser'));
+    }
+    function onMessage(message) {
+      if (message?.type === 'browserReady') {
+        cleanup();
+        resolve({ endpoint: message.endpoint, pid: message.pid, fallback: false });
+      } else if (message?.type === 'browserFallback') {
+        cleanup();
+        resolve({ fallback: true });
+      } else if (message?.type === 'browserError') {
+        cleanup();
+        reject(new Error(message.error || 'Failed to acquire shared browser'));
+      }
+    }
+    process.on('message', onMessage);
+    process.once('disconnect', onDisconnect);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    process.send({ type: 'acquireBrowser' }, error => {
+      if (error) {
+        cleanup();
+        reject(error);
+      }
+    });
+  });
+}
+
 async function execute(cases, options, workerIndex, shutdown) {
   const results = [];
   if (!cases.length) return { results };
-  const { timeout, ...launchOptions } = options;
+  const { timeout, sharedBrowser, ...launchOptions } = options;
   let browser;
   let closeError;
   const closeBrowser = async () => {
@@ -390,9 +430,16 @@ async function execute(cases, options, workerIndex, shutdown) {
       // Keep the existing test deadline for user code, not lazy browser/page startup.
       return opening ??= runtime.getStore().withoutDeadline(() => runtime.exit(async () => {
         shutdown.signal.throwIfAborted();
-        client = await (browser ??= launchDirect(
-          { ...launchOptions, timeout: timeout && Math.max(timeout, 30_000) }, shutdown.signal,
-        ));
+        client = await (browser ??= (async () => {
+          const launchTimeout = timeout && Math.max(timeout, 30_000);
+          if (sharedBrowser && process.send) {
+            const acquired = await requestSharedBrowser(shutdown.signal);
+            if (!acquired.fallback) {
+              return launchDirect({ cdpUrl: acquired.endpoint, sharedPid: acquired.pid, timeout: launchTimeout }, shutdown.signal);
+            }
+          }
+          return launchDirect({ ...launchOptions, timeout: launchTimeout }, shutdown.signal);
+        })());
         const context = await client.send('Target.createBrowserContext', { disposeOnDetach: true });
         contextId = context.browserContextId;
         const pageOptions = Object.assign({ timeout }, ...entry.groups.map(group => group.options));
@@ -585,7 +632,7 @@ async function workerExitedWithin(child, timeout) {
   }
 }
 
-function worker(files, knownFiles, ids, options, workerIndex, shutdown) {
+function worker(files, knownFiles, ids, options, workerIndex, shutdown, onAcquireBrowser) {
   return new Promise((resolve, reject) => {
     const child = fork(fileURLToPath(import.meta.url), [workerFlag], { execArgv: [] });
     shutdown.cleanups.push(async signal => {
@@ -595,7 +642,22 @@ function worker(files, knownFiles, ids, options, workerIndex, shutdown) {
       if (!await workerExitedWithin(child, 500)) throw new Error('Test worker did not exit: ' + child.pid);
     });
     let reply;
-    child.once('message', message => { reply = message; });
+    child.on('message', message => {
+      if (message?.type === 'acquireBrowser' && onAcquireBrowser) {
+        Promise.resolve().then(() => onAcquireBrowser()).then(
+          result => {
+            if (!child.connected) return;
+            if (result?.fallback) child.send({ type: 'browserFallback' }, () => {});
+            else child.send({ type: 'browserReady', endpoint: result.endpoint, pid: result.pid }, () => {});
+          },
+          error => {
+            if (child.connected) child.send({ type: 'browserError', error: closeErrorText(error) }, () => {});
+          },
+        );
+        return;
+      }
+      reply = message;
+    });
     child.once('error', reject);
     child.once('exit', (code, signal) => {
       if (reply?.error) reject(new Error(reply.error));
@@ -664,17 +726,47 @@ async function run(paths, workers, timeout, options, shutdown) {
   if (!cases.length) throw new Error('No tests found');
   const focused = cases.some(entry => entry.focused && !entry.skipped);
   const active = cases.filter(entry => !entry.skipped && (!focused || entry.focused));
-  const execution = { ...options, timeout: operationTimeout(timeout) };
+  const { isolateBrowsers = false, ...launchOptions } = options;
+  const execution = { ...launchOptions, timeout: operationTimeout(timeout) };
   let reports = [];
+  let sharedCloseError;
   if (workers === 1) reports = [await execute(active, execution, 0, shutdown)];
   else if (active.length) {
     const slices = assignments(active, workers, files.length === 1);
-    const batches = await Promise.allSettled(slices.map((entries, index) => worker(
-      [...new Set(entries.map(entry => entry.file))], files, entries.map(entry => entry.id), execution, index, shutdown,
-    )));
-    const error = batches.find(batch => batch.status === 'rejected');
-    if (error) throw error.reason;
-    reports = batches.map(batch => batch.value);
+    const shareBrowser = slices.length > 1 && !execution.cdpUrl && !isolateBrowsers &&
+      execution.transport !== 'pipe' && execution.engine !== 'blood' &&
+      !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(execution.executablePath ?? '');
+    let sharedBrowserPromise;
+    let sharedClosePromise;
+    const closeSharedBrowser = () => (sharedClosePromise ??= (async () => {
+      const launched = await sharedBrowserPromise?.catch(() => undefined);
+      if (launched && !launched.fallback) await launched.close();
+    })());
+    if (shareBrowser) shutdown.cleanups.push(closeSharedBrowser);
+    const acquireShared = shareBrowser ? () => (sharedBrowserPromise ??= (async () => {
+      const discovered = await discoverBrowser(execution);
+      if (discovered.engine === 'blood') return { fallback: true };
+      return launchBrowser(
+        { ...execution, executablePath: discovered.executablePath, engine: discovered.engine,
+          timeout: execution.timeout && Math.max(execution.timeout, 30_000) },
+        shutdown.signal,
+      );
+    })()) : undefined;
+    const workerExec = shareBrowser ? { ...execution, sharedBrowser: true } : execution;
+    try {
+      const batches = await Promise.allSettled(slices.map((entries, index) => worker(
+        [...new Set(entries.map(entry => entry.file))], files, entries.map(entry => entry.id),
+        workerExec, index, shutdown, acquireShared,
+      )));
+      const error = batches.find(batch => batch.status === 'rejected');
+      if (error) throw error.reason;
+      reports = batches.map(batch => batch.value);
+    } finally {
+      if (shareBrowser) {
+        try { await closeSharedBrowser(); }
+        catch (error) { sharedCloseError = closeErrorText(error); }
+      }
+    }
   }
   shutdown.signal.throwIfAborted();
   const results = reports.flatMap(report => report.results);
@@ -687,6 +779,7 @@ async function run(paths, workers, timeout, options, shutdown) {
   console.log(passed + ' passed, ' + failed + ' failed, ' + skipped + ' skipped');
   const closeErrors = reports.filter(report => report.closeError !== undefined)
     .map(report => report.closeError.replace(/\s*\n\s*/g, ' '));
+  if (sharedCloseError !== undefined) closeErrors.push(sharedCloseError.replace(/\s*\n\s*/g, ' '));
   if (closeErrors.length) throw new Error('Browser teardown failed: ' + closeErrors.join('; '));
   return { passed, failed, skipped };
 }
