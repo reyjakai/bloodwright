@@ -3,7 +3,7 @@ import { expect, test } from 'bloodwright-core/test';
 import { ensureDaemon, getDaemonStatus, sendDaemonRequest, startDaemonServer, stopDaemon } from 'bloodwright-core/daemon';
 import { connectDirect, launchDirect } from 'bloodwright-core/direct';
 import { createMcpServer, startMcpServer, type McpOptions } from 'bloodwright-core/mcp';
-import { expect as fastExpect, runTests, test as fastTest, type Page } from 'bloodwright-core/runner';
+import { expect as fastExpect, runTests, test as fastTest, type Page, type TestInfo } from 'bloodwright-core/runner';
 import { SessionManager, type SessionSnapshot } from 'bloodwright-core/session';
 import { diffSnapshots, formatAriaTree, parseRef } from 'bloodwright-core/snapshot';
 
@@ -66,6 +66,19 @@ fastTest.describe('lightweight runner types', () => {
 });
 
 test.use({ bloodwright: { engine: 'chromium', lowMemory: false }, channel: 'chrome' });
+
+const extended = fastTest.extend<{ cart: number[] }, { worker: number }>({
+  worker: [async ({}, use, info) => { await use(info.workerIndex); }, { scope: 'worker' }],
+  cart: async ({ worker }, use) => { await use([worker]); },
+});
+extended.afterAll(({ worker }, info: TestInfo) => {
+  fastExpect(worker).toBe(info.parallelIndex);
+});
+extended('extended types', ({ cart }, info) => {
+  fastExpect(cart[0]).toBe(info.workerIndex);
+  fastExpect(info.titlePath.at(-1)).toBe(info.title);
+});
+
 test('types', async ({ page, browser }) => {
   await expect(page.getByRole('button')).toBeVisible();
   await browser.close();

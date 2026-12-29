@@ -90,25 +90,45 @@ export function expect(actual: Locator): LocatorAssertions;
 export function expect(actual: Page): PageAssertions;
 export function expect(actual: unknown): Assertions;
 
-type Body<Fixtures> = (fixtures: Fixtures) => unknown;
-type TestBody = Body<{ page: Page }>;
-type TestDefinition = (title: string, body: TestBody) => void;
+export interface TestInfo {
+  workerIndex: number;
+  parallelIndex: number;
+  title: string;
+  titlePath: string[];
+  file: string;
+  retry: number;
+  timeout: number;
+}
+
+type Body<Fixtures> = (fixtures: Fixtures, testInfo: TestInfo) => unknown;
+type TestDefinition<Fixtures> = (title: string, body: Body<Fixtures>) => void;
 type Describe = (title: string, body: () => void) => void;
 interface Hook<Fixtures> {
   (body: Body<Fixtures>): void;
   (title: string, body: Body<Fixtures>): void;
 }
 
-export const test: TestDefinition & {
-  describe: Describe & { skip: Describe; only: Describe };
-  skip: TestDefinition & ((condition?: boolean, description?: string) => void);
-  only: TestDefinition;
-  use(options: { viewport?: { width: number; height: number } | null; baseURL?: string }): void;
-  beforeEach: Hook<{ page: Page }>;
-  afterEach: Hook<{ page: Page }>;
-  beforeAll: Hook<Record<string, never>>;
-  afterAll: Hook<Record<string, never>>;
+type Setup<Value, Deps> = (deps: Deps, use: (value: Value) => Promise<void>, testInfo: TestInfo) => unknown;
+type FixtureDefinitions<Test, Worker, TestDeps, WorkerDeps> = {
+  [Key in keyof Test]: Setup<Test[Key], TestDeps> | [Setup<Test[Key], TestDeps>, { scope?: 'test'; auto?: boolean }];
+} & {
+  [Key in keyof Worker]: [Setup<Worker[Key], WorkerDeps>, { scope: 'worker'; auto?: boolean }];
 };
+
+type TestType<Test, Worker> = TestDefinition<Test & Worker> & {
+  describe: Describe & { skip: Describe; only: Describe };
+  skip: TestDefinition<Test & Worker> & ((condition?: boolean, description?: string) => void);
+  only: TestDefinition<Test & Worker>;
+  use(options: { viewport?: { width: number; height: number } | null; baseURL?: string }): void;
+  beforeEach: Hook<Test & Worker>;
+  afterEach: Hook<Test & Worker>;
+  beforeAll: Hook<Test & Worker>;
+  afterAll: Hook<Test & Worker>;
+  extend<ExtraTest = {}, ExtraWorker = {}>(
+    fixtures: FixtureDefinitions<ExtraTest, ExtraWorker, Test & Worker & ExtraTest & ExtraWorker, Worker & ExtraWorker>
+  ): TestType<Test & ExtraTest, Worker & ExtraWorker>;
+};
+export const test: TestType<{ page: Page }, {}>;
 export default test;
 /** Runs specs once per process. Start a new process for another run. */
 export function runTests(paths?: string[], options?: LaunchOptions & { workers?: number }): Promise<{

@@ -232,6 +232,247 @@ test('runner rejects duplicate titles in the same suite before starting Chrome',
   await assert.rejects(run(path), error => error.code === 1 && /Duplicate test title: .*duplicate/.test(error.stderr));
 });
 
+test('browser-free tests and hooks do not launch Chrome', async (t) => {
+  const { path } = await spec(t, `
+    import { test, expect } from '@playwright/test';
+    test.beforeEach(({}, info) => expect(info.title).toBe('browser-free'));
+    test('browser-free', () => expect(2 + 2).toBe(4));
+  `);
+  const { stdout } = await run(path, '--executable-path', '/missing-browser');
+  assert.equal(stdout.trim(), '1 passed, 0 failed, 0 skipped');
+});
+
+test('extended fixtures resolve by scope and dependency and tear down after hooks', async (t) => {
+  const { path } = await spec(t, `
+    import { test as base, expect } from '@playwright/test';
+    import { fileURLToPath } from 'node:url';
+    const trace: string[] = [];
+    const worker = base.extend({
+      shared: [async ({}, use, info) => {
+        expect(info.title).toBe('first');
+        trace.push('shared+');
+        await use([]);
+        trace.push('shared-');
+        expect(trace).toEqual([
+          'shared+', 'ledger+', 'beforeAll', 'cart+first', 'auto+', 'beforeEach', 'first',
+          'afterEach', 'auto-', 'cart-first', 'cart+second', 'auto+', 'beforeEach', 'second',
+          'afterEach', 'auto-', 'cart-second', 'afterAll', 'ledger-', 'shared-',
+        ]);
+      }, { scope: 'worker' }],
+    });
+    const test = worker.extend({
+      automatic: [async ({ cart }, use) => {
+        trace.push('auto+');
+        await use(cart);
+        trace.push('auto-');
+      }, { auto: true }],
+      cart: async ({ ledger }, use, info) => {
+        trace.push('cart+' + info.title);
+        await use({ ledger });
+        trace.push('cart-' + info.title);
+      },
+      ledger: [async ({ shared }, use) => {
+        trace.push('ledger+');
+        await use(shared);
+        trace.push('ledger-');
+      }, { scope: 'worker' }],
+    });
+    test.describe.only('cart', () => {
+      test.beforeAll(({ ledger }, info) => {
+        expect(info.title).toBe('first');
+        expect(ledger).toEqual([]);
+        trace.push('beforeAll');
+      });
+      test.beforeEach('setup', ({ cart: basket }) => {
+        expect(Array.isArray(basket.ledger)).toBeTruthy();
+        trace.push('beforeEach');
+      });
+      test.afterEach(({ cart }, info) => {
+        expect(cart.ledger.at(-1)).toBe(info.title);
+        trace.push('afterEach');
+      });
+      test.afterAll(({ shared }, info) => {
+        expect(info.title).toBe('second');
+        expect(shared).toEqual(['first', 'second']);
+        trace.push('afterAll');
+      });
+      for (const title of ['first', 'second']) test(title, ({ cart }, info) => {
+        expect(info).toEqual({
+          title, titlePath: [info.titlePath[0], 'cart', title], file: fileURLToPath(import.meta.url),
+          workerIndex: 0, parallelIndex: 0, retry: 0, timeout: 1500,
+        });
+        expect(info.titlePath[0]).toMatch(/feature\.spec\.ts$/);
+        cart.ledger.push(title);
+        trace.push(title);
+      });
+    });
+    test.skip('skipped', () => { throw new Error('skipped test ran'); });
+  `);
+  const { stdout } = await run(path, '--executable-path', '/missing-browser', '--timeout', '1500');
+  assert.equal(stdout.trim(), '2 passed, 0 failed, 1 skipped');
+});
+
+test('fixture cycles, missing use and teardown errors fail without stopping subsequent tests', async (t) => {
+  const { path } = await spec(t, `
+    import { test as base } from '@playwright/test';
+    const test = base.extend({
+      left: async ({ right }, use) => { await use(right); },
+      right: async ({ left }, use) => { await use(left); },
+      empty: async () => {},
+      cleanup: async ({}, use) => {
+        await use(1);
+        throw new Error('cleanup failed');
+      },
+    });
+    test('cycle', ({ left }) => {});
+    test('empty', ({ empty }) => {});
+    test('cleanup', ({ cleanup }) => {});
+    test('still runs', () => {});
+  `);
+  await assert.rejects(run(path, '--executable-path', '/missing-browser'), error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /Fixture dependency cycle: left -> right -> left/);
+    assert.match(error.stderr, /Fixture empty did not call use\(\)/);
+    assert.match(error.stderr, /cleanup failed/);
+    assert.equal(error.stdout.trim(), '1 passed, 3 failed, 0 skipped');
+    return true;
+  });
+});
+
+test('multiple workers balance whole files and import only their assignments', async (t) => {
+  const source = (file, count) => `
+    import { test, expect } from '@playwright/test';
+    const file = ${JSON.stringify(file)};
+    const report = (event, index) => console.log(event + ':' + file + ':' + index);
+    if (process.send) report('import', process.pid);
+    test.beforeAll(({}, info) => report('before', info.workerIndex));
+    test.afterAll(({}, info) => report('after', info.workerIndex));
+    for (let i = 0; i < ${count}; i++) test('test ' + i, ({}, info) => {
+      expect(process.send).toBeTruthy();
+      expect(info.workerIndex).toBe(info.parallelIndex);
+      report('test', info.workerIndex);
+    });
+  `;
+  const { root } = await spec(t, source('a', 3), 'a.spec.ts');
+  await writeFile(join(root, 'b.spec.ts'), source('b', 2));
+  await writeFile(join(root, 'c.spec.ts'), source('c', 1));
+  const { stdout } = await run(root, '--workers', '2', '--executable-path', '/missing-browser');
+  const imports = [...stdout.matchAll(/^import:([abc]):(\d+)$/gm)].map(match => [match[1], match[2]]).sort();
+  assert.deepEqual(imports.map(([name]) => name), ['a', 'b', 'c']);
+  assert.notEqual(imports[0][1], imports[1][1]);
+  assert.equal(imports[1][1], imports[2][1]);
+  const counts = [0, 0];
+  for (const file of ['a', 'b', 'c']) {
+    const lines = stdout.split('\n').filter(line => line.split(':')[1] === file && !line.startsWith('import:'));
+    const index = Number(lines[0].split(':')[2]);
+    assert.equal(lines[0], 'before:' + file + ':' + index);
+    assert.equal(lines.at(-1), 'after:' + file + ':' + index);
+    assert(lines.slice(1, -1).every(line => line === 'test:' + file + ':' + index));
+    counts[index] += lines.length - 2;
+  }
+  assert.deepEqual(counts, [3, 3]);
+  assert.match(stdout, /6 passed, 0 failed, 0 skipped/);
+});
+
+test('named fixture parameters still receive a page', live, async (t) => {
+  const { path } = await spec(t, `
+    import { test, expect } from '@playwright/test';
+    test.beforeEach(async fixtures => { await fixtures.page.setContent('<title>named page</title>'); });
+    test('named', async (fixtures, info) => {
+      expect(info.title).toBe('named');
+      await expect(fixtures.page).toHaveTitle('named page');
+    });
+  `);
+  const { stdout } = await run(path, '--executable-path', executablePath);
+  assert.equal(stdout.trim(), '1 passed, 0 failed, 0 skipped');
+});
+
+test('specs imported across worker assignments retain their own registration roots', async (t) => {
+  const { root } = await spec(t, `
+    import { test, expect } from '@playwright/test';
+    import { value } from './b.spec.ts';
+    test.describe('group', () => {
+      test('same title', ({}, info) => {
+        expect(info.file).toMatch(/a[.]spec[.]ts$/);
+        expect(value).toBe(42);
+        console.log('a:' + info.workerIndex);
+      });
+    });
+  `, 'a.spec.ts');
+  await writeFile(join(root, 'b.spec.ts'), `
+    import { test, expect } from '@playwright/test';
+    export const value = 42;
+    test.describe('group', () => {
+      test.beforeAll(({}, info) => expect(info.file).toMatch(/b[.]spec[.]ts$/));
+      test('same title', ({}, info) => {
+        expect(info.file).toMatch(/b[.]spec[.]ts$/);
+        console.log('b:' + info.workerIndex);
+      });
+    });
+  `);
+  const { stdout } = await run(root, '--workers', '2', '--executable-path', '/missing-browser');
+  assert.deepEqual(stdout.trim().split('\n').sort(), ['2 passed, 0 failed, 0 skipped', 'a:0', 'b:1']);
+});
+
+test('registration helpers from other specs inherit the calling describe hooks', async (t) => {
+  const { root } = await spec(t, `
+    import { test } from '@playwright/test';
+    import { register } from './b.spec.ts';
+    test.describe('caller', () => {
+      test.beforeEach(() => { process.env.BLOODWRIGHT_HELPER_HOOK_RAN = 'yes'; });
+      register();
+    });
+  `, 'a.spec.ts');
+  await writeFile(join(root, 'b.spec.ts'), `
+    import { test, expect } from '@playwright/test';
+    export function register() {
+      test('registered', ({}, info) => {
+        expect(info.titlePath.slice(-2)).toEqual(['caller', 'registered']);
+        expect(info.file).toMatch(/a[.]spec[.]ts$/);
+        expect(process.env.BLOODWRIGHT_HELPER_HOOK_RAN).toBe('yes');
+      });
+    }
+    test('own test', () => {});
+  `);
+  const { stdout } = await run(root, '--workers', '2', '--executable-path', '/missing-browser');
+  assert.equal(stdout.trim(), '2 passed, 0 failed, 0 skipped');
+});
+
+test('automatic worker fixtures start before beforeAll, unlike automatic test fixtures', async (t) => {
+  const { path } = await spec(t, `
+    import { test as base, expect } from '@playwright/test';
+    const events = [];
+    const test = base.extend({
+      worker: [async ({}, use) => { events.push('worker'); await use(); }, { scope: 'worker', auto: true }],
+      attempt: [async ({}, use) => { events.push('attempt'); await use(); }, { auto: true }],
+    });
+    test.beforeAll(() => expect(events).toEqual(['worker']));
+    test('first', () => expect(events).toEqual(['worker', 'attempt']));
+    test('second', () => expect(events).toEqual(['worker', 'attempt', 'attempt']));
+  `);
+  const { stdout } = await run(path, '--executable-path', '/missing-browser');
+  assert.equal(stdout.trim(), '2 passed, 0 failed, 0 skipped');
+});
+
+test('fixture overrides resolve their inherited version and cache it at worker scope', async (t) => {
+  const { path } = await spec(t, `
+    import { test as base, expect } from '@playwright/test';
+    let setups = 0;
+    const parent = base.extend({
+      value: [async ({}, use) => { setups++; await use('base'); }, { scope: 'worker' }],
+    });
+    const child = parent.extend({ value: async ({ value }, use) => { await use(value + '+child'); } });
+    const test = child.extend({ value: async ({ value }, use) => { await use(value + '+test'); } });
+    for (const title of ['first', 'second']) test(title, ({ value }) => {
+      expect(value).toBe('base+child+test');
+      expect(setups).toBe(1);
+    });
+    parent('parent', ({ value }) => expect(value).toBe('base'));
+  `);
+  const { stdout } = await run(path, '--executable-path', '/missing-browser');
+  assert.equal(stdout.trim(), '3 passed, 0 failed, 0 skipped');
+});
+
 test('timed-out in-process tests and workers release live timers and stop polling', live, async (t) => {
   const { path } = await spec(t, `
     import { setInterval } from 'node:timers';
