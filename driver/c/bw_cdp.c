@@ -2,6 +2,12 @@
 // Windows: Win32 Job Object + stderr DevTools URL + Winsock2 TCP_NODELAY RFC 6455 WebSocket
 // Linux:   POSIX process group + PR_SET_PDEATHSIG + --remote-debugging-pipe (fd 3/4) + WS fallback
 
+#ifndef _WIN32
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+
 #include "bw_cdp.h"
 
 #include <ctype.h>
@@ -40,13 +46,30 @@ extern char **environ;
 // Timing, Random, Filesystem Helpers
 // ============================================================================
 
+#ifdef _WIN32
+static INIT_ONCE g_qpc_once = INIT_ONCE_STATIC_INIT;
+static LARGE_INTEGER g_qpc_freq = {0};
+static BOOL CALLBACK init_qpc_freq(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    QueryPerformanceFrequency(&g_qpc_freq);
+    return TRUE;
+}
+
+static INIT_ONCE g_launch_cs_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_win_launch_cs;
+static BOOL CALLBACK init_launch_cs(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_win_launch_cs);
+    return TRUE;
+}
+#endif
+
 double bw_now_ms(void) {
 #ifdef _WIN32
-    static LARGE_INTEGER freq = {0};
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    InitOnceExecuteOnce(&g_qpc_once, init_qpc_freq, NULL, NULL);
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+    return (double)now.QuadPart * 1000.0 / (double)g_qpc_freq.QuadPart;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -115,7 +138,7 @@ void bw_random_hex(char *out, size_t n_bytes) {
 }
 
 void bw_mkdir_p(const char *path) {
-    char tmp[1024];
+    char tmp[4096];
     size_t len = strlen(path);
     if (len == 0 || len >= sizeof(tmp)) return;
     memcpy(tmp, path, len + 1);
@@ -144,14 +167,14 @@ void bw_mkdir_p(const char *path) {
 void bw_rmdir_rf(const char *path) {
     if (!path || !path[0]) return;
 #ifdef _WIN32
-    char pattern[1050];
+    char pattern[4200];
     snprintf(pattern, sizeof(pattern), "%s\\*", path);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pattern, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-            char sub[1050];
+            char sub[4200];
             snprintf(sub, sizeof(sub), "%s\\%s", path, fd.cFileName);
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 bw_rmdir_rf(sub);
@@ -401,13 +424,19 @@ int bw_discover_browser(const char *engine, const char *exec_override,
 // Socket & RFC 6455 WebSocket Client
 // ============================================================================
 
+#ifdef _WIN32
+static INIT_ONCE g_wsa_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK init_wsa_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wd;
+    WSAStartup(MAKEWORD(2, 2), &wd);
+    return TRUE;
+}
+#endif
+
 static void wsa_ensure(void) {
 #ifdef _WIN32
-    static int inited = 0;
-    if (!inited) {
-        WSADATA wd;
-        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) inited = 1;
-    }
+    InitOnceExecuteOnce(&g_wsa_once, init_wsa_cb, NULL, NULL);
 #endif
 }
 
@@ -734,6 +763,41 @@ static int resolve_http_cdp_url(const char *http_url, char *out_ws, size_t out_c
     return ok;
 }
 
+static int verify_ws_upgrade_headers(const char *hdr, size_t hdr_len, const char *expected_accept) {
+    if (hdr_len < 12 || strncmp(hdr, "HTTP/1.1 101", 12) != 0) return 0;
+    const char *p = strstr(hdr, "\r\n");
+    if (!p || (size_t)(p - hdr) >= hdr_len) return 0;
+    p += 2;
+    const char *end = hdr + hdr_len;
+    int got_accept = 0, got_upgrade = 0, got_conn = 0;
+    size_t exp_len = strlen(expected_accept);
+    while (p < end) {
+        const char *nl = strstr(p, "\r\n");
+        const char *lend = (nl && nl <= end) ? nl : end;
+        if (lend == p) break;
+        const char *colon = (const char *)memchr(p, ':', (size_t)(lend - p));
+        if (colon) {
+            size_t nlen = (size_t)(colon - p);
+            const char *v = colon + 1;
+            while (v < lend && (*v == ' ' || *v == '\t')) v++;
+            const char *vend = lend;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            size_t vlen = (size_t)(vend - v);
+            if (nlen == 20 && str_contains_ci(p, nlen, "sec-websocket-accept")) {
+                // Base64 is strictly CASE-SENSITIVE per RFC 6455 §4.1!
+                if (vlen == exp_len && memcmp(v, expected_accept, exp_len) == 0) got_accept = 1;
+            } else if (nlen == 7 && str_contains_ci(p, nlen, "upgrade")) {
+                if (str_contains_ci(v, vlen, "websocket")) got_upgrade = 1;
+            } else if (nlen == 10 && str_contains_ci(p, nlen, "connection")) {
+                if (str_contains_ci(v, vlen, "upgrade")) got_conn = 1;
+            }
+        }
+        if (!nl || nl >= end) break;
+        p = nl + 2;
+    }
+    return got_accept && got_upgrade && got_conn;
+}
+
 static int ws_connect_url(BwCdp *c, const char *ws_url, int timeout_ms, char *err_buf, size_t err_cap) {
     char scheme[16], host[256], path[8192];
     int port = 0;
@@ -799,8 +863,7 @@ static int ws_connect_url(BwCdp *c, const char *ws_url, int timeout_ms, char *er
         end = strstr(hdr.data, "\r\n\r\n");
         if (hdr.len > 16384) break;
     }
-    if (!end || hdr.len < 12 || strncmp(hdr.data, "HTTP/1.1 101", 12) != 0 ||
-        !str_contains_ci(hdr.data, (size_t)(end - hdr.data), expected_accept)) {
+    if (!end || !verify_ws_upgrade_headers(hdr.data, (size_t)(end - hdr.data), expected_accept)) {
         bw_buf_free(&hdr);
         sock_close(s);
         snprintf(err_buf, err_cap, "CDP WebSocket upgrade failed");
@@ -868,9 +931,13 @@ static void handle_cdp_json_msg(BwCdp *c, const char *msg, size_t len) {
     if (!j) return;
     const BwJson *idv = bw_json_get(j, "id");
     if (idv && idv->type == BW_J_NUM) {
-        int64_t id = (int64_t)idv->u.n;
+        int64_t id = bw_json_i64(idv, -1);
         for (size_t i = 0; i < c->pending_len; i++) {
             if (c->pending[i].id == id) {
+                if (c->pending[i].done) {
+                    bw_json_free(j);
+                    return;
+                }
                 const BwJson *err = bw_json_get(j, "error");
                 if (err && err->type == BW_J_OBJ) {
                     const char *em = bw_json_str(bw_json_get(err, "message"), "CDP protocol error");
@@ -1300,13 +1367,17 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     bw_buf_init(&cmd, 2048);
     for (int i = 0; i < argc; i++) append_win_arg(&cmd, args[i]);
 
-    // Pipe stderr to read "DevTools listening on ws://..." immediately with zero polling!
+    // Serialize inheritable pipe creation + CreateProcessA across concurrent MCP workers!
+    InitOnceExecuteOnce(&g_launch_cs_once, init_launch_cs, NULL, NULL);
+    EnterCriticalSection(&g_win_launch_cs);
+
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof(sa));
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
     HANDLE r_err = NULL, w_err = NULL;
     if (!CreatePipe(&r_err, &w_err, &sa, 0)) {
+        LeaveCriticalSection(&g_win_launch_cs);
         bw_buf_free(&cmd);
         snprintf(err_buf, err_cap, "CreatePipe failed");
         bw_cdp_close(c);
@@ -1330,25 +1401,39 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     BOOL ok = CreateProcessA(NULL, cmd.data, NULL, NULL, TRUE,
                              CREATE_NO_WINDOW | CREATE_SUSPENDED,
                              clean_env, NULL, &si, &pi);
-    free(clean_env);
-    bw_buf_free(&cmd);
+    DWORD launch_err = ok ? 0 : GetLastError();
     CloseHandle(w_err);
     if (h_nul != INVALID_HANDLE_VALUE) CloseHandle(h_nul);
+    LeaveCriticalSection(&g_win_launch_cs);
+
+    free(clean_env);
+    bw_buf_free(&cmd);
 
     if (!ok) {
         CloseHandle(r_err);
-        snprintf(err_buf, err_cap, "Failed to launch browser: %s (err=%lu)", exe, (unsigned long)GetLastError());
+        snprintf(err_buf, err_cap, "Failed to launch browser: %s (err=%lu)", exe, (unsigned long)launch_err);
         bw_cdp_close(c);
         return 0;
     }
 
-    // Bind child to a Kill-On-Close Job Object so it NEVER leaks!
+    // Bind child to a Kill-On-Close Job Object + I/O Completion Port so ALL helpers exit cleanly!
     HANDLE job = CreateJobObjectA(NULL, NULL);
+    HANDLE iocp = NULL;
     if (job) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
         memset(&jeli, 0, sizeof(jeli));
         jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        if (iocp) {
+            JOBOBJECT_ASSOCIATE_COMPLETION_PORT jacp;
+            jacp.CompletionKey = job;
+            jacp.CompletionPort = iocp;
+            if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &jacp, sizeof(jacp))) {
+                CloseHandle(iocp);
+                iocp = NULL;
+            }
+        }
         AssignProcessToJobObject(job, pi.hProcess);
     }
     ResumeThread(pi.hThread);
@@ -1357,6 +1442,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     c->owns_process = 1;
     c->proc_handle = pi.hProcess;
     c->job_handle = job;
+    c->iocp_handle = iocp;
     c->pid = pi.dwProcessId;
 
     // Wait for either stderr "DevTools listening on ws://..." OR DevToolsActivePort file
@@ -1451,15 +1537,15 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     int p_err[2] = {-1, -1};
 
     if (use_pipe) {
-        if (pipe(p_to_browser) != 0 || pipe(p_from_browser) != 0) {
+        if (pipe2(p_to_browser, O_CLOEXEC) != 0 || pipe2(p_from_browser, O_CLOEXEC) != 0) {
             if (p_to_browser[0] >= 0) { close(p_to_browser[0]); close(p_to_browser[1]); }
             if (p_from_browser[0] >= 0) { close(p_from_browser[0]); close(p_from_browser[1]); }
-            snprintf(err_buf, err_cap, "pipe() failed");
+            snprintf(err_buf, err_cap, "pipe2() failed");
             bw_cdp_close(c);
             return 0;
         }
     } else {
-        if (pipe(p_err) != 0) { snprintf(err_buf, err_cap, "pipe() failed"); bw_cdp_close(c); return 0; }
+        if (pipe2(p_err, O_CLOEXEC) != 0) { snprintf(err_buf, err_cap, "pipe2() failed"); bw_cdp_close(c); return 0; }
     }
 
     char ud_arg[4200];
@@ -1741,6 +1827,20 @@ void bw_cdp_close(BwCdp *c) {
         }
         if (c->job_handle) {
             TerminateJobObject(c->job_handle, 0);
+            if (c->iocp_handle) {
+                double until = bw_now_ms() + 1000.0;
+                for (;;) {
+                    double rem = until - bw_now_ms();
+                    if (rem <= 0.0) break;
+                    DWORD msg = 0;
+                    ULONG_PTR key = 0;
+                    LPOVERLAPPED ov = NULL;
+                    if (!GetQueuedCompletionStatus(c->iocp_handle, &msg, &key, &ov, (DWORD)rem)) break;
+                    if (msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) break;
+                }
+                CloseHandle(c->iocp_handle);
+                c->iocp_handle = NULL;
+            }
             CloseHandle(c->job_handle);
             c->job_handle = NULL;
         }
@@ -1773,7 +1873,7 @@ void bw_cdp_close(BwCdp *c) {
         if (sep && strcmp(sep + 1, "profile") == 0) *sep = '\0';
         bw_rmdir_rf(parent);
 #ifdef _WIN32
-        for (int tries = 0; tries < 8 && GetFileAttributesA(parent) != INVALID_FILE_ATTRIBUTES; tries++) {
+        for (int tries = 0; tries < 25 && GetFileAttributesA(parent) != INVALID_FILE_ATTRIBUTES; tries++) {
             bw_sleep_ms(20);
             bw_rmdir_rf(parent);
         }

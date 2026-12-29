@@ -67,7 +67,7 @@ struct BwEngine {
     BwSession     **sessions;
     size_t          count;
     size_t          cap;
-    char            profile_dir[1024];
+    char            profile_dir[4096];
     BwCancelCheckFn cancel_cb;
     void           *cancel_ud;
 };

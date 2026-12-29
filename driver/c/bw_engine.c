@@ -56,7 +56,7 @@ static int is_plain_css(const char *sel) {
 static int opt_timeout(const BwJson *params, int def_ms) {
     const BwJson *t = bw_json_get(params, "timeout");
     if (!t || t->type != BW_J_NUM) return def_ms;
-    int64_t v = (int64_t)t->u.n;
+    int64_t v = bw_json_i64(t, def_ms);
     if (v <= 0) return 0; // 0 disables timeout
     if (v > 2147483647LL) return 2147483647;
     return (int)v;
@@ -349,9 +349,24 @@ static int tab_ensure_attached(BwSession *s, BwTab *t, int timeout_ms, char *err
 static int check_eval_exception(const BwJson *resp, char *err, size_t err_cap) {
     const BwJson *ex = bw_json_get(resp, "exceptionDetails");
     if (!ex || ex->type == BW_J_NULL) return 0;
-    const char *desc = bw_json_str(bw_json_get(bw_json_get(ex, "exception"), "description"), NULL);
-    if (!desc || !desc[0]) desc = bw_json_str(bw_json_get(ex, "text"), "JavaScript evaluation error");
-    // Strip leading "Error: " if present? Keep full message matching V8/Playwright
+    const BwJson *exc = bw_json_get(ex, "exception");
+    const char *desc = bw_json_str(bw_json_get(exc, "description"), NULL);
+    if (!desc || !desc[0]) {
+        const BwJson *val = bw_json_get(exc, "value");
+        if (val && val->type == BW_J_STR && val->u.str.s[0]) {
+            snprintf(err, err_cap, "%s", val->u.str.s);
+            return 1;
+        }
+        if (val && val->type == BW_J_NUM) {
+            snprintf(err, err_cap, "%.15g", val->u.n);
+            return 1;
+        }
+        if (val && val->type == BW_J_BOOL) {
+            snprintf(err, err_cap, "%s", val->u.b ? "true" : "false");
+            return 1;
+        }
+        desc = bw_json_str(bw_json_get(ex, "text"), "JavaScript evaluation error");
+    }
     snprintf(err, err_cap, "%s", desc);
     return 1;
 }
@@ -423,9 +438,14 @@ static void nav_reset(BwSession *s, const char *frame_id, const char *wait_until
     s->nav_seen_same_doc = 0;
 }
 
-static int nav_wait_loop(BwSession *s, int timeout_ms, char *err, size_t err_cap) {
+static int nav_wait_loop(BwSession *s, BwTab *t, int timeout_ms, char *err, size_t err_cap) {
     double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
     while (!s->nav_done) {
+        if (t && t->closed) {
+            s->nav_waiting = 0;
+            snprintf(err, err_cap, "Tab was closed");
+            return 0;
+        }
         if (s->cdp.disconnected) {
             s->nav_waiting = 0;
             snprintf(err, err_cap, "Browser disconnected during navigation");
@@ -495,7 +515,7 @@ static int tab_goto(BwSession *s, BwTab *t, const char *url, const char *wait_un
         if (s->nav_seen_same_doc) s->nav_done = 1;
     }
     bw_json_free(r);
-    return nav_wait_loop(s, timeout_ms, err, err_cap);
+    return nav_wait_loop(s, t, timeout_ms, err, err_cap);
 }
 
 // ============================================================================
@@ -597,6 +617,7 @@ static int queue_key_chord(BwSession *s, BwTab *t, const char *chord,
     char val[64];
     char phys_code[32] = {0};
     int phys_vk = 0;
+    int force_no_text = 0;
     if (strcmp(key_buf, "Space") == 0) strcpy(val, " ");
     else if (strncmp(key_buf, "Key", 3) == 0 && isupper((unsigned char)key_buf[3]) && key_buf[4] == '\0') {
         char ch = (mask & 8) ? key_buf[3] : (char)tolower((unsigned char)key_buf[3]);
@@ -604,20 +625,31 @@ static int queue_key_chord(BwSession *s, BwTab *t, const char *chord,
         snprintf(phys_code, sizeof(phys_code), "%s", key_buf);
         phys_vk = (int)key_buf[3];
     } else if (strncmp(key_buf, "Digit", 5) == 0 && isdigit((unsigned char)key_buf[5]) && key_buf[6] == '\0') {
-        val[0] = key_buf[5]; val[1] = '\0';
+        static const char SHIFTED_DIGITS[11] = ")!@#$%^&*(";
+        int d = key_buf[5] - '0';
+        val[0] = (mask & 8) ? SHIFTED_DIGITS[d] : key_buf[5];
+        val[1] = '\0';
         snprintf(phys_code, sizeof(phys_code), "%s", key_buf);
         phys_vk = (int)key_buf[5];
     } else if (strcmp(key_buf, "NumpadEnter") == 0) {
         strcpy(val, "Enter"); strcpy(phys_code, "NumpadEnter"); phys_vk = 13;
     } else if (strncmp(key_buf, "Numpad", 6) == 0 && isdigit((unsigned char)key_buf[6]) && key_buf[7] == '\0') {
-        val[0] = key_buf[6]; val[1] = '\0';
+        // Match Playwright USKeyboardLayout (NumLock off): Numpad0..9 -> navigation keys
+        static const char *const NUMPAD_KEYS[10] = {
+            "Insert", "End", "ArrowDown", "PageDown", "ArrowLeft",
+            "Clear", "ArrowRight", "Home", "ArrowUp", "PageUp"
+        };
+        static const int NUMPAD_VKS[10] = { 45, 35, 40, 34, 37, 12, 39, 36, 38, 33 };
+        int d = key_buf[6] - '0';
+        snprintf(val, sizeof(val), "%s", NUMPAD_KEYS[d]);
         snprintf(phys_code, sizeof(phys_code), "%s", key_buf);
-        phys_vk = 96 + (key_buf[6] - '0');
+        phys_vk = NUMPAD_VKS[d];
+        force_no_text = 1;
     } else if (strcmp(key_buf, "NumpadAdd") == 0)      { strcpy(val, "+"); strcpy(phys_code, "NumpadAdd"); phys_vk = 107; }
     else if (strcmp(key_buf, "NumpadSubtract") == 0)   { strcpy(val, "-"); strcpy(phys_code, "NumpadSubtract"); phys_vk = 109; }
     else if (strcmp(key_buf, "NumpadMultiply") == 0)   { strcpy(val, "*"); strcpy(phys_code, "NumpadMultiply"); phys_vk = 106; }
     else if (strcmp(key_buf, "NumpadDivide") == 0)     { strcpy(val, "/"); strcpy(phys_code, "NumpadDivide"); phys_vk = 111; }
-    else if (strcmp(key_buf, "NumpadDecimal") == 0)    { strcpy(val, "."); strcpy(phys_code, "NumpadDecimal"); phys_vk = 110; }
+    else if (strcmp(key_buf, "NumpadDecimal") == 0)    { strcpy(val, "Delete"); strcpy(phys_code, "NumpadDecimal"); phys_vk = 46; force_no_text = 1; }
     else if ((mask & 8) && strlen(key_buf) == 1 && key_buf[0] >= 'a' && key_buf[0] <= 'z') {
         val[0] = (char)(key_buf[0] - 'a' + 'A');
         val[1] = '\0';
@@ -671,7 +703,7 @@ static int queue_key_chord(BwSession *s, BwTab *t, const char *chord,
     }
     int vk = named_vk ? named_vk : char_vk;
     const char *text = NULL;
-    if (!(mask & 7)) {
+    if (!force_no_text && !(mask & 7)) {
         if (is_char) text = val;
         else if (strcmp(val, "Enter") == 0) text = "\r";
     }
@@ -778,7 +810,9 @@ static const char *PW_QUERY_JS =
 "function __bwAllRoots(scope) {"
 "  const roots = [scope];"
 "  const walk = r => {"
-"    if (!r || !r.querySelectorAll) return;"
+"    if (!r) return;"
+"    if (r.shadowRoot) { roots.push(r.shadowRoot); walk(r.shadowRoot); }"
+"    if (!r.querySelectorAll) return;"
 "    for (const el of r.querySelectorAll('*')) {"
 "      if (el.shadowRoot) { roots.push(el.shadowRoot); walk(el.shadowRoot); }"
 "    }"
@@ -786,11 +820,72 @@ static const char *PW_QUERY_JS =
 "  walk(scope);"
 "  return roots;"
 "}"
+"function __bwSplitTop(s, sepCh) {"
+"  const out = []; let cur = '', q = '', esc = false, pd = 0, bd = 0;"
+"  for (let i = 0; i < s.length; i++) {"
+"    const ch = s[i];"
+"    if (esc) { cur += ch; esc = false; continue; }"
+"    if (ch === '\\\\') { cur += ch; esc = true; continue; }"
+"    if (q) { cur += ch; if (ch === q) q = ''; continue; }"
+"    if (ch === '\"' || ch === \"'\") { cur += ch; q = ch; continue; }"
+"    if (ch === '(') pd++; else if (ch === ')' && pd > 0) pd--;"
+"    else if (ch === '[') bd++; else if (ch === ']' && bd > 0) bd--;"
+"    if (pd === 0 && bd === 0 && ch === sepCh) { out.push(cur.trim()); cur = ''; continue; }"
+"    cur += ch;"
+"  }"
+"  if (cur.trim()) out.push(cur.trim());"
+"  return out;"
+"}"
+"function __bwSplitDesc(sel) {"
+"  const out = []; let cur = '', q = '', esc = false, pd = 0, bd = 0;"
+"  const isComb = c => c === '>' || c === '+' || c === '~';"
+"  for (let i = 0; i < sel.length; i++) {"
+"    const ch = sel[i];"
+"    if (esc) { cur += ch; esc = false; continue; }"
+"    if (ch === '\\\\') { cur += ch; esc = true; continue; }"
+"    if (q) { cur += ch; if (ch === q) q = ''; continue; }"
+"    if (ch === '\"' || ch === \"'\") { cur += ch; q = ch; continue; }"
+"    if (ch === '(') pd++; else if (ch === ')' && pd > 0) pd--;"
+"    else if (ch === '[') bd++; else if (ch === ']' && bd > 0) bd--;"
+"    if (pd === 0 && bd === 0 && /\\s/.test(ch)) {"
+"      let j = i; while (j < sel.length && /\\s/.test(sel[j])) j++;"
+"      const prev = cur.trimEnd();"
+"      const lastC = prev ? prev[prev.length - 1] : '';"
+"      const nextC = sel[j] || '';"
+"      if (prev && nextC && !isComb(lastC) && !isComb(nextC)) {"
+"        out.push(prev); cur = ''; i = j - 1; continue;"
+"      }"
+"      cur += ' '; i = j - 1; continue;"
+"    }"
+"    cur += ch;"
+"  }"
+"  if (cur.trim()) out.push(cur.trim());"
+"  return out;"
+"}"
 "function __bwQueryCssDeep(scope, css) {"
 "  const out = [], seen = new Set();"
-"  for (const r of __bwAllRoots(scope)) {"
-"    for (const el of r.querySelectorAll(css)) {"
-"      if (!seen.has(el)) { seen.add(el); out.push(el); }"
+"  const add = el => { if (el && !seen.has(el)) { seen.add(el); out.push(el); } };"
+"  const groups = __bwSplitTop(css, ',');"
+"  for (const grp of groups) {"
+"    const segs = __bwSplitDesc(grp);"
+"    if (segs.length <= 1) {"
+"      for (const r of __bwAllRoots(scope)) {"
+"        for (const el of r.querySelectorAll(grp)) add(el);"
+"      }"
+"    } else {"
+"      let cur = [scope];"
+"      for (const seg of segs) {"
+"        const nxt = [], nseen = new Set();"
+"        for (const sc of cur) {"
+"          for (const r of __bwAllRoots(sc)) {"
+"            for (const el of r.querySelectorAll(seg)) {"
+"              if (!nseen.has(el)) { nseen.add(el); nxt.push(el); }"
+"            }"
+"          }"
+"        }"
+"        cur = nxt;"
+"      }"
+"      for (const el of cur) add(el);"
 "    }"
 "  }"
 "  return out;"
@@ -800,10 +895,23 @@ static const char *PW_QUERY_JS =
 "  const r = el.getBoundingClientRect();"
 "  return Boolean(r.width && r.height && getComputedStyle(el).visibility === 'visible');"
 "}"
+"function __bwIsAriaHidden(el) {"
+"  let cur = el;"
+"  while (cur && cur.nodeType === 1) {"
+"    if (cur.getAttribute('aria-hidden') === 'true' || cur.hasAttribute('inert')) return true;"
+"    const cs = getComputedStyle(cur);"
+"    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return true;"
+"    cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;"
+"  }"
+"  return false;"
+"}"
+"function __bwUnescapeStr(s) {"
+"  return s.replace(/\\\\([\"'\\\\])/g, '$1');"
+"}"
 "function __bwQuery(root, raw) {"
 "  const norm = s => String(s ?? '').replace(/\\s+/g, ' ').trim();"
 "  const splitChain = s => {"
-"    const out = []; let cur = '', q = '', esc = false, inRe = false;"
+"    const out = []; let cur = '', q = '', esc = false;"
 "    for (let i = 0; i < s.length; i++) {"
 "      const ch = s[i];"
 "      if (esc) { cur += ch; esc = false; continue; }"
@@ -841,7 +949,7 @@ static const char *PW_QUERY_JS =
 "    }"
 "    const tc = norm(el.innerText ?? el.textContent ?? '');"
 "    if (tc) return tc;"
-"    return norm(el.getAttribute('title') || el.getAttribute('placeholder') || el.value || '');"
+"    return norm(el.getAttribute('title') || el.getAttribute('placeholder') || '');"
 "  };"
 "  const elemText = el => {"
 "    if (el.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(el.type)) return norm(el.value || '');"
@@ -950,15 +1058,14 @@ static const char *PW_QUERY_JS =
 "      } else if (step.startsWith('data-testid=') || step.startsWith('data-test-id=') || step.startsWith('data-test=') || step.startsWith('id=')) {"
 "        const eq = step.indexOf('=');"
 "        const attr = step.slice(0, eq);"
-"        let v = step.slice(eq + 1).trim();"
-"        if ((v.startsWith('\"') && v.endsWith('\"')) || (v.startsWith(\"'\") && v.endsWith(\"'\"))) v = v.slice(1, -1);"
+"        const v = step.slice(eq + 1);"
 "        const css = '[' + attr + '=' + JSON.stringify(v) + ']';"
 "        for (const el of __bwQueryCssDeep(sc, css)) push(el);"
 "      } else if (step.startsWith('text=')) {"
 "        let q = step.slice(5).trim();"
 "        const re = parseRegex(q);"
 "        const exact = !re && ((q.startsWith('\"') && q.endsWith('\"')) || (q.startsWith(\"'\") && q.endsWith(\"'\")));"
-"        if (exact) q = q.slice(1, -1);"
+"        if (exact) q = __bwUnescapeStr(q.slice(1, -1));"
 "        const qn = norm(q), ql = qn.toLowerCase();"
 "        const isMatch = t => re ? re.test(t) : (exact ? t === qn : t.toLowerCase().includes(ql));"
 "        for (const r of __bwAllRoots(sc)) {"
@@ -973,36 +1080,69 @@ static const char *PW_QUERY_JS =
 "          }"
 "        }"
 "      } else if (step.startsWith('role=') || step.startsWith('internal:role=')) {"
-"        const body = step.startsWith('internal:role=') ? step.slice(14) : step.slice(5);"
-"        const m = /^([a-z]+)((?:\\[[^\\]]*\\])*)$/i.exec(body);"
-"        if (!m) throw new Error('InvalidSelectorError: ' + step);"
-"        const wantRole = m[1].toLowerCase();"
-"        const attrStr = m[2] || '';"
-"        let nameSpec = null, wantDisabled = null, wantChecked = null, wantPressed = null, wantExpanded = null, wantSelected = null, wantLevel = null;"
-"        const attrRe = /\\[([^\\]]*)\\]/g; let am;"
-"        while ((am = attrRe.exec(attrStr)) !== null) {"
-"          const inner = am[1].trim();"
+"        const isInternal = step.startsWith('internal:role=');"
+"        const body = isInternal ? step.slice(14) : step.slice(5);"
+"        const rmRole = /^([a-z]+)/i.exec(body);"
+"        if (!rmRole) throw new Error('InvalidSelectorError: ' + step);"
+"        const wantRole = rmRole[1].toLowerCase();"
+"        const attrStr = body.slice(rmRole[0].length);"
+"        const attrList = [];"
+"        { let i = 0; while (i < attrStr.length) {"
+"            if (attrStr[i] !== '[') throw new Error('InvalidSelectorError: ' + step);"
+"            let j = i + 1, q = '', esc = false, inRe = false;"
+"            for (; j < attrStr.length; j++) {"
+"              const c = attrStr[j];"
+"              if (esc) { esc = false; continue; }"
+"              if (c === '\\\\') { esc = true; continue; }"
+"              if (q) { if (c === q) q = ''; continue; }"
+"              if (inRe) { if (c === '/') inRe = false; continue; }"
+"              if (c === '\"' || c === \"'\") { q = c; continue; }"
+"              if (c === '/') { inRe = true; continue; }"
+"              if (c === ']') break;"
+"            }"
+"            if (j >= attrStr.length) throw new Error('InvalidSelectorError: ' + step);"
+"            attrList.push(attrStr.slice(i + 1, j).trim());"
+"            i = j + 1;"
+"        } }"
+"        let nameSpec = null, wantDisabled = null, wantChecked = null, wantPressed = null, wantExpanded = null, wantSelected = null, wantLevel = null, includeHidden = false;"
+"        for (const inner of attrList) {"
 "          if (/^name\\s*=/.test(inner)) {"
 "            const rest = inner.replace(/^name\\s*=\\s*/, '');"
 "            const qm = /^(?:\"((?:\\\\.|[^\"])*)\"|'((?:\\\\.|[^'])*)')([is]?)$/.exec(rest);"
 "            const rm = !qm ? parseRegex(rest) : null;"
-"            if (qm) { nameSpec = { val: norm(qm[1] ?? qm[2]), ci: qm[3] === 'i' }; }"
+"            if (qm) { const rawVal = __bwUnescapeStr(qm[1] ?? qm[2]); nameSpec = { val: norm(rawVal), ci: qm[3] === 'i', substr: isInternal && qm[3] === 'i' }; }"
 "            else if (rm) { nameSpec = { re: rm }; }"
 "            else throw new Error('InvalidSelectorError: ' + step);"
 "          } else if (/^disabled(?:=(true|false))?$/.test(inner)) { wantDisabled = !inner.endsWith('false'); }"
-"          else if (/^checked(?:=(true|false))?$/.test(inner)) { wantChecked = !inner.endsWith('false'); }"
-"          else if (/^pressed(?:=(true|false))?$/.test(inner)) { wantPressed = !inner.endsWith('false'); }"
-"          else if (/^expanded(?:=(true|false))?$/.test(inner)) { wantExpanded = !inner.endsWith('false'); }"
+"          else if (/^checked(?:=(true|false|\"mixed\"|'mixed'|mixed))?$/.test(inner)) {"
+"            if (inner.includes('mixed')) wantChecked = 'mixed'; else wantChecked = inner.endsWith('false') ? 'false' : 'true';"
+"          } else if (/^pressed(?:=(true|false|\"mixed\"|'mixed'|mixed))?$/.test(inner)) {"
+"            if (inner.includes('mixed')) wantPressed = 'mixed'; else wantPressed = inner.endsWith('false') ? 'false' : 'true';"
+"          } else if (/^expanded(?:=(true|false))?$/.test(inner)) { wantExpanded = inner.endsWith('false') ? 'false' : 'true'; }"
 "          else if (/^selected(?:=(true|false))?$/.test(inner)) { wantSelected = !inner.endsWith('false'); }"
 "          else if (/^level=([1-6])$/.test(inner)) { wantLevel = Number(inner.slice(6)); }"
+"          else if (/^include-hidden(?:=(true|false))?$/.test(inner)) { includeHidden = !inner.endsWith('false'); }"
 "          else throw new Error('InvalidSelectorError: ' + step);"
 "        }"
 "        const cand = __bwQueryCssDeep(sc, roleMap[wantRole] || ('[role=\"' + wantRole + '\"]'));"
 "        for (const el of cand) {"
-"          if (wantDisabled !== null && (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') !== wantDisabled) continue;"
-"          if (wantChecked !== null && (Boolean(el.checked) || el.getAttribute('aria-checked') === 'true') !== wantChecked) continue;"
-"          if (wantPressed !== null && (el.getAttribute('aria-pressed') === 'true') !== wantPressed) continue;"
-"          if (wantExpanded !== null && (el.getAttribute('aria-expanded') === 'true') !== wantExpanded) continue;"
+"          if (!includeHidden && __bwIsAriaHidden(el)) continue;"
+"          if (wantDisabled !== null && (el.matches(':disabled') || Boolean(el.closest('[aria-disabled=\"true\"]'))) !== wantDisabled) continue;"
+"          if (wantChecked !== null) {"
+"            let actual;"
+"            if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) actual = el.indeterminate ? 'mixed' : (el.checked ? 'true' : 'false');"
+"            else { const ac = el.getAttribute('aria-checked'); actual = (ac === 'true' || ac === 'mixed') ? ac : 'false'; }"
+"            if (actual !== wantChecked) continue;"
+"          }"
+"          if (wantPressed !== null) {"
+"            const ap = el.getAttribute('aria-pressed');"
+"            const actual = (ap === 'true' || ap === 'mixed') ? ap : 'false';"
+"            if (actual !== wantPressed) continue;"
+"          }"
+"          if (wantExpanded !== null) {"
+"            const ae = el.getAttribute('aria-expanded');"
+"            if (ae !== wantExpanded) continue;"
+"          }"
 "          if (wantSelected !== null && (Boolean(el.selected) || el.getAttribute('aria-selected') === 'true') !== wantSelected) continue;"
 "          if (wantLevel !== null) {"
 "            const lv = Number(el.getAttribute('aria-level')) || (/^H([1-6])$/.test(el.tagName) ? Number(el.tagName[1]) : 0);"
@@ -1011,6 +1151,7 @@ static const char *PW_QUERY_JS =
 "          if (nameSpec) {"
 "            const lbl = accName(el);"
 "            if (nameSpec.re) { if (!nameSpec.re.test(lbl)) continue; }"
+"            else if (nameSpec.substr) { if (!lbl.toLowerCase().includes(nameSpec.val.toLowerCase())) continue; }"
 "            else if (nameSpec.ci) { if (lbl.toLowerCase() !== nameSpec.val.toLowerCase()) continue; }"
 "            else { if (lbl !== nameSpec.val) continue; }"
 "          }"
@@ -1027,11 +1168,11 @@ static const char *PW_QUERY_JS =
 "}";
 
 // Resolves a target (either @eN ref OR Playwright/CSS selector) and runs `action_body` with `el` bound
-// once `el` reaches `state` ("attached" | "visible" | "enabled"). Returns the owned `result.value` BwJson*
-// (which has `{ ready: true, ... }`) or NULL on error/timeout.
-static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
-                                const char *state, const char *action_body,
-                                int timeout_ms, char *err, size_t err_cap) {
+// once `el` reaches `state` ("attached" | "visible" | "enabled"). When `await_promise` is non-zero,
+// `action_body` executes inside an `async` function (used for 2-rAF click/hover stability checks).
+static BwJson *target_eval_wait_ex(BwSession *s, BwTab *t, const char *target,
+                                   const char *state, const char *action_body,
+                                   int await_promise, int timeout_ms, char *err, size_t err_cap) {
     if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) return NULL;
     int ref_num = parse_ref_num(target);
     int64_t backend_node_id = 0;
@@ -1079,7 +1220,9 @@ static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
 
         BwBuf fn;
         bw_buf_init(&fn, strlen(action_body) + 512);
-        bw_buf_puts(&fn, "function() { const el = this; if (!el || !el.isConnected) return { ready: false }; const state = ");
+        bw_buf_puts(&fn, await_promise
+            ? "async function() { const el = this; if (!el || !el.isConnected) return { ready: false }; const state = "
+            : "function() { const el = this; if (!el || !el.isConnected) return { ready: false }; const state = ");
         bw_buf_put_json_cstr(&fn, state);
         bw_buf_puts(&fn, "; if (state !== 'attached') { const rect = el.getBoundingClientRect();"
                          " if (!rect.width || !rect.height || getComputedStyle(el).visibility !== 'visible') return { ready: false };"
@@ -1092,7 +1235,7 @@ static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
         bw_buf_init(&cp, fn.len + 320);
         bw_buf_puts(&cp, "{\"objectId\":");
         bw_buf_put_json_cstr(&cp, oid_copy);
-        bw_buf_puts(&cp, ",\"returnByValue\":true,\"functionDeclaration\":");
+        bw_buf_puts(&cp, await_promise ? ",\"awaitPromise\":true,\"returnByValue\":true,\"functionDeclaration\":" : ",\"returnByValue\":true,\"functionDeclaration\":");
         bw_buf_put_json_cstr(&cp, fn.data);
         bw_buf_putc(&cp, '}');
         bw_buf_free(&fn);
@@ -1138,19 +1281,23 @@ static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
         return result_val;
     }
 
-    // Selector path (single-RTT Runtime.evaluate with open Shadow DOM piercing!)
+    // Selector path (single-RTT Runtime.evaluate with strict open Shadow DOM piercing!)
     BwBuf expr;
-    bw_buf_init(&expr, strlen(action_body) + 8192);
-    bw_buf_puts(&expr, "(() => { ");
-    if (is_plain_css(target)) {
+    bw_buf_init(&expr, strlen(action_body) + 12288);
+    bw_buf_puts(&expr, await_promise ? "(async () => { " : "(() => { ");
+    if (is_plain_css(target) && !strchr(target, ' ') && !strchr(target, '\t') && !strchr(target, ',')) {
+        // Fast strict-mode single-compound CSS across BOTH light DOM and open shadow DOM!
         bw_buf_puts(&expr,
-            "let matches = [...document.querySelectorAll(");
+            "const __seen = new Set(); const matches = [];"
+            "const __add = el => { if (el && !__seen.has(el)) { __seen.add(el); matches.push(el); } };"
+            "for (const m of document.querySelectorAll(");
         bw_buf_put_json_cstr(&expr, target);
         bw_buf_puts(&expr,
-            ")]; if (matches.length === 0) { const walk = r => { for (const x of r.querySelectorAll('*')) { if (x.shadowRoot) { for (const m of x.shadowRoot.querySelectorAll(");
+            ")) __add(m);"
+            "const __walk = r => { for (const x of r.querySelectorAll('*')) { if (x.shadowRoot) { for (const m of x.shadowRoot.querySelectorAll(");
         bw_buf_put_json_cstr(&expr, target);
         bw_buf_puts(&expr,
-            ")) matches.push(m); walk(x.shadowRoot); } } }; walk(document); }");
+            ")) __add(m); __walk(x.shadowRoot); } } }; __walk(document);");
     } else {
         bw_buf_puts(&expr, PW_QUERY_JS);
         bw_buf_puts(&expr, " const matches = __bwQuery(document, ");
@@ -1176,7 +1323,7 @@ static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
             snprintf(err, err_cap, "Operation cancelled");
             break;
         }
-        BwJson *r = tab_eval_raw(s, t, expr.data, 0, 1, timeout_ms, err, err_cap);
+        BwJson *r = tab_eval_raw(s, t, expr.data, await_promise, 1, timeout_ms, err, err_cap);
         if (!r) break;
         const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
         if (val && bw_json_bool(bw_json_get(val, "ready"), 0)) {
@@ -1196,6 +1343,12 @@ static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
     }
     bw_buf_free(&expr);
     return result_val;
+}
+
+static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
+                                const char *state, const char *action_body,
+                                int timeout_ms, char *err, size_t err_cap) {
+    return target_eval_wait_ex(s, t, target, state, action_body, 0, timeout_ms, err, err_cap);
 }
 
 // ============================================================================
@@ -1470,8 +1623,9 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
                 memset(&sub, 0, sizeof(sub));
                 if (bw_aria_format_ex(bw_json_get(cax, "nodes"), interactive,
                                       interactive ? 0 : 1, (int32_t)(curr.ref_count + 1), &sub)) {
-                    if (sub.line_count > 0) bw_aria_append(&curr, &sub);
-                    else bw_aria_free(&sub);
+                    if (sub.line_count > 0) {
+                        if (!bw_aria_append(&curr, &sub)) bw_aria_free(&sub);
+                    } else bw_aria_free(&sub);
                 }
                 bw_json_free(cax);
             }
@@ -1543,14 +1697,23 @@ static int do_click(BwEngine *e, const BwJson *params, char *err, size_t err_cap
         "  }"
         "  return false;"
         "};"
+        "const __raf = w => new Promise(res => (w || window).requestAnimationFrame(() => res()));"
         "let w0 = el.ownerDocument.defaultView;"
         "while (w0 && w0 !== window.top && w0.frameElement) {"
         "  w0.frameElement.scrollIntoView({ block: 'center', inline: 'center' });"
         "  w0 = w0.parent;"
         "}"
         "el.scrollIntoView({ block: 'center', inline: 'center' });"
+        "const rw = el.ownerDocument.defaultView || window;"
+        "await __raf(rw);"
+        "const r1 = el.getBoundingClientRect();"
+        "await __raf(rw);"
+        "if (!el.isConnected) return { ready: false, reason: 'Element detached' };"
         "const r = el.getBoundingClientRect();"
         "if (!r.width || !r.height) return { ready: false, reason: 'Target has no visible content' };"
+        "if (Math.abs(r1.left - r.left) >= 1 || Math.abs(r1.top - r.top) >= 1 || Math.abs(r1.width - r.width) >= 1 || Math.abs(r1.height - r.height) >= 1) {"
+        "  return { ready: false, reason: 'Element is not stable' };"
+        "}"
         "const lx = r.left + r.width / 2, ly = r.top + r.height / 2;"
         "const hit = __deepHit(el.ownerDocument, lx, ly);"
         "if (hit !== el && !__containsDeep(el, hit)) return { ready: false, reason: 'Cannot click target: another element obscures it' };"
@@ -1566,7 +1729,7 @@ static int do_click(BwEngine *e, const BwJson *params, char *err, size_t err_cap
         "  win = win.parent;"
         "}"
         "return { ready: true, x: vx, y: vy };";
-    BwJson *r = target_eval_wait(s, t, target, "enabled", BODY, timeout_ms, err, err_cap);
+    BwJson *r = target_eval_wait_ex(s, t, target, "enabled", BODY, 1, timeout_ms, err, err_cap);
     if (!r) { tab_unref(t); return 0; }
     const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
     double x = bw_json_f64(bw_json_get(val, "x"), 0.0);
@@ -1619,14 +1782,23 @@ static int do_hover(BwEngine *e, const BwJson *params, char *err, size_t err_cap
         "  }"
         "  return false;"
         "};"
+        "const __raf = w => new Promise(res => (w || window).requestAnimationFrame(() => res()));"
         "let w0 = el.ownerDocument.defaultView;"
         "while (w0 && w0 !== window.top && w0.frameElement) {"
         "  w0.frameElement.scrollIntoView({ block: 'center', inline: 'center' });"
         "  w0 = w0.parent;"
         "}"
         "el.scrollIntoView({ block: 'center', inline: 'center' });"
+        "const rw = el.ownerDocument.defaultView || window;"
+        "await __raf(rw);"
+        "const r1 = el.getBoundingClientRect();"
+        "await __raf(rw);"
+        "if (!el.isConnected) return { ready: false, reason: 'Element detached' };"
         "const r = el.getBoundingClientRect();"
         "if (!r.width || !r.height) return { ready: false, reason: 'Target has no visible content' };"
+        "if (Math.abs(r1.left - r.left) >= 1 || Math.abs(r1.top - r.top) >= 1 || Math.abs(r1.width - r.width) >= 1 || Math.abs(r1.height - r.height) >= 1) {"
+        "  return { ready: false, reason: 'Element is not stable' };"
+        "}"
         "const lx = r.left + r.width / 2, ly = r.top + r.height / 2;"
         "const hit = __deepHit(el.ownerDocument, lx, ly);"
         "if (hit !== el && !__containsDeep(el, hit)) return { ready: false, reason: 'Cannot hover target: another element obscures it' };"
@@ -1637,10 +1809,12 @@ static int do_hover(BwEngine *e, const BwJson *params, char *err, size_t err_cap
         "  const cs = fe.ownerDocument.defaultView.getComputedStyle(fe);"
         "  vx += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);"
         "  vy += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);"
+        "  const fhit = __deepHit(fe.ownerDocument, vx, vy);"
+        "  if (fhit !== fe && !__containsDeep(fe, fhit)) return { ready: false, reason: 'Cannot hover target: another element obscures it' };"
         "  win = win.parent;"
         "}"
         "return { ready: true, x: vx, y: vy };";
-    BwJson *r = target_eval_wait(s, t, target, "visible", BODY, timeout_ms, err, err_cap);
+    BwJson *r = target_eval_wait_ex(s, t, target, "visible", BODY, 1, timeout_ms, err, err_cap);
     if (!r) { tab_unref(t); return 0; }
     const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
     double x = bw_json_f64(bw_json_get(val, "x"), 0.0);
@@ -2017,7 +2191,7 @@ static int do_history_nav(BwEngine *e, const BwJson *params, int offset, BwBuf *
         BwJson *nr = bw_cdp_call(&s->cdp, t->session_id, "Page.navigateToHistoryEntry", p, timeout_ms, err, err_cap);
         if (!nr) { s->nav_waiting = 0; tab_unref(t); return 0; }
         bw_json_free(nr);
-        if (!nav_wait_loop(s, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
+        if (!nav_wait_loop(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
     }
     write_page_info_json(s, t, NULL, out, timeout_ms);
     tab_unref(t);
@@ -2037,7 +2211,7 @@ static int do_reload(BwEngine *e, const BwJson *params, BwBuf *out, char *err, s
     BwJson *r = bw_cdp_call(&s->cdp, t->session_id, "Page.reload", "{}", timeout_ms, err, err_cap);
     if (!r) { s->nav_waiting = 0; tab_unref(t); return 0; }
     bw_json_free(r);
-    if (!nav_wait_loop(s, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
+    if (!nav_wait_loop(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
     write_page_info_json(s, t, NULL, out, timeout_ms);
     tab_unref(t);
     return 1;
@@ -2073,26 +2247,41 @@ static int do_tabs(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         bw_json_free(gt);
     }
 
-    BwTab *active = session_active_tab(s);
+    // Snapshot & refcount tabs BEFORE calling tab_get_title so Target.targetDestroyed cannot UAF!
+    size_t snap_n = s->tab_count;
+    BwTab **snap = snap_n ? (BwTab **)malloc(snap_n * sizeof(BwTab *)) : NULL;
+    if (snap_n && !snap) { snprintf(err, err_cap, "Out of memory"); return 0; }
+    for (size_t i = 0; i < snap_n; i++) {
+        snap[i] = s->tabs[i];
+        tab_ref(snap[i]);
+    }
+
     bw_buf_puts(out, "{\"session\":");
     bw_buf_put_json_cstr(out, s->name);
     bw_buf_puts(out, ",\"tabs\":[");
-    for (size_t i = 0; i < s->tab_count; i++) {
-        BwTab *t = s->tabs[i];
+    size_t emitted = 0;
+    for (size_t i = 0; i < snap_n; i++) {
+        BwTab *t = snap[i];
+        if (t->closed) continue;
         char title[2048] = {0};
         if (t->attached) tab_get_title(s, t, title, sizeof(title), 5000);
         else snprintf(title, sizeof(title), "%s", t->title);
-        if (i > 0) bw_buf_putc(out, ',');
+        if (t->closed) continue;
+        BwTab *active = session_active_tab(s);
+        if (emitted > 0) bw_buf_putc(out, ',');
         bw_buf_puts(out, "{\"url\":");
         bw_buf_put_json_cstr(out, t->url);
         bw_buf_puts(out, ",\"title\":");
         bw_buf_put_json_cstr(out, title);
         bw_buf_puts(out, ",\"tabIndex\":");
-        bw_buf_put_i64(out, (int64_t)i);
+        bw_buf_put_i64(out, (int64_t)emitted);
         bw_buf_puts(out, ",\"active\":");
         bw_buf_puts(out, (t == active) ? "true}" : "false}");
+        emitted++;
     }
     bw_buf_puts(out, "]}");
+    for (size_t i = 0; i < snap_n; i++) tab_unref(snap[i]);
+    free(snap);
     return 1;
 }
 
@@ -2109,7 +2298,8 @@ static int do_new_tab(BwEngine *e, const BwJson *params, BwBuf *out, char *err, 
     int ok = 1;
     if (url && url[0]) ok = tab_goto(s, t, url, "load", timeout_ms, err, err_cap);
     else ok = tab_ensure_attached(s, t, timeout_ms, err, err_cap);
-    if (ok) write_page_info_json(s, t, NULL, out, timeout_ms);
+    if (ok && !t->closed) write_page_info_json(s, t, NULL, out, timeout_ms);
+    else if (t->closed) { ok = 0; if (!err[0]) snprintf(err, err_cap, "Tab was closed"); }
     tab_unref(t);
     return ok;
 }
@@ -2125,9 +2315,19 @@ static int do_switch_tab(BwEngine *e, const BwJson *params, BwBuf *out, char *er
     BwTab *t = s->tabs[idx];
     tab_ref(t);
     int timeout_ms = opt_timeout(params, 30000);
-    if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
+    if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap) || t->closed) {
+        if (!err[0]) snprintf(err, err_cap, "Tab was closed");
+        tab_unref(t);
+        return 0;
+    }
     BwJson *r = bw_cdp_call(&s->cdp, t->session_id, "Page.bringToFront", "{}", timeout_ms, err, err_cap);
-    if (r) bw_json_free(r);
+    if (!r || t->closed) {
+        if (r) bw_json_free(r);
+        if (!err[0]) snprintf(err, err_cap, "Tab was closed");
+        tab_unref(t);
+        return 0;
+    }
+    bw_json_free(r);
     s->active_tab = t;
     write_page_info_json(s, t, NULL, out, timeout_ms);
     tab_unref(t);
@@ -2181,7 +2381,7 @@ static int do_wait(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
     int64_t ms = 0;
     if (tv->type == BW_J_NUM) {
         is_ms = 1;
-        ms = (int64_t)tv->u.n;
+        ms = bw_json_i64(tv, -1);
     } else if (tv->type == BW_J_STR && tv->u.str.len > 0) {
         int all_dig = 1;
         for (size_t i = 0; i < tv->u.str.len; i++) {
@@ -2231,15 +2431,16 @@ static int do_status(BwEngine *e, const BwJson *params, BwBuf *out) {
     BwSession *s = engine_find(e, sname);
     if (s && s->cdp.disconnected) { engine_retire(e, sname); s = NULL; }
     BwTab *t = s ? session_active_tab(s) : NULL;
+    if (t) tab_ref(t);
+    char title[2048] = {0};
+    if (t && t->attached) tab_get_title(s, t, title, sizeof(title), 5000);
     bw_buf_puts(out, "{\"session\":");
     bw_buf_put_json_cstr(out, sname);
     bw_buf_puts(out, ",\"open\":");
     bw_buf_puts(out, s ? "true" : "false");
     bw_buf_puts(out, ",\"tabs\":");
     bw_buf_put_i64(out, s ? (int64_t)s->tab_count : 0);
-    if (t) {
-        char title[1024] = {0};
-        if (t->attached) tab_get_title(s, t, title, sizeof(title), 5000);
+    if (t && !t->closed) {
         bw_buf_puts(out, ",\"url\":");
         bw_buf_put_json_cstr(out, t->url);
         bw_buf_puts(out, ",\"title\":");
@@ -2250,6 +2451,7 @@ static int do_status(BwEngine *e, const BwJson *params, BwBuf *out) {
         bw_buf_puts(out, ",\"url\":null,\"title\":null,\"tabIndex\":null");
     }
     bw_buf_putc(out, '}');
+    if (t) tab_unref(t);
     return 1;
 }
 

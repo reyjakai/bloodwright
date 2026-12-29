@@ -245,7 +245,7 @@ int bw_aria_format_ex(const BwJson *nodes_arr, int interactive, int base_depth, 
         const BwJson *jbid = bw_json_get(jn, "backendDOMNodeId");
         if (jbid && jbid->type == BW_J_NUM) {
             a->has_backend_id = 1;
-            a->backend_id = (int64_t)jbid->u.n;
+            a->backend_id = bw_json_i64(jbid, 0);
         }
         const BwJson *jval = bw_json_get(bw_json_get(jn, "value"), "value");
         if (jval && jval->type != BW_J_NULL) {
@@ -355,10 +355,12 @@ int bw_aria_format_ex(const BwJson *nodes_arr, int interactive, int base_depth, 
                 char *norm_txt = normalize_text_alloc(raw.data ? raw.data : "");
                 char *norm_name = normalize_text_alloc(a->name);
                 char *norm_val = normalize_text_alloc(a->has_value && a->value_str ? a->value_str : "");
-                int is_inline = (a->name[0] == '\0' && !a->has_value && norm_txt[0] != '\0' && all_direct);
-                if (is_inline) inline_text = strdup(raw.data ? raw.data : "");
-                if (is_inline || strcmp(norm_txt, norm_name) == 0 || strcmp(norm_txt, norm_val) == 0) {
-                    for (size_t k = 0; k < tl.len; k++) nodes[tl.idxs[k]].visited = 1;
+                if (norm_txt && norm_name && norm_val) {
+                    int is_inline = (a->name[0] == '\0' && !a->has_value && norm_txt[0] != '\0' && all_direct);
+                    if (is_inline) inline_text = strdup(raw.data ? raw.data : "");
+                    if (is_inline || strcmp(norm_txt, norm_name) == 0 || strcmp(norm_txt, norm_val) == 0) {
+                        for (size_t k = 0; k < tl.len; k++) nodes[tl.idxs[k]].visited = 1;
+                    }
                 }
                 free(norm_txt); free(norm_name); free(norm_val);
                 bw_buf_free(&raw);

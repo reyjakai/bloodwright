@@ -201,7 +201,7 @@ function mergeFeatures(defaults, args) {
 
 export function launchArgs(engine, profile, {
   headless = true, args = [], lowMemory = true, chromiumSandbox, ignoreDefaultArgs = false, proxy,
-  autoplay = false, muteAudio = false, initialUrl,
+  autoplay = false, muteAudio = false, initialUrl, executablePath,
 } = {}, pipe = false) {
   if (typeof ignoreDefaultArgs !== 'boolean' && !Array.isArray(ignoreDefaultArgs)) {
     throw new TypeError('ignoreDefaultArgs must be a boolean or an array of flags');
@@ -217,6 +217,10 @@ export function launchArgs(engine, profile, {
     }
   }
   const hasInitialUrl = typeof initialUrl === 'string' && initialUrl.length > 0 && !opensPage(args);
+  const isHeadlessShell = typeof executablePath === 'string' && /chrome-headless-shell/i.test(executablePath);
+  const enableFeatures = isHeadlessShell
+    ? '--enable-features=SkipListAccountsWithoutGaiaCookies'
+    : '--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies';
   return [
     ...(pipe ? ['--remote-debugging-pipe'] : ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0']),
     '--user-data-dir=' + profile,
@@ -224,11 +228,11 @@ export function launchArgs(engine, profile, {
     ...(proxy ? proxyArgs(proxy) : []),
     ...(engine === 'chromium' ? mediaArgs(autoplay, muteAudio) : []),
     ...(engine !== 'chromium' ? [...args, ...defaults([hasInitialUrl ? initialUrl : 'about:blank'])] : mergeFeatures(defaults([
-      ...(headless ? ['--headless=new', ...chromiumHeadlessFlags] : []),
+      ...(headless ? [isHeadlessShell ? '--headless' : '--headless=new', ...chromiumHeadlessFlags] : []),
       '--no-first-run', '--no-default-browser-check',
       ...chromiumAutomationFlags,
       ...(opensPage(args) || hasInitialUrl ? [] : ['--no-startup-window']),
-      '--disable-dev-shm-usage', '--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies',
+      '--disable-dev-shm-usage', enableFeatures,
       ...(lowMemory ? chromiumLowMemoryFlags : []),
     ]), hasInitialUrl ? [...args, initialUrl] : args)),
   ];
@@ -329,7 +333,7 @@ async function launchLocal(options, pipeTransport, signal) {
     signal?.throwIfAborted();
     // Chromium exits when this pipe closes, so it cannot outlive a killed or crashed parent.
     const lifecyclePipe = browser.engine === 'chromium' && !pipeTransport;
-    const flags = launchArgs(browser.engine, profile, options, pipeTransport);
+    const flags = launchArgs(browser.engine, profile, { ...options, executablePath: browser.executablePath }, pipeTransport);
     // Blood Browser's own `about:blank` does not count; only a page the caller asked for does.
     startupPage = browser.engine === 'chromium' ? !flags.includes('--no-startup-window') : opensPage(options.args);
     child = spawn(browser.executablePath, lifecyclePipe ? ['--remote-debugging-pipe', ...flags] : flags, {

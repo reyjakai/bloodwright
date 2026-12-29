@@ -691,9 +691,10 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'KeyA' })).content[0].text, 'OK');
       assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Shift+KeyA' })).content[0].text, 'OK');
       assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Digit5' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Shift+Digit1' })).content[0].text, 'OK');
       assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Numpad1' })).content[0].text, 'OK');
       const cEvs = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__codeEvents' })).content[0].text).value;
-      assert.deepEqual(cEvs.map(e => [e.key, e.code]), [['a', 'KeyA'], ['A', 'KeyA'], ['5', 'Digit5'], ['1', 'Numpad1']]);
+      assert.deepEqual(cEvs.map(e => [e.key, e.code]), [['a', 'KeyA'], ['A', 'KeyA'], ['5', 'Digit5'], ['!', 'Digit1'], ['End', 'Numpad1']]);
 
       // 11. Eval Error serialization
       const errEv = JSON.parse((await mcp.callTool('browser_eval', { expression: 'new TypeError("bad input")' })).content[0].text).value;

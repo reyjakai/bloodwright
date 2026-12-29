@@ -211,17 +211,45 @@ static int read_windows_daemon_meta(const char *dir, int *out_port, char *out_to
 }
 #endif
 
+#ifdef _WIN32
+static void ipc_append_win_arg(char *dst, size_t cap, size_t *pos, const char *arg) {
+    if (*pos + 2 >= cap) return;
+    if (*pos > 0) dst[(*pos)++] = ' ';
+    dst[(*pos)++] = '"';
+    size_t bs = 0;
+    for (const char *p = arg; *p; p++) {
+        if (*p == '\\') { bs++; continue; }
+        if (*p == '"') {
+            for (size_t i = 0; i < bs * 2 + 1 && *pos + 2 < cap; i++) dst[(*pos)++] = '\\';
+            if (*pos + 2 < cap) dst[(*pos)++] = '"';
+            bs = 0;
+            continue;
+        }
+        for (size_t i = 0; i < bs && *pos + 2 < cap; i++) dst[(*pos)++] = '\\';
+        bs = 0;
+        if (*pos + 2 < cap) dst[(*pos)++] = *p;
+    }
+    for (size_t i = 0; i < bs * 2 && *pos + 2 < cap; i++) dst[(*pos)++] = '\\';
+    if (*pos + 1 < cap) dst[(*pos)++] = '"';
+    dst[*pos] = '\0';
+}
+#endif
+
 static int spawn_daemon_detached(const char *daemon_dir) {
     // Spawn THIS native Bloodwright binary directly with `--serve <daemon_dir>` (zero Node.js!).
-    char self[1024];
+    char self[4096];
 #ifdef _WIN32
     DWORD sn = GetModuleFileNameA(NULL, self, (DWORD)sizeof(self));
     if (sn == 0 || sn >= sizeof(self)) {
         set_err("Could not resolve bloodwright executable path");
         return 0;
     }
-    char cmdline[2400];
-    snprintf(cmdline, sizeof(cmdline), "\"%s\" --serve \"%s\"", self, daemon_dir);
+    char cmdline[8400];
+    size_t cpos = 0;
+    cmdline[0] = '\0';
+    ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, self);
+    ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, "--serve");
+    ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, daemon_dir);
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -300,8 +328,14 @@ static int64_t try_single_rpc(const char *dir, const char *req_id, const char *m
         set_err("Daemon directory must be a private directory owned by the current user");
         return -2;
     }
-    char sock_path[1024];
+    char sock_path[4200];
     snprintf(sock_path, sizeof(sock_path), "%s/daemon.sock", dir);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        set_err("Daemon socket path exceeds AF_UNIX maximum length");
+        return -2;
+    }
     bw_sock_t s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s == BW_INVALID_SOCK) return -2;
     if (timeout_ms > 0) {
@@ -311,10 +345,8 @@ static int64_t try_single_rpc(const char *dir, const char *req_id, const char *m
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     }
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
     if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(s);
         return -1;

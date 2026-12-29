@@ -610,7 +610,7 @@ pub fn main() -> u8
             } else if a.starts_with("--") {
                 write_err("bloodwright: Unknown option: ${a}\n")
                 return 1u8
-            } else if a.starts_with("-") && a.len > 1u64 && !(pos.len() >= 1u64 && pos[0u64] == "eval") {
+            } else if a.starts_with("-") && a.len > 1u64 && !(pos.len() >= 1u64 && pos[0u64] == "eval") && !(a.byte(1u64) >= 48u8 && a.byte(1u64) <= 57u8) {
                 write_err("bloodwright: Unknown option: ${a}\n")
                 return 1u8
             } else {

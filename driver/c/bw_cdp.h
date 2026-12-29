@@ -50,10 +50,11 @@ typedef struct {
     // Spawned browser process (optional; NULL/0 when attached via cdpUrl)
     int            owns_process;
     int            owns_profile;
-    char           profile_dir[1024];
+    char           profile_dir[4096];
 #ifdef _WIN32
     HANDLE         proc_handle;
     HANDLE         job_handle;
+    HANDLE         iocp_handle;
     DWORD          pid;
 #else
     int            pid;

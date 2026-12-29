@@ -859,6 +859,10 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
     for (size_t k = 0; k < raw_args->u.obj.len; k++) {
         const char *key = raw_args->u.obj.pairs[k].key;
         if (strcmp(key, "path") == 0 && safe_shot_path[0]) continue;
+        if (strcmp(key, "session") == 0) {
+            const BwJson *sv = raw_args->u.obj.pairs[k].val;
+            if (!sv || sv->type != BW_J_STR || sv->u.str.len == 0) continue;
+        }
         if (!first) bw_buf_putc(&merged_src, ',');
         first = 0;
         bw_buf_put_json_cstr(&merged_src, key);
@@ -871,7 +875,8 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
         bw_buf_puts(&merged_src, "\"path\":");
         bw_buf_put_json_cstr(&merged_src, safe_shot_path);
     }
-    if (!bw_json_has(raw_args, "session") && cfg->def_session[0]) {
+    const char *arg_sess = bw_json_str(bw_json_get(raw_args, "session"), "");
+    if (!arg_sess[0] && cfg->def_session[0]) {
         if (!first) bw_buf_putc(&merged_src, ',');
         first = 0;
         bw_buf_puts(&merged_src, "\"session\":");
@@ -978,6 +983,7 @@ typedef struct {
     char               name[256];
     BwEngine           eng;
     int                busy;
+    int                active_is_wait;
     int                abort_close;
     int                cancel_req;
     char               active_req_id[128];
@@ -989,6 +995,7 @@ typedef struct McpWork {
     McpBatch       *batch;      // optional shared batch aggregator
     size_t          batch_slot;
     int             is_close;
+    int             is_wait;
     int             cancelled;
     char            sess_name[256];
     char            req_id_key[128];
@@ -1029,11 +1036,37 @@ static int mcp_slot_cancel_check(void *ud, const char *session_name) {
 }
 
 // Caller MUST hold rt->mu!
+static int mcp_has_queued_for_session_locked(McpRuntime *rt, const char *sname) {
+    for (McpWork *w = rt->q_head; w; w = w->next) {
+        if (strcmp(w->sess_name, sname) == 0) return 1;
+    }
+    return 0;
+}
+
+// Caller MUST hold rt->mu! Reclaims any idle, closed session slots to prevent slot exhaustion.
+static void mcp_reclaim_idle_slots_locked(McpRuntime *rt) {
+    for (int i = 0; i < rt->session_count; ) {
+        McpSessionSlot *s = rt->sessions[i];
+        if (!s->busy && s->eng.count == 0 && !mcp_has_queued_for_session_locked(rt, s->name)) {
+            bw_engine_close_all(&s->eng);
+            free(s);
+            for (int j = i + 1; j < rt->session_count; j++) rt->sessions[j - 1] = rt->sessions[j];
+            rt->session_count--;
+        } else {
+            i++;
+        }
+    }
+}
+
+// Caller MUST hold rt->mu!
 static McpSessionSlot *mcp_get_or_create_slot_locked(McpRuntime *rt, const char *sname) {
     for (int i = 0; i < rt->session_count; i++) {
         if (strcmp(rt->sessions[i]->name, sname) == 0) return rt->sessions[i];
     }
-    if (rt->session_count >= BW_MCP_MAX_SESSIONS) return NULL;
+    if (rt->session_count >= BW_MCP_MAX_SESSIONS) {
+        mcp_reclaim_idle_slots_locked(rt);
+        if (rt->session_count >= BW_MCP_MAX_SESSIONS) return NULL;
+    }
     McpSessionSlot *slot = (McpSessionSlot *)calloc(1, sizeof(McpSessionSlot));
     if (!slot) return NULL;
     snprintf(slot->name, sizeof(slot->name), "%s", sname);
@@ -1157,6 +1190,7 @@ static void submit_single_mcp_req(McpRuntime *rt, const BwJson *req, McpBatch *b
     const BwJson *params = bw_json_get(req, "params");
     const char *tname = bw_json_str(bw_json_get(params, "name"), "");
     int is_close = (strcmp(tname, "browser_close") == 0);
+    int is_wait  = (strcmp(tname, "browser_wait") == 0);
     const char *sname = bw_json_str(bw_json_get(bw_json_get(params, "arguments"), "session"), NULL);
     if (!sname || !sname[0]) sname = rt->cfg.def_session[0] ? rt->cfg.def_session : "default";
 
@@ -1175,6 +1209,7 @@ static void submit_single_mcp_req(McpRuntime *rt, const BwJson *req, McpBatch *b
     w->batch = batch;
     w->batch_slot = batch_slot;
     w->is_close = is_close;
+    w->is_wait = is_wait;
     snprintf(w->sess_name, sizeof(w->sess_name), "%s", sname);
     serialize_id_key(bw_json_get(req, "id"), w->req_id_key, sizeof(w->req_id_key));
 
@@ -1205,7 +1240,9 @@ static void submit_single_mcp_req(McpRuntime *rt, const BwJson *req, McpBatch *b
         bw_buf_free(&eb);
         return;
     }
-    if (is_close && slot->busy) {
+    // Only interrupt an active browser_wait when NO earlier queued ops are ahead of browser_close!
+    // Never abort an in-flight browser_open or pipelined browser_eval ahead of browser_close.
+    if (is_close && slot->busy && slot->active_is_wait && !mcp_has_queued_for_session_locked(rt, sname)) {
         slot->abort_close = 1;
     }
 
@@ -1290,8 +1327,9 @@ static void *mcp_worker_main(void *arg)
                     w = cur;
                     slot = s;
                     slot->busy = 1;
+                    slot->active_is_wait = w->is_wait;
                     slot->cancel_req = 0;
-                    if (w->is_close) slot->abort_close = 0;
+                    slot->abort_close = 0;
                     snprintf(slot->active_req_id, sizeof(slot->active_req_id), "%s", w->req_id_key);
                     break;
                 }
@@ -1325,9 +1363,12 @@ static void *mcp_worker_main(void *arg)
 
         bw_mu_lock(&rt->mu);
         slot->busy = 0;
+        slot->active_is_wait = 0;
+        slot->abort_close = 0;
         slot->cancel_req = 0;
         slot->active_req_id[0] = '\0';
         rt->in_flight--;
+        if (slot->eng.count == 0) mcp_reclaim_idle_slots_locked(rt);
         bw_cv_broadcast(&rt->cv);
         bw_mu_unlock(&rt->mu);
     }
@@ -1858,12 +1899,17 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     }
 #else
     unlink(sock_path);
-    srv = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (srv < 0) { unlink(pid_file); return 1; }
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "Daemon socket path exceeds AF_UNIX maximum length: %s\n", sock_path);
+        unlink(pid_file);
+        return 1;
+    }
+    srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (srv < 0) { unlink(pid_file); return 1; }
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 64) != 0) {
         close(srv);
         unlink(pid_file);
