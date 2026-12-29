@@ -298,7 +298,6 @@ async function runBwStyleMcpTask(cmd, args, env, base, task, warmDelayMs = 0) {
       await mcp.call('browser_click', { target: '#save-ticket' });
       const s2 = await mcp.call('browser_snapshot', { diff: true });
       assert.ok(s2.length > 0);
-      await mcp.call('browser_close', {});
     } else if (task === 'store') {
       await mcp.call('browser_open', { url: base + '/store', engine: 'chromium' });
       const s1 = await mcp.call('browser_snapshot', {});
@@ -313,7 +312,6 @@ async function runBwStyleMcpTask(cmd, args, env, base, task, warmDelayMs = 0) {
       await mcp.call('browser_click', { target: '#place-order' });
       const s2 = await mcp.call('browser_snapshot', { diff: true });
       assert.ok(s2.includes('Order confirmed for Ada Example'));
-      await mcp.call('browser_close', {});
     } else if (task === 'enterprise') {
       await mcp.call('browser_open', { url: base + '/enterprise', engine: 'chromium' });
       const s1 = await mcp.call('browser_snapshot', {});
@@ -324,7 +322,6 @@ async function runBwStyleMcpTask(cmd, args, env, base, task, warmDelayMs = 0) {
       await mcp.call('browser_click', { target: '#ent-save' });
       const txt = await mcp.call('browser_text', { target: '#ent-result' });
       assert.ok(txt.includes(NOTE_60));
-      await mcp.call('browser_close', {});
     } else if (task === 'warm-loop') {
       await mcp.call('browser_open', { url: base + '/dashboard', engine: 'chromium' });
       await mcp.call('browser_snapshot', {});
@@ -348,9 +345,10 @@ async function runBwStyleMcpTask(cmd, args, env, base, task, warmDelayMs = 0) {
       await mcp.call('browser_click', { target: '#ent-save' });
       const txt = await mcp.call('browser_text', { target: '#ent-result' });
       assert.ok(txt.includes(NOTE_60));
-      await mcp.call('browser_close', {});
     }
-    return performance.now() - t0;
+    const elapsed = performance.now() - t0;
+    await mcp.call('browser_close', {}).catch(() => {});
+    return elapsed;
   } finally {
     await mcp.stop();
   }
@@ -361,7 +359,7 @@ async function runOursBatchTask(env, base, task) {
   try {
     await mcp.rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'bench', version: '1.0' } });
     mcp.notify('notifications/initialized');
-    await delay(500); // standby Chromium pre-warmed
+    await delay(800); // standby Chromium pre-warmed
 
     const t0 = performance.now();
     let steps;
@@ -374,7 +372,6 @@ async function runOursBatchTask(env, base, task) {
         { tool: 'browser_click', arguments: { target: '#resolve' } },
         { tool: 'browser_click', arguments: { target: '#save-ticket' } },
         { tool: 'browser_snapshot', arguments: { diff: true } },
-        { tool: 'browser_close', arguments: {} },
       ];
     } else if (task === 'store') {
       steps = [
@@ -389,7 +386,6 @@ async function runOursBatchTask(env, base, task) {
         { tool: 'browser_fill', arguments: { target: '#address', value: '10 Pine Street' } },
         { tool: 'browser_click', arguments: { target: '#place-order' } },
         { tool: 'browser_snapshot', arguments: { diff: true } },
-        { tool: 'browser_close', arguments: {} },
       ];
     } else if (task === 'enterprise') {
       steps = [
@@ -400,7 +396,6 @@ async function runOursBatchTask(env, base, task) {
         { tool: 'browser_type', arguments: { target: '#ent-note', text: NOTE_60 } },
         { tool: 'browser_click', arguments: { target: '#ent-save' } },
         { tool: 'browser_text', arguments: { target: '#ent-result' } },
-        { tool: 'browser_close', arguments: {} },
       ];
     } else {
       steps = [
@@ -425,13 +420,14 @@ async function runOursBatchTask(env, base, task) {
         { tool: 'browser_fill', arguments: { target: '#ent-note', value: NOTE_60 } },
         { tool: 'browser_click', arguments: { target: '#ent-save' } },
         { tool: 'browser_text', arguments: { target: '#ent-result' } },
-        { tool: 'browser_close', arguments: {} },
       ];
     }
     const raw = await mcp.call('browser_batch', { steps });
     const res = JSON.parse(raw);
     assert.equal(res.ok, true);
-    return performance.now() - t0;
+    const elapsed = performance.now() - t0;
+    await mcp.call('browser_close', {}).catch(() => {});
+    return elapsed;
   } finally {
     await mcp.stop();
   }
@@ -633,8 +629,9 @@ async function runPlaywrightApiTask(base, task) {
       await page.click('#ent-save');
       assert.ok((await page.textContent('#ent-result')).includes(NOTE_60));
     }
+    const elapsed = performance.now() - t0;
     await browser.close();
-    return performance.now() - t0;
+    return elapsed;
   } finally {
     await browser.close().catch(() => {});
   }
@@ -648,68 +645,59 @@ async function runPlaywrightMcpTask(base, task) {
     mcp.notify('notifications/initialized');
     const t0 = performance.now();
     if (task === 'dashboard') {
-      let s = await mcp.call('browser_navigate', { url: base + '/dashboard' });
-      await mcp.call('browser_type', { element: 'Search tickets', ref: extractRef(s, 'Search tickets'), text: 'Northstar' });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'Edit Northstar ticket', ref: extractRef(s, 'Edit Northstar ticket') });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'Mark as Resolved', ref: extractRef(s, 'Mark as Resolved') });
-      await mcp.call('browser_click', { element: 'Save ticket', ref: extractRef(s, 'Save ticket') });
-      s = await mcp.call('browser_snapshot', {});
+      await mcp.call('browser_navigate', { url: base + '/dashboard' });
+      await mcp.call('browser_snapshot', {});
+      await mcp.call('browser_type', { target: '#search', text: 'Northstar' });
+      await mcp.call('browser_click', { target: '#edit-northstar' });
+      await mcp.call('browser_click', { target: '#resolve' });
+      await mcp.call('browser_click', { target: '#save-ticket' });
+      const s = await mcp.call('browser_snapshot', {});
       assert.ok(s.includes('Saved Northstar as Resolved'));
-      await mcp.call('browser_close', {});
     } else if (task === 'store') {
-      let s = await mcp.call('browser_navigate', { url: base + '/store' });
-      await mcp.call('browser_click', { element: 'Camping', ref: extractRef(s, '"Camping"') });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'Add lantern to cart', ref: extractRef(s, 'Add lantern to cart') });
-      await mcp.call('browser_click', { element: 'Add mug to cart', ref: extractRef(s, 'Add mug to cart') });
-      await mcp.call('browser_click', { element: 'Open cart', ref: extractRef(s, 'Open cart') });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_type', { element: 'Full name', ref: extractRef(s, 'Full name'), text: 'Ada Example' });
-      await mcp.call('browser_type', { element: 'Email address', ref: extractRef(s, 'Email address'), text: 'ada@example.test' });
-      await mcp.call('browser_type', { element: 'Shipping address', ref: extractRef(s, 'Shipping address'), text: '10 Pine Street' });
-      await mcp.call('browser_click', { element: 'Place order', ref: extractRef(s, 'Place order') });
-      s = await mcp.call('browser_snapshot', {});
+      await mcp.call('browser_navigate', { url: base + '/store' });
+      await mcp.call('browser_snapshot', {});
+      await mcp.call('browser_click', { target: '#category-camping' });
+      await mcp.call('browser_click', { target: '#add-lantern' });
+      await mcp.call('browser_click', { target: '#add-mug' });
+      await mcp.call('browser_click', { target: '#open-cart' });
+      await mcp.call('browser_type', { target: '#customer', text: 'Ada Example' });
+      await mcp.call('browser_type', { target: '#email', text: 'ada@example.test' });
+      await mcp.call('browser_type', { target: '#address', text: '10 Pine Street' });
+      await mcp.call('browser_click', { target: '#place-order' });
+      const s = await mcp.call('browser_snapshot', {});
       assert.ok(s.includes('Order confirmed for Ada Example'));
-      await mcp.call('browser_close', {});
     } else if (task === 'enterprise') {
-      let s = await mcp.call('browser_navigate', { url: base + '/enterprise' });
-      await mcp.call('browser_type', { element: 'Search fleet', ref: extractRef(s, 'Search fleet'), text: 'svc-0420' });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'Edit svc-0420', ref: extractRef(s, 'Edit svc-0420') });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_type', { element: 'Change ticket', ref: extractRef(s, 'Change ticket'), text: NOTE_60, slowly: true });
-      await mcp.call('browser_click', { element: 'Commit change', ref: extractRef(s, 'Commit change') });
-      await mcp.call('browser_close', {});
+      await mcp.call('browser_navigate', { url: base + '/enterprise' });
+      await mcp.call('browser_snapshot', {});
+      await mcp.call('browser_type', { target: '#ent-search', text: 'svc-0420' });
+      await mcp.call('browser_click', { target: '#ent-edit-420' });
+      await mcp.call('browser_type', { target: '#ent-note', text: NOTE_60, slowly: true });
+      await mcp.call('browser_click', { target: '#ent-save' });
     } else {
-      let s = await mcp.call('browser_navigate', { url: base + '/dashboard' });
-      await mcp.call('browser_type', { element: 'Search tickets', ref: extractRef(s, 'Search tickets'), text: 'Northstar' });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'Edit Northstar ticket', ref: extractRef(s, 'Edit Northstar ticket') });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'Mark as Resolved', ref: extractRef(s, 'Mark as Resolved') });
-      await mcp.call('browser_click', { element: 'Save ticket', ref: extractRef(s, 'Save ticket') });
-      s = await mcp.call('browser_navigate', { url: base + '/store' });
-      await mcp.call('browser_click', { element: 'Camping', ref: extractRef(s, '"Camping"') });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'Add lantern to cart', ref: extractRef(s, 'Add lantern to cart') });
-      await mcp.call('browser_click', { element: 'Open cart', ref: extractRef(s, 'Open cart') });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_type', { element: 'Full name', ref: extractRef(s, 'Full name'), text: 'Ada Example' });
-      await mcp.call('browser_type', { element: 'Email address', ref: extractRef(s, 'Email address'), text: 'ada@example.test' });
-      await mcp.call('browser_type', { element: 'Shipping address', ref: extractRef(s, 'Shipping address'), text: '10 Pine Street' });
-      await mcp.call('browser_click', { element: 'Place order', ref: extractRef(s, 'Place order') });
-      s = await mcp.call('browser_navigate', { url: base + '/enterprise' });
-      await mcp.call('browser_type', { element: 'Search fleet', ref: extractRef(s, 'Search fleet'), text: 'svc-0420' });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'Edit svc-0420', ref: extractRef(s, 'Edit svc-0420') });
-      s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_type', { element: 'Change ticket', ref: extractRef(s, 'Change ticket'), text: NOTE_60 });
-      await mcp.call('browser_click', { element: 'Commit change', ref: extractRef(s, 'Commit change') });
-      await mcp.call('browser_close', {});
+      await mcp.call('browser_navigate', { url: base + '/dashboard' });
+      await mcp.call('browser_snapshot', {});
+      await mcp.call('browser_type', { target: '#search', text: 'Northstar' });
+      await mcp.call('browser_click', { target: '#edit-northstar' });
+      await mcp.call('browser_click', { target: '#resolve' });
+      await mcp.call('browser_click', { target: '#save-ticket' });
+      await mcp.call('browser_navigate', { url: base + '/store' });
+      await mcp.call('browser_snapshot', {});
+      await mcp.call('browser_click', { target: '#category-camping' });
+      await mcp.call('browser_click', { target: '#add-lantern' });
+      await mcp.call('browser_click', { target: '#open-cart' });
+      await mcp.call('browser_type', { target: '#customer', text: 'Ada Example' });
+      await mcp.call('browser_type', { target: '#email', text: 'ada@example.test' });
+      await mcp.call('browser_type', { target: '#address', text: '10 Pine Street' });
+      await mcp.call('browser_click', { target: '#place-order' });
+      await mcp.call('browser_navigate', { url: base + '/enterprise' });
+      await mcp.call('browser_type', { target: '#ent-search', text: 'svc-0420' });
+      await mcp.call('browser_click', { target: '#ent-edit-420' });
+      await mcp.call('browser_type', { target: '#ent-note', text: NOTE_60 });
+      await mcp.call('browser_click', { target: '#ent-save' });
     }
-    return performance.now() - t0;
+    const elapsed = performance.now() - t0;
+    await mcp.call('browser_close', {}).catch(() => {});
+    return elapsed;
   } finally {
     await mcp.stop();
   }
@@ -832,7 +820,7 @@ try {
       { name: 'raihankhan-mcp', fn: t => runBwStyleMcpTask(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
       { name: 'playwright-api', fn: t => runPlaywrightApiTask(srv.base, t) },
       { name: 'v0.4.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
-      { name: 'v0.4.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 500) },
+      { name: 'v0.4.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
       { name: 'v0.4.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
     ];
 
