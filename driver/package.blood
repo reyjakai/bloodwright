@@ -6,7 +6,14 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["bw_*"]
         windows: Link {
-            c_sources: ["c/bw_ipc.c"]
+            c_sources: [
+                "c/bw_ipc.c",
+                "c/bw_json.c",
+                "c/bw_aria.c",
+                "c/bw_cdp.c",
+                "c/bw_engine.c",
+                "c/bw_mcp_daemon.c"
+            ]
             include_dirs: ["c"]
             c_flags: [
                 "-O3",
@@ -18,7 +25,14 @@ Package {
             libs: ["ws2_32", "advapi32"]
         }
         linux: Link {
-            c_sources: ["c/bw_ipc.c"]
+            c_sources: [
+                "c/bw_ipc.c",
+                "c/bw_json.c",
+                "c/bw_aria.c",
+                "c/bw_cdp.c",
+                "c/bw_engine.c",
+                "c/bw_mcp_daemon.c"
+            ]
             include_dirs: ["c"]
             c_flags: [
                 "-O3",
@@ -26,7 +40,7 @@ Package {
                 "-Wno-unused-parameter",
                 "-Wno-sign-compare"
             ]
-            libs: []
+            libs: ["m"]
         }
     } }
 }

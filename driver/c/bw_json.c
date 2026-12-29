@@ -1,0 +1,538 @@
+// bw_json.c — Fast zero-dependency RFC-8259 JSON parser/serializer, BwBuf, Base64 & SHA-1.
+
+#include "bw_json.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void bw_buf_init(BwBuf *b, size_t initial_cap) {
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+    if (initial_cap > 0) bw_buf_reserve(b, initial_cap);
+}
+
+void bw_buf_free(BwBuf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+void bw_buf_reset(BwBuf *b) {
+    b->len = 0;
+    if (b->data) b->data[0] = '\0';
+}
+
+int bw_buf_reserve(BwBuf *b, size_t extra) {
+    size_t need = b->len + extra + 1;
+    if (need <= b->cap) return 1;
+    size_t nc = b->cap ? b->cap : 256;
+    while (nc < need) nc = nc < (1u << 20) ? nc * 2 : nc + (1u << 20);
+    char *nb = (char *)realloc(b->data, nc);
+    if (!nb) return 0;
+    b->data = nb;
+    b->cap = nc;
+    return 1;
+}
+
+int bw_buf_append(BwBuf *b, const char *s, size_t n) {
+    if (!bw_buf_reserve(b, n)) return 0;
+    if (n > 0 && s) memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return 1;
+}
+
+int bw_buf_puts(BwBuf *b, const char *s) {
+    if (!s) return 1;
+    return bw_buf_append(b, s, strlen(s));
+}
+
+int bw_buf_putc(BwBuf *b, char c) {
+    if (!bw_buf_reserve(b, 1)) return 0;
+    b->data[b->len++] = c;
+    b->data[b->len] = '\0';
+    return 1;
+}
+
+int bw_buf_put_i64(BwBuf *b, int64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+    return n > 0 ? bw_buf_append(b, tmp, (size_t)n) : 0;
+}
+
+int bw_buf_put_f64(BwBuf *b, double v) {
+    if (!isfinite(v)) return bw_buf_puts(b, "null");
+    char tmp[64];
+    int n = snprintf(tmp, sizeof(tmp), "%.15g", v);
+    return n > 0 ? bw_buf_append(b, tmp, (size_t)n) : 0;
+}
+
+int bw_buf_put_json_str(BwBuf *b, const char *s, size_t n) {
+    if (!bw_buf_reserve(b, n + 16)) return 0;
+    bw_buf_putc(b, '"');
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+        case '"':  bw_buf_append(b, "\\\"", 2); break;
+        case '\\': bw_buf_append(b, "\\\\", 2); break;
+        case '\b': bw_buf_append(b, "\\b", 2); break;
+        case '\f': bw_buf_append(b, "\\f", 2); break;
+        case '\n': bw_buf_append(b, "\\n", 2); break;
+        case '\r': bw_buf_append(b, "\\r", 2); break;
+        case '\t': bw_buf_append(b, "\\t", 2); break;
+        default:
+            if (c < 0x20) {
+                char esc[8];
+                snprintf(esc, sizeof(esc), "\\u%04x", c);
+                bw_buf_append(b, esc, 6);
+            } else {
+                bw_buf_putc(b, (char)c);
+            }
+            break;
+        }
+    }
+    return bw_buf_putc(b, '"');
+}
+
+int bw_buf_put_json_cstr(BwBuf *b, const char *s) {
+    if (!s) return bw_buf_puts(b, "\"\"");
+    return bw_buf_put_json_str(b, s, strlen(s));
+}
+
+// ============================================================================
+// JSON Parser
+// ============================================================================
+
+typedef struct {
+    const char *s;
+    size_t      len;
+    size_t      pos;
+    int         depth;
+} JParser;
+
+static void skip_ws(JParser *p) {
+    while (p->pos < p->len) {
+        char c = p->s[p->pos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') p->pos++;
+        else break;
+    }
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static void append_utf8(BwBuf *b, uint32_t cp) {
+    if (cp < 0x80) {
+        bw_buf_putc(b, (char)cp);
+    } else if (cp < 0x800) {
+        bw_buf_putc(b, (char)(0xC0 | (cp >> 6)));
+        bw_buf_putc(b, (char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        bw_buf_putc(b, (char)(0xE0 | (cp >> 12)));
+        bw_buf_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        bw_buf_putc(b, (char)(0x80 | (cp & 0x3F)));
+    } else {
+        bw_buf_putc(b, (char)(0xF0 | (cp >> 18)));
+        bw_buf_putc(b, (char)(0x80 | ((cp >> 12) & 0x3F)));
+        bw_buf_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        bw_buf_putc(b, (char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static int parse_hex4(JParser *p, uint32_t *out) {
+    if (p->pos + 4 > p->len) return 0;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        int h = hex_val(p->s[p->pos + i]);
+        if (h < 0) return 0;
+        v = (v << 4) | (uint32_t)h;
+    }
+    p->pos += 4;
+    *out = v;
+    return 1;
+}
+
+static char *parse_string_raw(JParser *p, size_t *out_len) {
+    if (p->pos >= p->len || p->s[p->pos] != '"') return NULL;
+    p->pos++;
+    size_t start = p->pos;
+    // Fast scan when no backslash escapes exist
+    while (p->pos < p->len) {
+        unsigned char c = (unsigned char)p->s[p->pos];
+        if (c == '"') {
+            size_t n = p->pos - start;
+            char *r = (char *)malloc(n + 1);
+            if (!r) return NULL;
+            if (n > 0) memcpy(r, p->s + start, n);
+            r[n] = '\0';
+            p->pos++;
+            if (out_len) *out_len = n;
+            return r;
+        }
+        if (c == '\\') break;
+        if (c < 0x20) return NULL;
+        p->pos++;
+    }
+    BwBuf b;
+    bw_buf_init(&b, (p->pos - start) + 32);
+    if (p->pos > start) bw_buf_append(&b, p->s + start, p->pos - start);
+    while (p->pos < p->len) {
+        unsigned char c = (unsigned char)p->s[p->pos++];
+        if (c == '"') {
+            if (out_len) *out_len = b.len;
+            if (!b.data) { char *e = (char *)calloc(1, 1); return e; }
+            return b.data;
+        }
+        if (c < 0x20) { bw_buf_free(&b); return NULL; }
+        if (c == '\\') {
+            if (p->pos >= p->len) { bw_buf_free(&b); return NULL; }
+            char esc = p->s[p->pos++];
+            switch (esc) {
+            case '"':  bw_buf_putc(&b, '"'); break;
+            case '\\': bw_buf_putc(&b, '\\'); break;
+            case '/':  bw_buf_putc(&b, '/'); break;
+            case 'b':  bw_buf_putc(&b, '\b'); break;
+            case 'f':  bw_buf_putc(&b, '\f'); break;
+            case 'n':  bw_buf_putc(&b, '\n'); break;
+            case 'r':  bw_buf_putc(&b, '\r'); break;
+            case 't':  bw_buf_putc(&b, '\t'); break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (!parse_hex4(p, &cp)) { bw_buf_free(&b); return NULL; }
+                if (cp >= 0xD800 && cp <= 0xDBFF && p->pos + 6 <= p->len &&
+                    p->s[p->pos] == '\\' && p->s[p->pos + 1] == 'u') {
+                    p->pos += 2;
+                    uint32_t lo = 0;
+                    if (parse_hex4(p, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                    }
+                }
+                append_utf8(&b, cp);
+                break;
+            }
+            default: bw_buf_free(&b); return NULL;
+            }
+        } else {
+            bw_buf_putc(&b, (char)c);
+        }
+    }
+    bw_buf_free(&b);
+    return NULL;
+}
+
+static BwJson *parse_val(JParser *p);
+
+static BwJson *parse_arr(JParser *p) {
+    p->pos++; // '['
+    BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
+    if (!j) return NULL;
+    j->type = BW_J_ARR;
+    skip_ws(p);
+    if (p->pos < p->len && p->s[p->pos] == ']') { p->pos++; return j; }
+    while (p->pos < p->len) {
+        BwJson *item = parse_val(p);
+        if (!item) { bw_json_free(j); return NULL; }
+        if (j->u.arr.len == j->u.arr.cap) {
+            size_t nc = j->u.arr.cap ? j->u.arr.cap * 2 : 8;
+            BwJson **ni = (BwJson **)realloc(j->u.arr.items, nc * sizeof(BwJson *));
+            if (!ni) { bw_json_free(item); bw_json_free(j); return NULL; }
+            j->u.arr.items = ni;
+            j->u.arr.cap = nc;
+        }
+        j->u.arr.items[j->u.arr.len++] = item;
+        skip_ws(p);
+        if (p->pos < p->len && p->s[p->pos] == ',') { p->pos++; continue; }
+        if (p->pos < p->len && p->s[p->pos] == ']') { p->pos++; return j; }
+        break;
+    }
+    bw_json_free(j);
+    return NULL;
+}
+
+static BwJson *parse_obj(JParser *p) {
+    p->pos++; // '{'
+    BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
+    if (!j) return NULL;
+    j->type = BW_J_OBJ;
+    skip_ws(p);
+    if (p->pos < p->len && p->s[p->pos] == '}') { p->pos++; return j; }
+    while (p->pos < p->len) {
+        skip_ws(p);
+        char *key = parse_string_raw(p, NULL);
+        if (!key) { bw_json_free(j); return NULL; }
+        skip_ws(p);
+        if (p->pos >= p->len || p->s[p->pos] != ':') { free(key); bw_json_free(j); return NULL; }
+        p->pos++;
+        BwJson *val = parse_val(p);
+        if (!val) { free(key); bw_json_free(j); return NULL; }
+        if (j->u.obj.len == j->u.obj.cap) {
+            size_t nc = j->u.obj.cap ? j->u.obj.cap * 2 : 8;
+            BwJsonKV *np = (BwJsonKV *)realloc(j->u.obj.pairs, nc * sizeof(BwJsonKV));
+            if (!np) { free(key); bw_json_free(val); bw_json_free(j); return NULL; }
+            j->u.obj.pairs = np;
+            j->u.obj.cap = nc;
+        }
+        j->u.obj.pairs[j->u.obj.len].key = key;
+        j->u.obj.pairs[j->u.obj.len].val = val;
+        j->u.obj.len++;
+        skip_ws(p);
+        if (p->pos < p->len && p->s[p->pos] == ',') { p->pos++; continue; }
+        if (p->pos < p->len && p->s[p->pos] == '}') { p->pos++; return j; }
+        break;
+    }
+    bw_json_free(j);
+    return NULL;
+}
+
+static BwJson *parse_val(JParser *p) {
+    if (p->depth > 128) return NULL;
+    skip_ws(p);
+    if (p->pos >= p->len) return NULL;
+    char c = p->s[p->pos];
+    if (c == '{') { p->depth++; BwJson *r = parse_obj(p); p->depth--; return r; }
+    if (c == '[') { p->depth++; BwJson *r = parse_arr(p); p->depth--; return r; }
+    if (c == '"') {
+        size_t sl = 0;
+        char *s = parse_string_raw(p, &sl);
+        if (!s) return NULL;
+        BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
+        if (!j) { free(s); return NULL; }
+        j->type = BW_J_STR;
+        j->u.str.s = s;
+        j->u.str.len = sl;
+        return j;
+    }
+    if (c == 't' && p->pos + 4 <= p->len && memcmp(p->s + p->pos, "true", 4) == 0) {
+        p->pos += 4;
+        BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
+        if (j) { j->type = BW_J_BOOL; j->u.b = 1; }
+        return j;
+    }
+    if (c == 'f' && p->pos + 5 <= p->len && memcmp(p->s + p->pos, "false", 5) == 0) {
+        p->pos += 5;
+        BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
+        if (j) { j->type = BW_J_BOOL; j->u.b = 0; }
+        return j;
+    }
+    if (c == 'n' && p->pos + 4 <= p->len && memcmp(p->s + p->pos, "null", 4) == 0) {
+        p->pos += 4;
+        BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
+        if (j) j->type = BW_J_NULL;
+        return j;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        size_t start = p->pos;
+        if (p->s[p->pos] == '-') p->pos++;
+        while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
+        if (p->pos < p->len && p->s[p->pos] == '.') {
+            p->pos++;
+            while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
+        }
+        if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+            p->pos++;
+            if (p->pos < p->len && (p->s[p->pos] == '+' || p->s[p->pos] == '-')) p->pos++;
+            while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
+        }
+        char tmp[64];
+        size_t nl = p->pos - start;
+        if (nl == 0 || nl >= sizeof(tmp)) return NULL;
+        memcpy(tmp, p->s + start, nl);
+        tmp[nl] = '\0';
+        char *ep = NULL;
+        double val = strtod(tmp, &ep);
+        if (ep != tmp + nl) return NULL;
+        BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
+        if (j) { j->type = BW_J_NUM; j->u.n = val; }
+        return j;
+    }
+    return NULL;
+}
+
+BwJson *bw_json_parse(const char *src, size_t len) {
+    if (!src || len == 0) return NULL;
+    JParser p = { src, len, 0, 0 };
+    BwJson *v = parse_val(&p);
+    if (!v) return NULL;
+    skip_ws(&p);
+    if (p.pos != p.len) { bw_json_free(v); return NULL; }
+    return v;
+}
+
+void bw_json_free(BwJson *v) {
+    if (!v) return;
+    if (v->type == BW_J_STR) {
+        free(v->u.str.s);
+    } else if (v->type == BW_J_ARR) {
+        for (size_t i = 0; i < v->u.arr.len; i++) bw_json_free(v->u.arr.items[i]);
+        free(v->u.arr.items);
+    } else if (v->type == BW_J_OBJ) {
+        for (size_t i = 0; i < v->u.obj.len; i++) {
+            free(v->u.obj.pairs[i].key);
+            bw_json_free(v->u.obj.pairs[i].val);
+        }
+        free(v->u.obj.pairs);
+    }
+    free(v);
+}
+
+const BwJson *bw_json_get(const BwJson *obj, const char *key) {
+    if (!obj || obj->type != BW_J_OBJ || !key) return NULL;
+    for (size_t i = 0; i < obj->u.obj.len; i++) {
+        if (strcmp(obj->u.obj.pairs[i].key, key) == 0) return obj->u.obj.pairs[i].val;
+    }
+    return NULL;
+}
+
+int bw_json_has(const BwJson *obj, const char *key) {
+    return bw_json_get(obj, key) != NULL;
+}
+
+const char *bw_json_str(const BwJson *v, const char *fallback) {
+    return (v && v->type == BW_J_STR && v->u.str.s) ? v->u.str.s : fallback;
+}
+
+int bw_json_bool(const BwJson *v, int fallback) {
+    return (v && v->type == BW_J_BOOL) ? v->u.b : fallback;
+}
+
+int64_t bw_json_i64(const BwJson *v, int64_t fallback) {
+    return (v && v->type == BW_J_NUM) ? (int64_t)v->u.n : fallback;
+}
+
+double bw_json_f64(const BwJson *v, double fallback) {
+    return (v && v->type == BW_J_NUM) ? v->u.n : fallback;
+}
+
+void bw_json_serialize(const BwJson *v, BwBuf *out) {
+    if (!v || v->type == BW_J_NULL) { bw_buf_puts(out, "null"); return; }
+    switch (v->type) {
+    case BW_J_BOOL: bw_buf_puts(out, v->u.b ? "true" : "false"); break;
+    case BW_J_NUM:  bw_buf_put_f64(out, v->u.n); break;
+    case BW_J_STR:  bw_buf_put_json_str(out, v->u.str.s, v->u.str.len); break;
+    case BW_J_ARR:
+        bw_buf_putc(out, '[');
+        for (size_t i = 0; i < v->u.arr.len; i++) {
+            if (i > 0) bw_buf_putc(out, ',');
+            bw_json_serialize(v->u.arr.items[i], out);
+        }
+        bw_buf_putc(out, ']');
+        break;
+    case BW_J_OBJ:
+        bw_buf_putc(out, '{');
+        for (size_t i = 0; i < v->u.obj.len; i++) {
+            if (i > 0) bw_buf_putc(out, ',');
+            bw_buf_put_json_cstr(out, v->u.obj.pairs[i].key);
+            bw_buf_putc(out, ':');
+            bw_json_serialize(v->u.obj.pairs[i].val, out);
+        }
+        bw_buf_putc(out, '}');
+        break;
+    default: bw_buf_puts(out, "null"); break;
+    }
+}
+
+// ============================================================================
+// Base64 & SHA-1 (RFC 6455 WebSocket Handshake + PNG decoding)
+// ============================================================================
+
+size_t bw_base64_encode(const uint8_t *in, size_t in_len, char *out) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i = 0, o = 0;
+    while (i + 2 < in_len) {
+        uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i+1] << 8) | in[i+2];
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = tbl[(v >> 6) & 63];
+        out[o++] = tbl[v & 63];
+        i += 3;
+    }
+    if (i < in_len) {
+        uint32_t v = (uint32_t)in[i] << 16;
+        if (i + 1 < in_len) v |= (uint32_t)in[i+1] << 8;
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = (i + 1 < in_len) ? tbl[(v >> 6) & 63] : '=';
+        out[o++] = '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+
+uint8_t *bw_base64_decode(const char *in, size_t in_len, size_t *out_len) {
+    static int8_t dec[256];
+    static int init = 0;
+    if (!init) {
+        memset(dec, -1, sizeof(dec));
+        for (int i = 'A'; i <= 'Z'; i++) dec[i] = (int8_t)(i - 'A');
+        for (int i = 'a'; i <= 'z'; i++) dec[i] = (int8_t)(26 + i - 'a');
+        for (int i = '0'; i <= '9'; i++) dec[i] = (int8_t)(52 + i - '0');
+        dec[(int)'+'] = 62; dec[(int)'/'] = 63;
+        init = 1;
+    }
+    uint8_t *out = (uint8_t *)malloc((in_len * 3) / 4 + 4);
+    if (!out) return NULL;
+    size_t o = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < in_len; i++) {
+        int8_t v = dec[(unsigned char)in[i]];
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[o++] = (uint8_t)((acc >> bits) & 0xFF);
+        }
+    }
+    if (out_len) *out_len = o;
+    return out;
+}
+
+static inline uint32_t rol32(uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
+
+void bw_sha1(const uint8_t *data, size_t len, uint8_t out[20]) {
+    uint32_t h0 = 0x67452301u, h1 = 0xEFCDAB89u, h2 = 0x98BADCFEu, h3 = 0x10325476u, h4 = 0xC3D2E1F0u;
+    size_t bit_len = len * 8;
+    size_t padded = ((len + 9 + 63) / 64) * 64;
+    uint8_t *buf = (uint8_t *)calloc(1, padded);
+    if (!buf) return;
+    memcpy(buf, data, len);
+    buf[len] = 0x80;
+    for (int i = 0; i < 8; i++) buf[padded - 1 - i] = (uint8_t)((bit_len >> (i * 8)) & 0xFF);
+    for (size_t off = 0; off < padded; off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++) {
+            w[i] = ((uint32_t)buf[off + i*4] << 24) | ((uint32_t)buf[off + i*4 + 1] << 16) |
+                   ((uint32_t)buf[off + i*4 + 2] << 8) | buf[off + i*4 + 3];
+        }
+        for (int i = 16; i < 80; i++) w[i] = rol32(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
+        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20)      { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d;            k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else             { f = b ^ c ^ d;            k = 0xCA62C1D6u; }
+            uint32_t t = rol32(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rol32(b, 30); b = a; a = t;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    }
+    free(buf);
+    uint32_t hs[5] = { h0, h1, h2, h3, h4 };
+    for (int i = 0; i < 5; i++) {
+        out[i*4+0] = (uint8_t)(hs[i] >> 24);
+        out[i*4+1] = (uint8_t)(hs[i] >> 16);
+        out[i*4+2] = (uint8_t)(hs[i] >> 8);
+        out[i*4+3] = (uint8_t)(hs[i]);
+    }
+}

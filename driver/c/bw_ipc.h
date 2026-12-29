@@ -31,8 +31,17 @@ int32_t bw_default_daemon_dir(uint8_t *out_buf, size_t out_cap);
 // Resolves a relative path to absolute path into out_buf.
 int32_t bw_resolve_path(const uint8_t *in_path, size_t in_len, uint8_t *out_buf, size_t out_cap);
 
-// Runs the Node cli.js passthrough for `mcp` or `test` subcommands, returning child exit code.
+// Runs the Node cli.js passthrough for `test` subcommand, returning child exit code.
 int32_t bw_exec_passthrough(const uint8_t *args_nul_sep, size_t args_len);
+
+// Runs the 100% native MCP JSON-RPC 2.0 stdio server (zero Node.js).
+int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
+                   const uint8_t *engine, size_t engine_len,
+                   const uint8_t *cdp_url, size_t cdp_len,
+                   int32_t headed, int32_t timeout_ms);
+
+// Runs the 100% native Bloodwright daemon server (zero Node.js).
+int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_timeout_ms);
 
 #ifdef __cplusplus
 }

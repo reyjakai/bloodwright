@@ -179,19 +179,28 @@ export class DirectPage extends EventEmitter {
 
   title() { return this.evaluate('document.title'); }
 
-  async #navigate(action, timeout, waitUntil = 'domcontentloaded') {
+  async #navigate(action, timeout, waitUntil = 'load') {
     const milliseconds = operationTimeout(timeout);
     await this.attach();
     const signal = milliseconds
       ? AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(milliseconds)])
       : this.#lifetime.signal;
-    const readyEvents = waitUntil === 'load' ? new Set(['load']) : new Set(['DOMContentLoaded', 'load']);
+    const readyEvents = waitUntil === 'domcontentloaded'
+      ? new Set(['DOMContentLoaded', 'load'])
+      : waitUntil === 'commit'
+        ? new Set(['commit', 'DOMContentLoaded', 'load'])
+        : new Set(['load']);
     let matches = () => false;
     const events = [];
     const { promise, resolve, reject } = Promise.withResolvers();
     void promise.catch(() => {});
     const onProtocol = (method, params) => {
       if ((params?.frameId ?? params?.frame?.id) !== this.#frameId) return;
+      if (waitUntil === 'commit' && method === 'Page.frameNavigated') {
+        if (matches(method, params)) resolve();
+        else events.push([method, params]);
+        return;
+      }
       if (method !== 'Page.navigatedWithinDocument'
           && !(method === 'Page.lifecycleEvent' && readyEvents.has(params.name))
           && !(method === 'Page.frameNavigated' && params.type === 'BackForwardCacheRestore')) return;
@@ -209,7 +218,8 @@ export class DirectPage extends EventEmitter {
       matches = navigation === undefined
         ? () => true
         : (method, params) => navigation.loaderId
-          ? method === 'Page.lifecycleEvent' && params.loaderId === navigation.loaderId
+          ? (waitUntil === 'commit' && method === 'Page.frameNavigated' && params.frame?.loaderId === navigation.loaderId)
+            || (method === 'Page.lifecycleEvent' && params.loaderId === navigation.loaderId)
           : method === 'Page.navigatedWithinDocument';
       if (!events.some(args => matches(...args))) await promise;
     } finally {
@@ -325,18 +335,99 @@ export class DirectPage extends EventEmitter {
   }
 }
 
-// Fast single-round-trip CSS selector target: eliminates objectId allocation,
+// Playwright-compatible in-page selector resolver for DirectSelector (supports CSS,
+// text=, role=role[name="..."], :has-text(...), xpath=, css=, and >> chaining).
+const pwQueryHelper = `function __bwQuery(root, raw) {
+  const parts = raw.split(/\\s*>>\\s*/);
+  let scopes = [root];
+  for (let step of parts) {
+    step = step.trim();
+    const next = [];
+    const seen = new Set();
+    const push = el => { if (el && !seen.has(el)) { seen.add(el); next.push(el); } };
+    for (const sc of scopes) {
+      if (step.startsWith('xpath=')) {
+        const xp = step.slice(6);
+        const it = document.evaluate(xp, sc, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        for (let i = 0; i < it.snapshotLength; i++) push(it.snapshotItem(i));
+      } else if (step.startsWith('text=')) {
+        let q = step.slice(5).trim();
+        const exact = (q.startsWith('"') && q.endsWith('"')) || (q.startsWith("'") && q.endsWith("'"));
+        if (exact) q = q.slice(1, -1);
+        const ql = q.toLowerCase();
+        const all = sc.querySelectorAll('*');
+        for (const el of all) {
+          if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+          const t = (el.innerText ?? el.textContent ?? '').trim();
+          const hit = exact ? t === q : t.toLowerCase().includes(ql);
+          if (hit) {
+            let childHit = false;
+            for (const c of el.children) {
+              const ct = (c.innerText ?? c.textContent ?? '').trim();
+              if (exact ? ct === q : ct.toLowerCase().includes(ql)) { childHit = true; break; }
+            }
+            if (!childHit) push(el);
+          }
+        }
+      } else if (step.startsWith('role=')) {
+        const m = /^role=([a-z]+)(?:\\[name=(?:"([^"]*)"|'([^']*)')\\])?/i.exec(step);
+        if (m) {
+          const wantRole = m[1].toLowerCase();
+          const wantName = m[2] ?? m[3];
+          const roleMap = {
+            button: 'button, [role="button"], input[type="button"], input[type="submit"]',
+            link: 'a[href], [role="link"]',
+            textbox: 'input:not([type]), input[type="text"], input[type="search"], input[type="email"], input[type="url"], input[type="tel"], input[type="password"], textarea, [role="textbox"]',
+            checkbox: 'input[type="checkbox"], [role="checkbox"]',
+            combobox: 'select, [role="combobox"]',
+            heading: 'h1, h2, h3, h4, h5, h6, [role="heading"]',
+            tab: '[role="tab"]',
+          };
+          const cand = sc.querySelectorAll(roleMap[wantRole] || ('[role="' + wantRole + '"]'));
+          for (const el of cand) {
+            if (wantName === undefined) { push(el); continue; }
+            const lbl = el.getAttribute('aria-label')
+              || (el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]')?.textContent)
+              || el.closest('label')?.textContent
+              || el.textContent || el.value || '';
+            if (lbl.trim().includes(wantName)) push(el);
+          }
+        }
+      } else if (step.includes(':has-text(')) {
+        const hm = /^(.*?):has-text\\((?:"([^"]*)"|'([^']*)')\\)$/.exec(step);
+        if (hm) {
+          const base = hm[1].trim() || '*';
+          const needle = (hm[2] ?? hm[3] ?? '').toLowerCase();
+          for (const el of sc.querySelectorAll(base)) {
+            if ((el.innerText ?? el.textContent ?? '').toLowerCase().includes(needle)) push(el);
+          }
+        }
+      } else {
+        const css = step.startsWith('css=') ? step.slice(4) : step;
+        for (const el of sc.querySelectorAll(css)) push(el);
+      }
+    }
+    scopes = next;
+  }
+  return scopes;
+}`;
+
+// Fast single-round-trip CSS / Playwright selector target: eliminates objectId allocation,
 // DOM.scrollIntoViewIfNeeded, DOM.getContentQuads, and Runtime.releaseObject round-trips!
 class DirectSelector {
   constructor(page, selector) {
     this.page = page;
     this.selector = selector;
+    this.isPlainCss = !/(?:^|>>\s*)(?:text=|role=|xpath=|css=)|:has-text\(|>>/.test(selector);
   }
 
   async #evalCheck(state, bodySrc, timeout) {
     const until = deadline(timeout);
+    const lookup = this.isPlainCss
+      ? `const matches = document.querySelectorAll(${JSON.stringify(this.selector)});`
+      : `${pwQueryHelper}\n      const matches = __bwQuery(document, ${JSON.stringify(this.selector)});`;
     const expr = `(() => {
-      const matches = document.querySelectorAll(${JSON.stringify(this.selector)});
+      ${lookup}
       if (matches.length > 1) throw new Error('CSS selector matched multiple elements');
       const el = matches[0];
       if (!el || !el.isConnected) return { ready: false };

@@ -1,0 +1,75 @@
+#pragma once
+
+#include "bw_aria.h"
+#include "bw_cdp.h"
+#include "bw_json.h"
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    char            target_id[128];
+    char            session_id[128];
+    char            frame_id[128];
+    char            url[4096];
+    int             attached;
+    int             closed;
+    BwAriaSnapshot  last_snap;
+    int             has_snap;
+} BwTab;
+
+typedef struct {
+    char            name[256];
+    BwCdp           cdp;
+    int             has_browser_ctx;
+    char            browser_ctx_id[128];
+
+    // Selection options used to open this session
+    char            opt_engine[32];
+    char            opt_exec[1024];
+    char            opt_cdp_url[1024];
+    int             opt_headless;
+
+    BwTab         **tabs;
+    size_t          tab_count;
+    size_t          tab_cap;
+    BwTab          *active_tab;
+
+    // Navigation wait state (active during goto/reload/back/forward)
+    int             nav_waiting;
+    int             nav_done;
+    char            nav_frame_id[128];
+    char            nav_loader_id[128];
+    int             nav_want_dcl;
+    int             nav_want_commit;
+    int             nav_expect_same_doc;
+    int             nav_any_match;
+    // Buffered events while waiting for Page.navigate reply
+    int             nav_seen_load;
+    int             nav_seen_dcl;
+    int             nav_seen_commit;
+    int             nav_seen_same_doc;
+    char            nav_last_loader[128];
+} BwSession;
+
+typedef struct {
+    BwSession     **sessions;
+    size_t          count;
+    size_t          cap;
+    char            profile_dir[1024];
+} BwEngine;
+
+void bw_engine_init(BwEngine *e, const char *profile_dir);
+void bw_engine_close_all(BwEngine *e);
+
+// Dispatches a session method (`open`, `snapshot`, `click`, `fill`, `type`, `press`,
+// `hover`, `select`, `text`, `eval`, `screenshot`, `back`, `forward`, `reload`,
+// `tabs`, `newTab`, `switchTab`, `closeTab`, `wait`, `listSessions`, `status`, `close`).
+// On success: returns 1, writes JSON result into `out_json` (or leaves empty with *out_has_result=0
+// when the method returns JS `undefined`).
+// On error: returns 0, writes error message into `err_buf`.
+int bw_engine_dispatch(BwEngine *e,
+                       const char *method,
+                       const BwJson *params,
+                       BwBuf *out_json,
+                       int *out_has_result,
+                       char *err_buf, size_t err_cap);

@@ -1,0 +1,116 @@
+#pragma once
+
+#include "bw_json.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <windows.h>
+typedef SOCKET bw_sock_t;
+#define BW_BAD_SOCK INVALID_SOCKET
+#else
+typedef int bw_sock_t;
+#define BW_BAD_SOCK (-1)
+#endif
+
+typedef enum {
+    BW_CDP_NONE = 0,
+    BW_CDP_WS,
+    BW_CDP_PIPE
+} BwCdpTransport;
+
+typedef void (*BwCdpEventCb)(void *userdata, const char *session_id,
+                             const char *method, const BwJson *params);
+
+typedef struct {
+    int64_t id;
+    BwJson *result;    // owned; NULL until arrived
+    char   *error_msg; // owned if CDP returned error
+    int     done;
+} BwCdpPending;
+
+typedef struct {
+    BwCdpTransport transport;
+    int            connected;
+    int            disconnected;
+
+    // WebSocket transport
+    bw_sock_t      sock;
+    BwBuf          rx_raw;
+    BwBuf          ws_frag;
+    int            ws_frag_op;
+
+    // Pipe transport (Linux --remote-debugging-pipe: fd 3 write, fd 4 read)
+    int            pipe_wfd;
+    int            pipe_rfd;
+
+    // Spawned browser process (optional; NULL/0 when attached via cdpUrl)
+    int            owns_process;
+    int            owns_profile;
+    char           profile_dir[1024];
+#ifdef _WIN32
+    HANDLE         proc_handle;
+    HANDLE         job_handle;
+    DWORD          pid;
+#else
+    int            pid;
+#endif
+
+    // RPC multiplexing
+    int64_t        next_id;
+    BwCdpPending  *pending;
+    size_t         pending_len;
+    size_t         pending_cap;
+
+    // Event callback
+    BwCdpEventCb   on_event;
+    void          *event_ud;
+} BwCdp;
+
+// Timing helpers
+double bw_now_ms(void);
+void   bw_sleep_ms(int ms);
+void   bw_random_hex(char *out, size_t n_bytes);
+void   bw_mkdir_p(const char *path);
+void   bw_rmdir_rf(const char *path);
+
+// Browser binary discovery (matches launcher.js + prefers Chromium in auto mode)
+int bw_discover_browser(const char *engine, const char *exec_override,
+                        char *out_path, size_t out_cap, int *out_is_blood);
+
+// Launch local browser OR attach to cdp_url (ws:// or http://)
+int bw_cdp_launch(BwCdp *c,
+                  const char *engine,
+                  const char *exec_override,
+                  const char *cdp_url,
+                  int headless,
+                  int low_memory,
+                  const char *profile_root,
+                  const char *initial_url,
+                  int timeout_ms,
+                  char *err_buf, size_t err_cap);
+
+void bw_cdp_close(BwCdp *c);
+
+// Pipelined async send: queues command and returns its id (>0), or 0 on error.
+int64_t bw_cdp_send_async(BwCdp *c, const char *session_id,
+                          const char *method, const char *params_json,
+                          char *err_buf, size_t err_cap);
+
+// Wait for a previously queued id. Returns owned BwJson* (result object) on success,
+// or NULL with err_buf filled on error/timeout/disconnect.
+BwJson *bw_cdp_wait_id(BwCdp *c, int64_t id, int timeout_ms,
+                       char *err_buf, size_t err_cap);
+
+// Discard/forget a pending id (for fire-and-forget commands like Runtime.releaseObject).
+void bw_cdp_forget_id(BwCdp *c, int64_t id);
+
+// Convenience synchronous send + wait.
+BwJson *bw_cdp_call(BwCdp *c, const char *session_id,
+                    const char *method, const char *params_json,
+                    int timeout_ms, char *err_buf, size_t err_cap);
+
+// Poll for incoming CDP messages/events for up to timeout_ms. Returns 1 if any message
+// was processed, 0 on timeout, -1 on disconnect/error.
+int bw_cdp_poll(BwCdp *c, int timeout_ms);

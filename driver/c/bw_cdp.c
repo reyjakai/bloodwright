@@ -1,0 +1,1564 @@
+// bw_cdp.c — Native Cross-Platform Browser Launcher & Multiplexed CDP Transport
+// Windows: Win32 Job Object + stderr DevTools URL + Winsock2 TCP_NODELAY RFC 6455 WebSocket
+// Linux:   POSIX process group + PR_SET_PDEATHSIG + --remote-debugging-pipe (fd 3/4) + WS fallback
+
+#include "bw_cdp.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#else
+#include <dirent.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define _strdup strdup
+#endif
+
+// ============================================================================
+// Timing, Random, Filesystem Helpers
+// ============================================================================
+
+double bw_now_ms(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = {0};
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
+
+void bw_sleep_ms(int ms) {
+    if (ms <= 0) return;
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static uint64_t g_rng_state = 0;
+
+static uint32_t bw_rand_u32(void) {
+    if (g_rng_state == 0) {
+        uint64_t seed = (uint64_t)time(NULL) ^ ((uint64_t)(uintptr_t)&g_rng_state << 13);
+#ifdef _WIN32
+        seed ^= (uint64_t)GetCurrentProcessId() * 2654435761ULL;
+        seed ^= (uint64_t)GetTickCount64() << 17;
+#else
+        int fd = open("/dev/urandom", O_RDONLY);
+        if (fd >= 0) {
+            uint64_t u = 0;
+            if (read(fd, &u, sizeof(u)) == (ssize_t)sizeof(u)) seed ^= u;
+            close(fd);
+        }
+        seed ^= (uint64_t)getpid() * 2654435761ULL;
+#endif
+        g_rng_state = seed ? seed : 0x9e3779b97f4a7c15ULL;
+    }
+    uint64_t x = g_rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    g_rng_state = x;
+    return (uint32_t)((x * 0x2545F4914F6CDD1DULL) >> 32);
+}
+
+void bw_random_hex(char *out, size_t n_bytes) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < n_bytes; i++) {
+        uint8_t b = (uint8_t)(bw_rand_u32() & 0xff);
+        out[i * 2]     = hex[b >> 4];
+        out[i * 2 + 1] = hex[b & 0xf];
+    }
+    out[n_bytes * 2] = '\0';
+}
+
+void bw_mkdir_p(const char *path) {
+    char tmp[1024];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) return;
+    memcpy(tmp, path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+#ifdef _WIN32
+            if (i == 2 && tmp[1] == ':') continue;
+#endif
+            char ch = tmp[i];
+            tmp[i] = '\0';
+#ifdef _WIN32
+            _mkdir(tmp);
+#else
+            mkdir(tmp, 0700);
+#endif
+            tmp[i] = ch;
+        }
+    }
+#ifdef _WIN32
+    _mkdir(tmp);
+#else
+    mkdir(tmp, 0700);
+#endif
+}
+
+void bw_rmdir_rf(const char *path) {
+    if (!path || !path[0]) return;
+#ifdef _WIN32
+    char pattern[1050];
+    snprintf(pattern, sizeof(pattern), "%s\\*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            char sub[1050];
+            snprintf(sub, sizeof(sub), "%s\\%s", path, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                bw_rmdir_rf(sub);
+            } else {
+                SetFileAttributesA(sub, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileA(sub);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryA(path);
+#else
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+            char sub[1050];
+            snprintf(sub, sizeof(sub), "%s/%s", path, e->d_name);
+            struct stat st;
+            if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode)) {
+                bw_rmdir_rf(sub);
+            } else {
+                unlink(sub);
+            }
+        }
+        closedir(d);
+    }
+    rmdir(path);
+#endif
+}
+
+// ============================================================================
+// Browser Discovery
+// ============================================================================
+
+static int is_exec_file(const char *p) {
+    if (!p || !p[0]) return 0;
+#ifdef _WIN32
+    DWORD a = GetFileAttributesA(p);
+    return (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+#else
+    struct stat st;
+    return (stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, X_OK) == 0) ? 1 : 0;
+#endif
+}
+
+static int find_in_path(const char *name, char *out, size_t cap) {
+    if (!name || !name[0]) return 0;
+    if (strchr(name, '/') || strchr(name, '\\')) {
+        if (is_exec_file(name)) { snprintf(out, cap, "%s", name); return 1; }
+        return 0;
+    }
+    const char *path_env = getenv("PATH");
+    if (!path_env) return 0;
+#ifdef _WIN32
+    char sep = ';';
+#else
+    char sep = ':';
+#endif
+    const char *p = path_env;
+    while (*p) {
+        const char *e = strchr(p, sep);
+        size_t dl = e ? (size_t)(e - p) : strlen(p);
+        if (dl > 0 && dl + strlen(name) + 8 < cap) {
+            char cand[1024];
+            memcpy(cand, p, dl);
+            cand[dl] = '\0';
+            while (dl > 0 && (cand[dl - 1] == '/' || cand[dl - 1] == '\\')) cand[--dl] = '\0';
+#ifdef _WIN32
+            snprintf(out, cap, "%s\\%s", cand, name);
+            if (is_exec_file(out)) return 1;
+            if (!strstr(name, ".exe")) {
+                snprintf(out, cap, "%s\\%s.exe", cand, name);
+                if (is_exec_file(out)) return 1;
+            }
+#else
+            snprintf(out, cap, "%s/%s", cand, name);
+            if (is_exec_file(out)) return 1;
+#endif
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    return 0;
+}
+
+static int find_t3_headless_shell(char *out, size_t cap) {
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+    if (!home) return 0;
+    char base[1024];
+    snprintf(base, sizeof(base), "%s\\.t3\\tools\\chrome-headless-shell\\win64\\*", home);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(base, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int found = 0;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.') {
+            char cand[1024];
+            snprintf(cand, sizeof(cand), "%s\\.t3\\tools\\chrome-headless-shell\\win64\\%s\\chrome-headless-shell.exe",
+                     home, fd.cFileName);
+            if (is_exec_file(cand)) { snprintf(out, cap, "%s", cand); found = 1; }
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return found;
+#else
+    const char *home = getenv("HOME");
+    if (!home) return 0;
+    char base[1024];
+    snprintf(base, sizeof(base), "%s/.t3/tools/chrome-headless-shell/linux64", home);
+    DIR *d = opendir(base);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char cand[1024];
+        snprintf(cand, sizeof(cand), "%s/%s/chrome-headless-shell", base, e->d_name);
+        if (is_exec_file(cand)) { snprintf(out, cap, "%s", cand); found = 1; }
+    }
+    closedir(d);
+    return found;
+#endif
+}
+
+static int find_blood_browser(char *out, size_t cap) {
+    if (find_in_path("blood-browser", out, cap)) return 1;
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+    if (home) {
+        char cand[1024];
+        snprintf(cand, sizeof(cand), "%s\\.local\\bin\\blood-browser.exe", home);
+        if (is_exec_file(cand)) { snprintf(out, cap, "%s", cand); return 1; }
+    }
+#else
+    const char *home = getenv("HOME");
+    if (home) {
+        char cand[1024];
+        snprintf(cand, sizeof(cand), "%s/.local/bin/blood-browser", home);
+        if (is_exec_file(cand)) { snprintf(out, cap, "%s", cand); return 1; }
+    }
+#endif
+    return 0;
+}
+
+static int find_chromium_browser(char *out, size_t cap) {
+#ifdef _WIN32
+    // Prefer chrome-headless-shell if installed (fastest cold start!), else Edge/Chrome/Brave.
+    const char *paths[] = {
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+        NULL
+    };
+    const char *names[] = { "chrome-headless-shell", "chrome", "msedge", "chromium", "brave", NULL };
+    if (find_t3_headless_shell(out, cap)) return 1;
+    for (int i = 0; paths[i]; i++) {
+        if (is_exec_file(paths[i])) { snprintf(out, cap, "%s", paths[i]); return 1; }
+    }
+    const char *la = getenv("LOCALAPPDATA");
+    if (la) {
+        char c1[1024];
+        snprintf(c1, sizeof(c1), "%s\\Google\\Chrome\\Application\\chrome.exe", la);
+        if (is_exec_file(c1)) { snprintf(out, cap, "%s", c1); return 1; }
+        snprintf(c1, sizeof(c1), "%s\\Microsoft\\Edge\\Application\\msedge.exe", la);
+        if (is_exec_file(c1)) { snprintf(out, cap, "%s", c1); return 1; }
+    }
+    for (int i = 0; names[i]; i++) {
+        if (find_in_path(names[i], out, cap)) return 1;
+    }
+#else
+    if (find_t3_headless_shell(out, cap)) return 1;
+    const char *names[] = {
+        "chrome-headless-shell", "google-chrome", "google-chrome-stable",
+        "chromium", "chromium-browser", "brave-browser", "microsoft-edge", NULL
+    };
+    for (int i = 0; names[i]; i++) {
+        if (find_in_path(names[i], out, cap)) return 1;
+    }
+    const char *paths[] = {
+        "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium", "/usr/bin/chromium-browser",
+        "/usr/bin/brave-browser", "/usr/bin/microsoft-edge", NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        if (is_exec_file(paths[i])) { snprintf(out, cap, "%s", paths[i]); return 1; }
+    }
+#endif
+    return 0;
+}
+
+static int path_is_blood_browser(const char *p) {
+    if (!p) return 0;
+    return strstr(p, "blood-browser") != NULL;
+}
+
+int bw_discover_browser(const char *engine, const char *exec_override,
+                        char *out_path, size_t out_cap, int *out_is_blood) {
+    if (out_is_blood) *out_is_blood = 0;
+    const char *eng = (engine && engine[0]) ? engine : "auto";
+    if (exec_override && exec_override[0]) {
+        if (is_exec_file(exec_override) || find_in_path(exec_override, out_path, out_cap)) {
+            if (is_exec_file(exec_override)) snprintf(out_path, out_cap, "%s", exec_override);
+            if (out_is_blood) *out_is_blood = path_is_blood_browser(out_path);
+            return 1;
+        }
+        return 0;
+    }
+    const char *envp = getenv("BLOODWRIGHT_BROWSER_PATH");
+    if (envp && envp[0]) {
+        if (is_exec_file(envp)) {
+            snprintf(out_path, out_cap, "%s", envp);
+            if (out_is_blood) *out_is_blood = path_is_blood_browser(out_path);
+            return 1;
+        }
+        if (find_in_path(envp, out_path, out_cap)) {
+            if (out_is_blood) *out_is_blood = path_is_blood_browser(out_path);
+            return 1;
+        }
+    }
+    if (strcmp(eng, "blood") == 0) {
+        if (find_blood_browser(out_path, out_cap)) {
+            if (out_is_blood) *out_is_blood = 1;
+            return 1;
+        }
+        return 0;
+    }
+    if (find_chromium_browser(out_path, out_cap)) {
+        if (out_is_blood) *out_is_blood = 0;
+        return 1;
+    }
+    if (strcmp(eng, "auto") == 0 && find_blood_browser(out_path, out_cap)) {
+        if (out_is_blood) *out_is_blood = 1;
+        return 1;
+    }
+    return 0;
+}
+
+// ============================================================================
+// Socket & RFC 6455 WebSocket Client
+// ============================================================================
+
+static void wsa_ensure(void) {
+#ifdef _WIN32
+    static int inited = 0;
+    if (!inited) {
+        WSADATA wd;
+        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) inited = 1;
+    }
+#endif
+}
+
+static void sock_close(bw_sock_t s) {
+    if (s == BW_BAD_SOCK) return;
+#ifdef _WIN32
+    closesocket(s);
+#else
+    close(s);
+#endif
+}
+
+static bw_sock_t tcp_connect_host(const char *host, int port, int timeout_ms) {
+    wsa_ensure();
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", port);
+    if (getaddrinfo(host, port_s, &hints, &res) != 0 || !res) return BW_BAD_SOCK;
+
+    bw_sock_t s = BW_BAD_SOCK;
+    for (struct addrinfo *rp = res; rp; rp = rp->ai_next) {
+        s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s == BW_BAD_SOCK) continue;
+        int one = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+        if (timeout_ms > 0) {
+#ifdef _WIN32
+            DWORD tv = (DWORD)timeout_ms;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+#else
+            struct timeval tv;
+            tv.tv_sec = timeout_ms / 1000;
+            tv.tv_usec = (timeout_ms % 1000) * 1000;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+        }
+        if (connect(s, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
+        sock_close(s);
+        s = BW_BAD_SOCK;
+    }
+    freeaddrinfo(res);
+    return s;
+}
+
+static int sock_send_all(bw_sock_t s, const uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+#ifdef _WIN32
+        int n = send(s, (const char *)(buf + sent), (int)(len - sent), 0);
+#else
+        ssize_t n = send(s, buf + sent, len - sent, MSG_NOSIGNAL);
+#endif
+        if (n <= 0) return 0;
+        sent += (size_t)n;
+    }
+    return 1;
+}
+
+static int parse_url_parts(const char *url, char *scheme, size_t sc,
+                           char *host, size_t hc, int *port,
+                           char *path, size_t pc) {
+    const char *sep = strstr(url, "://");
+    if (!sep) return 0;
+    size_t sl = (size_t)(sep - url);
+    if (sl >= sc) return 0;
+    memcpy(scheme, url, sl);
+    scheme[sl] = '\0';
+    for (size_t i = 0; i < sl; i++) scheme[i] = (char)tolower((unsigned char)scheme[i]);
+
+    const char *p = sep + 3;
+    const char *slash = strchr(p, '/');
+    const char *host_end = slash ? slash : p + strlen(p);
+    if (slash) snprintf(path, pc, "%s", slash);
+    else snprintf(path, pc, "/");
+
+    if (*p == '[') {
+        const char *rb = strchr(p, ']');
+        if (!rb || rb > host_end) return 0;
+        size_t hl = (size_t)(rb - (p + 1));
+        if (hl >= hc) return 0;
+        memcpy(host, p + 1, hl);
+        host[hl] = '\0';
+        if (rb + 1 < host_end && rb[1] == ':') *port = atoi(rb + 2);
+        else *port = (strcmp(scheme, "https") == 0 || strcmp(scheme, "wss") == 0) ? 443 : 80;
+    } else {
+        const char *colon = memchr(p, ':', (size_t)(host_end - p));
+        size_t hl = colon ? (size_t)(colon - p) : (size_t)(host_end - p);
+        if (hl == 0 || hl >= hc) return 0;
+        memcpy(host, p, hl);
+        host[hl] = '\0';
+        if (colon) *port = atoi(colon + 1);
+        else *port = (strcmp(scheme, "https") == 0 || strcmp(scheme, "wss") == 0) ? 443 : 80;
+    }
+    return (*port > 0 && *port <= 65535);
+}
+
+static int resolve_http_cdp_url(const char *http_url, char *out_ws, size_t out_cap, int timeout_ms) {
+    char scheme[16], host[256], path[512];
+    int port = 0;
+    if (!parse_url_parts(http_url, scheme, sizeof(scheme), host, sizeof(host), &port, path, sizeof(path)))
+        return 0;
+    bw_sock_t s = tcp_connect_host(host, port, timeout_ms);
+    if (s == BW_BAD_SOCK) return 0;
+    char req[512];
+    int rn = snprintf(req, sizeof(req),
+                      "GET /json/version HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+                      host, port);
+    if (!sock_send_all(s, (const uint8_t *)req, (size_t)rn)) { sock_close(s); return 0; }
+    BwBuf resp;
+    bw_buf_init(&resp, 4096);
+    char chunk[2048];
+    for (;;) {
+#ifdef _WIN32
+        int n = recv(s, chunk, sizeof(chunk), 0);
+#else
+        ssize_t n = recv(s, chunk, sizeof(chunk), 0);
+#endif
+        if (n <= 0) break;
+        bw_buf_append(&resp, chunk, (size_t)n);
+        if (resp.len > 65536) break;
+    }
+    sock_close(s);
+    char *hdr_end = strstr(resp.data, "\r\n\r\n");
+    int ok = 0;
+    if (hdr_end) {
+        const char *body = hdr_end + 4;
+        BwJson *j = bw_json_parse(body, resp.len - (size_t)(body - resp.data));
+        if (j) {
+            const char *ws = bw_json_str(bw_json_get(j, "webSocketDebuggerUrl"), NULL);
+            if (ws && ws[0]) {
+                snprintf(out_ws, out_cap, "%s", ws);
+                ok = 1;
+            }
+            bw_json_free(j);
+        }
+    }
+    bw_buf_free(&resp);
+    return ok;
+}
+
+static int ws_connect_url(BwCdp *c, const char *ws_url, int timeout_ms, char *err_buf, size_t err_cap) {
+    char scheme[16], host[256], path[1024];
+    int port = 0;
+    if (!parse_url_parts(ws_url, scheme, sizeof(scheme), host, sizeof(host), &port, path, sizeof(path))) {
+        snprintf(err_buf, err_cap, "Invalid WebSocket URL: %s", ws_url);
+        return 0;
+    }
+    bw_sock_t s = tcp_connect_host(host, port, timeout_ms);
+    if (s == BW_BAD_SOCK) {
+        snprintf(err_buf, err_cap, "Failed to connect to CDP WebSocket %s:%d", host, port);
+        return 0;
+    }
+    uint8_t nonce[16];
+    for (int i = 0; i < 16; i++) nonce[i] = (uint8_t)(bw_rand_u32() & 0xff);
+    char key_b64[32];
+    bw_base64_encode(nonce, 16, key_b64);
+
+    char req[2048];
+    int rn = snprintf(req, sizeof(req),
+                      "GET %s HTTP/1.1\r\n"
+                      "Host: %s:%d\r\n"
+                      "Upgrade: websocket\r\n"
+                      "Connection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: %s\r\n"
+                      "Sec-WebSocket-Version: 13\r\n\r\n",
+                      path, host, port, key_b64);
+    if (!sock_send_all(s, (const uint8_t *)req, (size_t)rn)) {
+        sock_close(s);
+        snprintf(err_buf, err_cap, "WebSocket handshake send failed");
+        return 0;
+    }
+
+    // Read HTTP 101 response header; preserve any trailing WebSocket frame bytes in rx_raw!
+    BwBuf hdr;
+    bw_buf_init(&hdr, 1024);
+    char *end = NULL;
+    char tmp[1024];
+    double until = bw_now_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
+    while (!end && bw_now_ms() < until) {
+#ifdef _WIN32
+        int n = recv(s, tmp, sizeof(tmp), 0);
+#else
+        ssize_t n = recv(s, tmp, sizeof(tmp), 0);
+#endif
+        if (n <= 0) break;
+        bw_buf_append(&hdr, tmp, (size_t)n);
+        end = strstr(hdr.data, "\r\n\r\n");
+        if (hdr.len > 16384) break;
+    }
+    if (!end || strncmp(hdr.data, "HTTP/1.1 101", 12) != 0) {
+        bw_buf_free(&hdr);
+        sock_close(s);
+        snprintf(err_buf, err_cap, "CDP WebSocket upgrade failed");
+        return 0;
+    }
+    size_t hdr_bytes = (size_t)(end + 4 - hdr.data);
+    bw_buf_init(&c->rx_raw, 65536);
+    bw_buf_init(&c->ws_frag, 65536);
+    if (hdr.len > hdr_bytes) {
+        bw_buf_append(&c->rx_raw, hdr.data + hdr_bytes, hdr.len - hdr_bytes);
+    }
+    bw_buf_free(&hdr);
+
+    // Clear blocking timeouts; we use select/poll for clean per-call timeouts.
+#ifdef _WIN32
+    DWORD zero = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&zero, sizeof(zero));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&zero, sizeof(zero));
+#else
+    struct timeval tv = {0, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+    c->transport = BW_CDP_WS;
+    c->sock = s;
+    c->connected = 1;
+    c->disconnected = 0;
+    return 1;
+}
+
+static int ws_send_frame(BwCdp *c, uint8_t opcode, const uint8_t *payload, size_t len) {
+    uint8_t hdr[14];
+    size_t hlen = 0;
+    hdr[hlen++] = (uint8_t)(0x80 | (opcode & 0x0f));
+    if (len <= 125) {
+        hdr[hlen++] = (uint8_t)(0x80 | len);
+    } else if (len <= 65535) {
+        hdr[hlen++] = 0x80 | 126;
+        hdr[hlen++] = (uint8_t)((len >> 8) & 0xff);
+        hdr[hlen++] = (uint8_t)(len & 0xff);
+    } else {
+        hdr[hlen++] = 0x80 | 127;
+        for (int i = 7; i >= 0; i--) hdr[hlen++] = (uint8_t)(((uint64_t)len >> (i * 8)) & 0xff);
+    }
+    uint32_t m = bw_rand_u32();
+    uint8_t mask[4] = { (uint8_t)(m), (uint8_t)(m >> 8), (uint8_t)(m >> 16), (uint8_t)(m >> 24) };
+    memcpy(hdr + hlen, mask, 4);
+    hlen += 4;
+
+    uint8_t *frame = (uint8_t *)malloc(hlen + len);
+    if (!frame) return 0;
+    memcpy(frame, hdr, hlen);
+    for (size_t i = 0; i < len; i++) frame[hlen + i] = payload[i] ^ mask[i & 3];
+    int ok = sock_send_all(c->sock, frame, hlen + len);
+    free(frame);
+    return ok;
+}
+
+// ============================================================================
+// Incoming CDP Message Dispatch
+// ============================================================================
+
+static void handle_cdp_json_msg(BwCdp *c, const char *msg, size_t len) {
+    BwJson *j = bw_json_parse(msg, len);
+    if (!j) return;
+    const BwJson *idv = bw_json_get(j, "id");
+    if (idv && idv->type == BW_J_NUM) {
+        int64_t id = (int64_t)idv->u.n;
+        for (size_t i = 0; i < c->pending_len; i++) {
+            if (c->pending[i].id == id) {
+                const BwJson *err = bw_json_get(j, "error");
+                if (err && err->type == BW_J_OBJ) {
+                    const char *em = bw_json_str(bw_json_get(err, "message"), "CDP protocol error");
+                    c->pending[i].error_msg = _strdup(em);
+                } else {
+                    // Steal ownership of `result` by detaching it from `j`
+                    if (j->type == BW_J_OBJ) {
+                        for (size_t k = 0; k < j->u.obj.len; k++) {
+                            if (strcmp(j->u.obj.pairs[k].key, "result") == 0) {
+                                c->pending[i].result = j->u.obj.pairs[k].val;
+                                j->u.obj.pairs[k].val = NULL;
+                                break;
+                            }
+                        }
+                    }
+                    if (!c->pending[i].result) {
+                        // Empty object fallback
+                        c->pending[i].result = bw_json_parse("{}", 2);
+                    }
+                }
+                c->pending[i].done = 1;
+                bw_json_free(j);
+                return;
+            }
+        }
+        bw_json_free(j);
+        return;
+    }
+    const char *method = bw_json_str(bw_json_get(j, "method"), NULL);
+    if (method && c->on_event) {
+        const char *sid = bw_json_str(bw_json_get(j, "sessionId"), NULL);
+        const BwJson *params = bw_json_get(j, "params");
+        c->on_event(c->event_ud, sid, method, params);
+    }
+    bw_json_free(j);
+}
+
+static int drain_ws_frames(BwCdp *c) {
+    int processed = 0;
+    while (c->rx_raw.len >= 2) {
+        const uint8_t *b = (const uint8_t *)c->rx_raw.data;
+        int fin = (b[0] & 0x80) != 0;
+        int opcode = b[0] & 0x0f;
+        int masked = (b[1] & 0x80) != 0;
+        uint64_t plen = b[1] & 0x7f;
+        size_t pos = 2;
+        if (plen == 126) {
+            if (c->rx_raw.len < 4) break;
+            plen = ((uint64_t)b[2] << 8) | b[3];
+            pos = 4;
+        } else if (plen == 127) {
+            if (c->rx_raw.len < 10) break;
+            plen = 0;
+            for (int i = 0; i < 8; i++) plen = (plen << 8) | b[2 + i];
+            pos = 10;
+        }
+        if (masked) pos += 4;
+        if (c->rx_raw.len < pos + plen) break;
+
+        uint8_t *payload = (uint8_t *)malloc((size_t)plen + 1);
+        if (!payload) break;
+        if (plen > 0) {
+            memcpy(payload, b + pos, (size_t)plen);
+            if (masked) {
+                const uint8_t *mk = b + pos - 4;
+                for (size_t i = 0; i < (size_t)plen; i++) payload[i] ^= mk[i & 3];
+            }
+        }
+        payload[plen] = '\0';
+
+        size_t consumed = pos + (size_t)plen;
+        size_t rem = c->rx_raw.len - consumed;
+        if (rem > 0) memmove(c->rx_raw.data, c->rx_raw.data + consumed, rem);
+        c->rx_raw.len = rem;
+        c->rx_raw.data[rem] = '\0';
+
+        if (opcode == 8) { // Close
+            free(payload);
+            c->disconnected = 1;
+            return -1;
+        } else if (opcode == 9) { // Ping -> Pong
+            ws_send_frame(c, 10, payload, (size_t)plen);
+        } else if (opcode == 10) { // Pong
+            // ignore
+        } else if (opcode == 1 || opcode == 2) { // Text / Binary
+            if (fin && c->ws_frag.len == 0) {
+                handle_cdp_json_msg(c, (const char *)payload, (size_t)plen);
+                processed++;
+            } else {
+                bw_buf_reset(&c->ws_frag);
+                c->ws_frag_op = opcode;
+                bw_buf_append(&c->ws_frag, (const char *)payload, (size_t)plen);
+                if (fin) {
+                    handle_cdp_json_msg(c, c->ws_frag.data, c->ws_frag.len);
+                    bw_buf_reset(&c->ws_frag);
+                    processed++;
+                }
+            }
+        } else if (opcode == 0) { // Continuation
+            bw_buf_append(&c->ws_frag, (const char *)payload, (size_t)plen);
+            if (fin) {
+                handle_cdp_json_msg(c, c->ws_frag.data, c->ws_frag.len);
+                bw_buf_reset(&c->ws_frag);
+                processed++;
+            }
+        }
+        free(payload);
+    }
+    return processed;
+}
+
+#ifndef _WIN32
+static int drain_pipe_msgs(BwCdp *c) {
+    int processed = 0;
+    for (;;) {
+        char *nul = (char *)memchr(c->rx_raw.data, '\0', c->rx_raw.len);
+        if (!nul) break;
+        size_t mlen = (size_t)(nul - c->rx_raw.data);
+        char *copy = (char *)malloc(mlen + 1);
+        if (copy) {
+            memcpy(copy, c->rx_raw.data, mlen);
+            copy[mlen] = '\0';
+        }
+        size_t consumed = mlen + 1;
+        size_t rem = c->rx_raw.len - consumed;
+        if (rem > 0) memmove(c->rx_raw.data, c->rx_raw.data + consumed, rem);
+        c->rx_raw.len = rem;
+        c->rx_raw.data[rem] = '\0';
+        if (copy) {
+            if (mlen > 0) {
+                handle_cdp_json_msg(c, copy, mlen);
+                processed++;
+            }
+            free(copy);
+        }
+    }
+    return processed;
+}
+#endif
+
+int bw_cdp_poll(BwCdp *c, int timeout_ms) {
+    if (!c || !c->connected || c->disconnected) return -1;
+    if (c->transport == BW_CDP_WS) {
+        int pre = drain_ws_frames(c);
+        if (pre != 0) return pre;
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(c->sock, &rfds);
+        struct timeval tv;
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+#ifdef _WIN32
+        int sel = select(0, &rfds, NULL, NULL, timeout_ms >= 0 ? &tv : NULL);
+#else
+        int sel = select(c->sock + 1, &rfds, NULL, NULL, timeout_ms >= 0 ? &tv : NULL);
+#endif
+        if (sel < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) return 0;
+#endif
+            c->disconnected = 1;
+            return -1;
+        }
+        if (sel == 0) return 0;
+
+        char tmp[65536];
+#ifdef _WIN32
+        int n = recv(c->sock, tmp, sizeof(tmp), 0);
+#else
+        ssize_t n = recv(c->sock, tmp, sizeof(tmp), 0);
+#endif
+        if (n <= 0) {
+            c->disconnected = 1;
+            return -1;
+        }
+        bw_buf_append(&c->rx_raw, tmp, (size_t)n);
+        int p = drain_ws_frames(c);
+        return (p < 0) ? -1 : 1;
+    }
+#ifndef _WIN32
+    if (c->transport == BW_CDP_PIPE) {
+        int pre = drain_pipe_msgs(c);
+        if (pre != 0) return pre;
+
+        struct pollfd pfd;
+        pfd.fd = c->pipe_rfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int sel = poll(&pfd, 1, timeout_ms);
+        if (sel < 0) {
+            if (errno == EINTR) return 0;
+            c->disconnected = 1;
+            return -1;
+        }
+        if (sel == 0) return 0;
+        if (pfd.revents & (POLLERR | POLLNVAL)) { c->disconnected = 1; return -1; }
+        char tmp[65536];
+        ssize_t n = read(c->pipe_rfd, tmp, sizeof(tmp));
+        if (n <= 0) {
+            c->disconnected = 1;
+            return -1;
+        }
+        bw_buf_append(&c->rx_raw, tmp, (size_t)n);
+        int p = drain_pipe_msgs(c);
+        return (p < 0) ? -1 : 1;
+    }
+#endif
+    return -1;
+}
+
+// ============================================================================
+// Browser Launch (Windows Job Object + WS; Linux Pipe or WS)
+// ============================================================================
+
+static int env_truthy(const char *name) {
+    const char *v = getenv(name);
+    return (v && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0));
+}
+
+#ifdef _WIN32
+static void append_win_arg(BwBuf *cmd, const char *arg) {
+    if (cmd->len > 0) bw_buf_putc(cmd, ' ');
+    int need_q = (arg[0] == '\0' || strchr(arg, ' ') || strchr(arg, '\t') || strchr(arg, '"'));
+    if (!need_q) { bw_buf_puts(cmd, arg); return; }
+    bw_buf_putc(cmd, '"');
+    for (const char *p = arg; *p; p++) {
+        if (*p == '"') bw_buf_puts(cmd, "\\\"");
+        else bw_buf_putc(cmd, *p);
+    }
+    bw_buf_putc(cmd, '"');
+}
+#endif
+
+static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
+                                int headless, int low_memory,
+                                const char *profile_root, const char *initial_url,
+                                int timeout_ms, char *err_buf, size_t err_cap) {
+    char rnd[17];
+    bw_random_hex(rnd, 8);
+#ifdef _WIN32
+    char base[1024];
+    if (profile_root && profile_root[0]) {
+        snprintf(base, sizeof(base), "%s\\chromium-%lu-%s", profile_root, (unsigned long)GetCurrentProcessId(), rnd);
+    } else {
+        char td[512];
+        DWORD tn = GetTempPathA((DWORD)sizeof(td), td);
+        while (tn > 0 && (td[tn - 1] == '\\' || td[tn - 1] == '/')) td[--tn] = '\0';
+        snprintf(base, sizeof(base), "%s\\bloodwright-%lu-%s", td, (unsigned long)GetCurrentProcessId(), rnd);
+    }
+    snprintf(c->profile_dir, sizeof(c->profile_dir), "%s\\profile", base);
+    bw_mkdir_p(c->profile_dir);
+    c->owns_profile = 1;
+
+    // Build argv
+    const char *args[64];
+    int argc = 0;
+    char ud_arg[1100];
+    snprintf(ud_arg, sizeof(ud_arg), "--user-data-dir=%s", c->profile_dir);
+    args[argc++] = exe;
+    if (is_blood) {
+        if (headless) args[argc++] = "--headless";
+        args[argc++] = "--remote-debugging-address=127.0.0.1";
+        args[argc++] = "--remote-debugging-port=0";
+        args[argc++] = ud_arg;
+        if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) args[argc++] = "--no-sandbox";
+        args[argc++] = (initial_url && initial_url[0]) ? initial_url : "about:blank";
+    } else {
+        int is_hs = (strstr(exe, "chrome-headless-shell") != NULL);
+        if (headless) args[argc++] = is_hs ? "--headless" : "--headless=new";
+        args[argc++] = "--remote-debugging-address=127.0.0.1";
+        args[argc++] = "--remote-debugging-port=0";
+        args[argc++] = ud_arg;
+        args[argc++] = "--no-first-run";
+        args[argc++] = "--no-default-browser-check";
+        args[argc++] = "--disable-background-networking";
+        args[argc++] = "--disable-sync";
+        args[argc++] = "--disable-extensions";
+        args[argc++] = "--disable-component-update";
+        args[argc++] = "--disable-default-apps";
+        args[argc++] = "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints";
+        args[argc++] = "--disable-hang-monitor";
+        args[argc++] = "--disable-popup-blocking";
+        args[argc++] = "--disable-prompt-on-repost";
+        args[argc++] = "--disable-ipc-flooding-protection";
+        args[argc++] = "--metrics-recording-only";
+        args[argc++] = "--password-store=basic";
+        args[argc++] = "--use-mock-keychain";
+        args[argc++] = "--mute-audio";
+        args[argc++] = "--no-pings";
+        args[argc++] = "--disable-crash-reporter";
+        args[argc++] = "--disable-domain-reliability";
+        args[argc++] = "--window-size=1280,720";
+        if (headless) {
+            args[argc++] = "--disable-gpu";
+            args[argc++] = "--disable-software-rasterizer";
+        }
+        if (low_memory) {
+            args[argc++] = "--disable-dev-shm-usage";
+            args[argc++] = "--js-flags=--max-old-space-size=256";
+        }
+        if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) args[argc++] = "--no-sandbox";
+        args[argc++] = (initial_url && initial_url[0]) ? initial_url : "about:blank";
+    }
+
+    BwBuf cmd;
+    bw_buf_init(&cmd, 2048);
+    for (int i = 0; i < argc; i++) append_win_arg(&cmd, args[i]);
+
+    // Pipe stderr to read "DevTools listening on ws://..." immediately with zero polling!
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE r_err = NULL, w_err = NULL;
+    if (!CreatePipe(&r_err, &w_err, &sa, 0)) {
+        bw_buf_free(&cmd);
+        snprintf(err_buf, err_cap, "CreatePipe failed");
+        return 0;
+    }
+    SetHandleInformation(r_err, HANDLE_FLAG_INHERIT, 0);
+    HANDLE h_nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = h_nul;
+    si.hStdOutput = h_nul;
+    si.hStdError = w_err;
+
+    BOOL ok = CreateProcessA(NULL, cmd.data, NULL, NULL, TRUE,
+                             CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                             NULL, NULL, &si, &pi);
+    bw_buf_free(&cmd);
+    CloseHandle(w_err);
+    if (h_nul != INVALID_HANDLE_VALUE) CloseHandle(h_nul);
+
+    if (!ok) {
+        CloseHandle(r_err);
+        snprintf(err_buf, err_cap, "Failed to launch browser: %s (err=%lu)", exe, (unsigned long)GetLastError());
+        return 0;
+    }
+
+    // Bind child to a Kill-On-Close Job Object so it NEVER leaks!
+    HANDLE job = CreateJobObjectA(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        AssignProcessToJobObject(job, pi.hProcess);
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    c->owns_process = 1;
+    c->proc_handle = pi.hProcess;
+    c->job_handle = job;
+    c->pid = pi.dwProcessId;
+
+    // Wait for either stderr "DevTools listening on ws://..." OR DevToolsActivePort file
+    char ws_url[1024] = {0};
+    BwBuf errlog;
+    bw_buf_init(&errlog, 4096);
+    double until = bw_now_ms() + (timeout_ms > 0 ? timeout_ms : 15000);
+    char dap_path[1100];
+    snprintf(dap_path, sizeof(dap_path), "%s\\DevToolsActivePort", c->profile_dir);
+
+    while (!ws_url[0] && bw_now_ms() < until) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(r_err, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            char buf[2048];
+            DWORD got = 0;
+            if (ReadFile(r_err, buf, (DWORD)(avail < sizeof(buf) ? avail : sizeof(buf)), &got, NULL) && got > 0) {
+                bw_buf_append(&errlog, buf, got);
+                const char *hit = strstr(errlog.data, "DevTools listening on ");
+                if (hit) {
+                    hit += 22;
+                    const char *nl = strpbrk(hit, "\r\n");
+                    if (nl) {
+                        size_t wl = (size_t)(nl - hit);
+                        if (wl > 0 && wl < sizeof(ws_url)) {
+                            memcpy(ws_url, hit, wl);
+                            ws_url[wl] = '\0';
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: check DevToolsActivePort (some browsers only write the file)
+        FILE *f = fopen(dap_path, "rb");
+        if (f) {
+            char dbuf[512] = {0};
+            size_t dn = fread(dbuf, 1, sizeof(dbuf) - 1, f);
+            fclose(f);
+            if (dn > 0) {
+                char *nl = strchr(dbuf, '\n');
+                if (nl) {
+                    *nl = '\0';
+                    int port = atoi(dbuf);
+                    char *pathp = nl + 1;
+                    char *nl2 = strpbrk(pathp, "\r\n");
+                    if (nl2) *nl2 = '\0';
+                    if (port > 0 && pathp[0] == '/') {
+                        snprintf(ws_url, sizeof(ws_url), "ws://127.0.0.1:%d%s", port, pathp);
+                        break;
+                    }
+                }
+            }
+        }
+        DWORD wr = WaitForSingleObject(pi.hProcess, 4);
+        if (wr == WAIT_OBJECT_0) {
+            snprintf(err_buf, err_cap, "Browser exited before DevTools became ready");
+            break;
+        }
+    }
+    CloseHandle(r_err);
+    bw_buf_free(&errlog);
+
+    if (!ws_url[0]) {
+        if (!err_buf[0]) snprintf(err_buf, err_cap, "Timed out waiting for browser DevTools URL");
+        bw_cdp_close(c);
+        return 0;
+    }
+    int rem = (int)(until - bw_now_ms());
+    if (rem < 2000) rem = 2000;
+    if (!ws_connect_url(c, ws_url, rem, err_buf, err_cap)) {
+        bw_cdp_close(c);
+        return 0;
+    }
+    return 1;
+#else
+    // Linux: use --remote-debugging-pipe (fd 3/4) for Chromium, WS for blood-browser!
+    char base[1024];
+    if (profile_root && profile_root[0]) {
+        snprintf(base, sizeof(base), "%s/chromium-%d-%s", profile_root, (int)getpid(), rnd);
+    } else {
+        const char *td = getenv("TMPDIR");
+        if (!td || !td[0]) td = "/tmp";
+        snprintf(base, sizeof(base), "%s/bloodwright-%d-%s", td, (int)getpid(), rnd);
+    }
+    snprintf(c->profile_dir, sizeof(c->profile_dir), "%s/profile", base);
+    bw_mkdir_p(c->profile_dir);
+    c->owns_profile = 1;
+
+    int use_pipe = !is_blood;
+    int p_to_browser[2] = {-1, -1};
+    int p_from_browser[2] = {-1, -1};
+    int p_err[2] = {-1, -1};
+
+    if (use_pipe) {
+        if (pipe(p_to_browser) != 0 || pipe(p_from_browser) != 0) {
+            snprintf(err_buf, err_cap, "pipe() failed");
+            return 0;
+        }
+    } else {
+        if (pipe(p_err) != 0) { snprintf(err_buf, err_cap, "pipe() failed"); return 0; }
+    }
+
+    char ud_arg[1100];
+    snprintf(ud_arg, sizeof(ud_arg), "--user-data-dir=%s", c->profile_dir);
+    const char *argv[64];
+    int argc = 0;
+    argv[argc++] = exe;
+    if (is_blood) {
+        if (headless) argv[argc++] = "--headless";
+        argv[argc++] = "--remote-debugging-address=127.0.0.1";
+        argv[argc++] = "--remote-debugging-port=0";
+        argv[argc++] = ud_arg;
+        if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) argv[argc++] = "--no-sandbox";
+        argv[argc++] = (initial_url && initial_url[0]) ? initial_url : "about:blank";
+    } else {
+        int is_hs = (strstr(exe, "chrome-headless-shell") != NULL);
+        if (headless) argv[argc++] = is_hs ? "--headless" : "--headless=new";
+        argv[argc++] = "--remote-debugging-pipe";
+        argv[argc++] = ud_arg;
+        argv[argc++] = "--no-first-run";
+        argv[argc++] = "--no-default-browser-check";
+        argv[argc++] = "--disable-background-networking";
+        argv[argc++] = "--disable-sync";
+        argv[argc++] = "--disable-extensions";
+        argv[argc++] = "--disable-component-update";
+        argv[argc++] = "--disable-default-apps";
+        argv[argc++] = "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints";
+        argv[argc++] = "--disable-hang-monitor";
+        argv[argc++] = "--disable-popup-blocking";
+        argv[argc++] = "--disable-prompt-on-repost";
+        argv[argc++] = "--disable-ipc-flooding-protection";
+        argv[argc++] = "--metrics-recording-only";
+        argv[argc++] = "--password-store=basic";
+        argv[argc++] = "--use-mock-keychain";
+        argv[argc++] = "--mute-audio";
+        argv[argc++] = "--no-pings";
+        argv[argc++] = "--disable-crash-reporter";
+        argv[argc++] = "--disable-domain-reliability";
+        argv[argc++] = "--window-size=1280,720";
+        if (headless) {
+            argv[argc++] = "--disable-gpu";
+            argv[argc++] = "--disable-software-rasterizer";
+        }
+        if (low_memory) {
+            argv[argc++] = "--disable-dev-shm-usage";
+            argv[argc++] = "--js-flags=--max-old-space-size=256";
+        }
+        if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) argv[argc++] = "--no-sandbox";
+        argv[argc++] = (initial_url && initial_url[0]) ? initial_url : "about:blank";
+    }
+    argv[argc] = NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (use_pipe) {
+            close(p_to_browser[0]); close(p_to_browser[1]);
+            close(p_from_browser[0]); close(p_from_browser[1]);
+        } else {
+            close(p_err[0]); close(p_err[1]);
+        }
+        snprintf(err_buf, err_cap, "fork() failed");
+        return 0;
+    }
+    if (pid == 0) {
+        setsid();
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            if (use_pipe) dup2(dn, STDERR_FILENO);
+            else dup2(p_err[1], STDERR_FILENO);
+            if (dn > 4) close(dn);
+        }
+        if (use_pipe) {
+            // Move p_to_browser[0] -> fd 3, p_from_browser[1] -> fd 4 carefully
+            int rfd = p_to_browser[0];
+            int wfd = p_from_browser[1];
+            close(p_to_browser[1]);
+            close(p_from_browser[0]);
+            if (rfd == 4) { rfd = dup(rfd); close(4); }
+            if (wfd == 3) { wfd = dup(wfd); close(3); }
+            if (rfd != 3) { dup2(rfd, 3); close(rfd); }
+            if (wfd != 4) { dup2(wfd, 4); close(wfd); }
+            // Clear CLOEXEC on 3 and 4
+            fcntl(3, F_SETFD, 0);
+            fcntl(4, F_SETFD, 0);
+        } else {
+            close(p_err[0]);
+            close(p_err[1]);
+        }
+        execv(exe, (char *const *)argv);
+        _exit(127);
+    }
+
+    c->owns_process = 1;
+    c->pid = (int)pid;
+
+    if (use_pipe) {
+        close(p_to_browser[0]);
+        close(p_from_browser[1]);
+        fcntl(p_to_browser[1], F_SETFD, FD_CLOEXEC);
+        fcntl(p_from_browser[0], F_SETFD, FD_CLOEXEC);
+        c->transport = BW_CDP_PIPE;
+        c->pipe_wfd = p_to_browser[1];
+        c->pipe_rfd = p_from_browser[0];
+        bw_buf_init(&c->rx_raw, 65536);
+        c->connected = 1;
+        c->disconnected = 0;
+        return 1;
+    }
+
+    // WS fallback (blood-browser on Linux)
+    close(p_err[1]);
+    fcntl(p_err[0], F_SETFL, O_NONBLOCK);
+    char ws_url[1024] = {0};
+    BwBuf errlog;
+    bw_buf_init(&errlog, 4096);
+    double until = bw_now_ms() + (timeout_ms > 0 ? timeout_ms : 15000);
+    char dap_path[1100];
+    snprintf(dap_path, sizeof(dap_path), "%s/DevToolsActivePort", c->profile_dir);
+
+    while (!ws_url[0] && bw_now_ms() < until) {
+        char buf[2048];
+        ssize_t n = read(p_err[0], buf, sizeof(buf));
+        if (n > 0) {
+            bw_buf_append(&errlog, buf, (size_t)n);
+            const char *hit = strstr(errlog.data, "DevTools listening on ");
+            if (hit) {
+                hit += 22;
+                const char *nl = strpbrk(hit, "\r\n");
+                if (nl) {
+                    size_t wl = (size_t)(nl - hit);
+                    if (wl > 0 && wl < sizeof(ws_url)) {
+                        memcpy(ws_url, hit, wl);
+                        ws_url[wl] = '\0';
+                        break;
+                    }
+                }
+            }
+        }
+        FILE *f = fopen(dap_path, "rb");
+        if (f) {
+            char dbuf[512] = {0};
+            size_t dn = fread(dbuf, 1, sizeof(dbuf) - 1, f);
+            fclose(f);
+            if (dn > 0) {
+                char *nl = strchr(dbuf, '\n');
+                if (nl) {
+                    *nl = '\0';
+                    int port = atoi(dbuf);
+                    char *pathp = nl + 1;
+                    char *nl2 = strpbrk(pathp, "\r\n");
+                    if (nl2) *nl2 = '\0';
+                    if (port > 0 && pathp[0] == '/') {
+                        snprintf(ws_url, sizeof(ws_url), "ws://127.0.0.1:%d%s", port, pathp);
+                        break;
+                    }
+                }
+            }
+        }
+        int status = 0;
+        if (waitpid(pid, &status, WNOHANG) == pid) {
+            snprintf(err_buf, err_cap, "Browser exited before DevTools became ready");
+            break;
+        }
+        bw_sleep_ms(5);
+    }
+    close(p_err[0]);
+    bw_buf_free(&errlog);
+    if (!ws_url[0]) {
+        if (!err_buf[0]) snprintf(err_buf, err_cap, "Timed out waiting for browser DevTools URL");
+        bw_cdp_close(c);
+        return 0;
+    }
+    int rem = (int)(until - bw_now_ms());
+    if (rem < 2000) rem = 2000;
+    if (!ws_connect_url(c, ws_url, rem, err_buf, err_cap)) {
+        bw_cdp_close(c);
+        return 0;
+    }
+    return 1;
+#endif
+}
+
+int bw_cdp_launch(BwCdp *c,
+                  const char *engine,
+                  const char *exec_override,
+                  const char *cdp_url,
+                  int headless,
+                  int low_memory,
+                  const char *profile_root,
+                  const char *initial_url,
+                  int timeout_ms,
+                  char *err_buf, size_t err_cap) {
+    memset(c, 0, sizeof(*c));
+    c->sock = BW_BAD_SOCK;
+    c->pipe_wfd = -1;
+    c->pipe_rfd = -1;
+    c->next_id = 1;
+    if (err_buf && err_cap) err_buf[0] = '\0';
+
+    if (cdp_url && cdp_url[0]) {
+        char ws_url[1024];
+        if (strncmp(cdp_url, "http://", 7) == 0 || strncmp(cdp_url, "https://", 8) == 0) {
+            if (!resolve_http_cdp_url(cdp_url, ws_url, sizeof(ws_url), timeout_ms > 0 ? timeout_ms : 10000)) {
+                snprintf(err_buf, err_cap, "Failed to resolve CDP /json/version from %s", cdp_url);
+                return 0;
+            }
+        } else {
+            snprintf(ws_url, sizeof(ws_url), "%s", cdp_url);
+        }
+        return ws_connect_url(c, ws_url, timeout_ms > 0 ? timeout_ms : 10000, err_buf, err_cap);
+    }
+
+    char exe[1024];
+    int is_blood = 0;
+    if (!bw_discover_browser(engine, exec_override, exe, sizeof(exe), &is_blood)) {
+        snprintf(err_buf, err_cap, "No browser executable found for engine '%s'", (engine && engine[0]) ? engine : "auto");
+        return 0;
+    }
+    return launch_local_browser(c, exe, is_blood, headless, low_memory,
+                                profile_root, initial_url, timeout_ms, err_buf, err_cap);
+}
+
+void bw_cdp_close(BwCdp *c) {
+    if (!c) return;
+    if (c->connected && !c->disconnected) {
+        // Best-effort Browser.close
+        char dummy[64];
+        int64_t bid = bw_cdp_send_async(c, NULL, "Browser.close", "{}", dummy, sizeof(dummy));
+        if (bid > 0) bw_cdp_forget_id(c, bid);
+    }
+    if (c->transport == BW_CDP_WS && c->sock != BW_BAD_SOCK) {
+        sock_close(c->sock);
+        c->sock = BW_BAD_SOCK;
+    }
+#ifndef _WIN32
+    if (c->transport == BW_CDP_PIPE) {
+        if (c->pipe_wfd >= 0) { close(c->pipe_wfd); c->pipe_wfd = -1; }
+        if (c->pipe_rfd >= 0) { close(c->pipe_rfd); c->pipe_rfd = -1; }
+    }
+#endif
+    c->connected = 0;
+    c->disconnected = 1;
+
+    if (c->owns_process) {
+#ifdef _WIN32
+        if (c->proc_handle) {
+            if (WaitForSingleObject(c->proc_handle, 500) != WAIT_OBJECT_0) {
+                TerminateProcess(c->proc_handle, 0);
+                WaitForSingleObject(c->proc_handle, 1000);
+            }
+            CloseHandle(c->proc_handle);
+            c->proc_handle = NULL;
+        }
+        if (c->job_handle) {
+            CloseHandle(c->job_handle);
+            c->job_handle = NULL;
+        }
+#else
+        if (c->pid > 0) {
+            kill(-c->pid, SIGTERM);
+            for (int i = 0; i < 20; i++) {
+                int st = 0;
+                if (waitpid(c->pid, &st, WNOHANG) == c->pid) { c->pid = 0; break; }
+                bw_sleep_ms(20);
+            }
+            if (c->pid > 0) {
+                kill(-c->pid, SIGKILL);
+                int st = 0;
+                waitpid(c->pid, &st, 0);
+                c->pid = 0;
+            }
+        }
+#endif
+        c->owns_process = 0;
+    }
+
+    if (c->owns_profile && c->profile_dir[0]) {
+        // Remove parent of ".../profile"
+        char parent[1024];
+        snprintf(parent, sizeof(parent), "%s", c->profile_dir);
+        char *sep = strrchr(parent, '/');
+        char *sep2 = strrchr(parent, '\\');
+        if (sep2 && (!sep || sep2 > sep)) sep = sep2;
+        if (sep && strcmp(sep + 1, "profile") == 0) *sep = '\0';
+        bw_rmdir_rf(parent);
+        c->owns_profile = 0;
+    }
+
+    for (size_t i = 0; i < c->pending_len; i++) {
+        if (c->pending[i].result) bw_json_free(c->pending[i].result);
+        free(c->pending[i].error_msg);
+    }
+    free(c->pending);
+    c->pending = NULL;
+    c->pending_len = 0;
+    c->pending_cap = 0;
+    bw_buf_free(&c->rx_raw);
+    bw_buf_free(&c->ws_frag);
+}
+
+// ============================================================================
+// Multiplexed RPC Send / Wait
+// ============================================================================
+
+int64_t bw_cdp_send_async(BwCdp *c, const char *session_id,
+                          const char *method, const char *params_json,
+                          char *err_buf, size_t err_cap) {
+    if (!c || !c->connected || c->disconnected) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "CDP connection closed");
+        return 0;
+    }
+    int64_t id = c->next_id++;
+    if (c->pending_len == c->pending_cap) {
+        size_t nc = c->pending_cap ? c->pending_cap * 2 : 32;
+        BwCdpPending *np = (BwCdpPending *)realloc(c->pending, nc * sizeof(BwCdpPending));
+        if (!np) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Out of memory");
+            return 0;
+        }
+        c->pending = np;
+        c->pending_cap = nc;
+    }
+    BwCdpPending *slot = &c->pending[c->pending_len++];
+    memset(slot, 0, sizeof(*slot));
+    slot->id = id;
+
+    BwBuf msg;
+    bw_buf_init(&msg, 256);
+    bw_buf_puts(&msg, "{\"id\":");
+    bw_buf_put_i64(&msg, id);
+    if (session_id && session_id[0]) {
+        bw_buf_puts(&msg, ",\"sessionId\":");
+        bw_buf_put_json_cstr(&msg, session_id);
+    }
+    bw_buf_puts(&msg, ",\"method\":");
+    bw_buf_put_json_cstr(&msg, method);
+    if (params_json && params_json[0]) {
+        bw_buf_puts(&msg, ",\"params\":");
+        bw_buf_puts(&msg, params_json);
+    }
+    bw_buf_putc(&msg, '}');
+
+    int ok = 0;
+    if (c->transport == BW_CDP_WS) {
+        ok = ws_send_frame(c, 1, (const uint8_t *)msg.data, msg.len);
+    }
+#ifndef _WIN32
+    else if (c->transport == BW_CDP_PIPE) {
+        bw_buf_putc(&msg, '\0');
+        size_t sent = 0;
+        ok = 1;
+        while (sent < msg.len) {
+            ssize_t w = write(c->pipe_wfd, msg.data + sent, msg.len - sent);
+            if (w <= 0) { ok = 0; break; }
+            sent += (size_t)w;
+        }
+    }
+#endif
+    bw_buf_free(&msg);
+    if (!ok) {
+        c->pending_len--;
+        c->disconnected = 1;
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "CDP send failed");
+        return 0;
+    }
+    return id;
+}
+
+static int find_pending_idx(BwCdp *c, int64_t id) {
+    for (size_t i = 0; i < c->pending_len; i++) {
+        if (c->pending[i].id == id) return (int)i;
+    }
+    return -1;
+}
+
+static void remove_pending_at(BwCdp *c, size_t idx) {
+    if (idx >= c->pending_len) return;
+    if (c->pending[idx].result) bw_json_free(c->pending[idx].result);
+    free(c->pending[idx].error_msg);
+    if (idx + 1 < c->pending_len) {
+        c->pending[idx] = c->pending[c->pending_len - 1];
+    }
+    c->pending_len--;
+}
+
+void bw_cdp_forget_id(BwCdp *c, int64_t id) {
+    int idx = find_pending_idx(c, id);
+    if (idx >= 0) remove_pending_at(c, (size_t)idx);
+}
+
+BwJson *bw_cdp_wait_id(BwCdp *c, int64_t id, int timeout_ms,
+                       char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
+    for (;;) {
+        int idx = find_pending_idx(c, id);
+        if (idx < 0) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Internal error: unknown CDP request id");
+            return NULL;
+        }
+        if (c->pending[idx].done) {
+            BwJson *res = c->pending[idx].result;
+            char *em = c->pending[idx].error_msg;
+            c->pending[idx].result = NULL;
+            c->pending[idx].error_msg = NULL;
+            remove_pending_at(c, (size_t)idx);
+            if (em) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", em);
+                free(em);
+                if (res) bw_json_free(res);
+                return NULL;
+            }
+            return res;
+        }
+        if (c->disconnected) {
+            remove_pending_at(c, (size_t)idx);
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Browser disconnected");
+            return NULL;
+        }
+        int wait_slice = 50;
+        if (timeout_ms > 0) {
+            double rem = until - bw_now_ms();
+            if (rem <= 0.0) {
+                remove_pending_at(c, (size_t)idx);
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "Timed out waiting for CDP response");
+                return NULL;
+            }
+            if (rem < wait_slice) wait_slice = (int)rem + 1;
+        }
+        bw_cdp_poll(c, wait_slice);
+    }
+}
+
+BwJson *bw_cdp_call(BwCdp *c, const char *session_id,
+                    const char *method, const char *params_json,
+                    int timeout_ms, char *err_buf, size_t err_cap) {
+    int64_t id = bw_cdp_send_async(c, session_id, method, params_json, err_buf, err_cap);
+    if (id <= 0) return NULL;
+    return bw_cdp_wait_id(c, id, timeout_ms, err_buf, err_cap);
+}

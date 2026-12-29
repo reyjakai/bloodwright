@@ -35,6 +35,7 @@ const tools = [
   tool('open', 'open', 'Open a URL in a new or existing browser session.', {
     url,
     engine: { ...string, enum: ['auto', 'blood', 'chromium'] },
+    waitUntil: { ...string, enum: ['load', 'domcontentloaded', 'commit'] },
     executablePath: path, cdpUrl: url, headless: boolean, lowMemory: boolean, timeout,
   }, ['url']),
   tool('snapshot', 'snapshot', 'Read an ARIA snapshot. Use refs such as @e1 in later actions.', {

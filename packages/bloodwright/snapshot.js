@@ -47,8 +47,20 @@ export function formatAriaTree(nodes, { interactive = false } = {}) {
 
     const role = node.role?.value ?? 'none';
     const name = node.name?.value ?? '';
-    const properties = new Map(node.properties?.map(({ name, value }) => [name, value.value]));
-    const actionable = interactiveRoles.has(role) || properties.get('focusable') === true;
+    let focusable = false;
+    let stateFlags = '';
+    if (node.properties?.length) {
+      for (const prop of node.properties) {
+        const pn = prop.name;
+        const pv = prop.value?.value;
+        if (pn === 'focusable' && pv === true) focusable = true;
+        else if (pn === 'focused' || pn === 'checked' || pn === 'disabled' || pn === 'expanded' || pn === 'selected' || pn === 'pressed') {
+          if (pv === true || pv === 'true') stateFlags += ' [' + pn + ']';
+          else if (pv === 'mixed') stateFlags += ' [' + pn + '=mixed]';
+        }
+      }
+    }
+    const actionable = interactiveRoles.has(role) || focusable;
     const identifiable = actionable || identifiableRoles.has(role);
     const canReference = identifiable && node.backendDOMNodeId !== undefined;
     const emit = !node.ignored && !structuralRoles.has(role) && (role !== 'generic' || name)
@@ -71,11 +83,7 @@ export function formatAriaTree(nodes, { interactive = false } = {}) {
         refs.set(ref, { ref, backendDOMNodeId: node.backendDOMNodeId, role, name });
         line += ' [ref=' + ref + ']';
       }
-      for (const state of ['focused', 'checked', 'disabled', 'expanded', 'selected', 'pressed']) {
-        const flag = properties.get(state);
-        if (flag === true || flag === 'true') line += ' [' + state + ']';
-        else if (flag === 'mixed') line += ' [' + state + '=mixed]';
-      }
+      if (stateFlags) line += stateFlags;
       if (value != null) line += ' value=' + JSON.stringify(String(value));
       if (inlineText) line += ': ' + JSON.stringify(inlineText);
       lines.push(line);

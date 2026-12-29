@@ -203,14 +203,16 @@ static int read_windows_daemon_meta(const char *dir, int *out_port, char *out_to
 #endif
 
 static int spawn_daemon_detached(const char *daemon_dir) {
-    char script[1024];
-    if (!find_js_script("daemon.js", script, sizeof(script))) {
-        set_err("Could not locate daemon.js next to bloodwright binary");
+    // Spawn THIS native Bloodwright binary directly with `--serve <daemon_dir>` (zero Node.js!).
+    char self[1024];
+#ifdef _WIN32
+    DWORD sn = GetModuleFileNameA(NULL, self, (DWORD)sizeof(self));
+    if (sn == 0 || sn >= sizeof(self)) {
+        set_err("Could not resolve bloodwright executable path");
         return 0;
     }
-#ifdef _WIN32
     char cmdline[2400];
-    snprintf(cmdline, sizeof(cmdline), "node \"%s\" --serve \"%s\"", script, daemon_dir);
+    snprintf(cmdline, sizeof(cmdline), "\"%s\" --serve \"%s\"", self, daemon_dir);
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -220,13 +222,19 @@ static int spawn_daemon_detached(const char *daemon_dir) {
                              DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
                              NULL, NULL, &si, &pi);
     if (!ok) {
-        set_err("Failed to spawn node daemon.js");
+        set_err("Failed to spawn native bloodwright --serve daemon");
         return 0;
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return 1;
 #else
+    ssize_t sn = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (sn <= 0) {
+        set_err("Could not resolve /proc/self/exe");
+        return 0;
+    }
+    self[sn] = '\0';
     pid_t pid = fork();
     if (pid < 0) return 0;
     if (pid == 0) {
@@ -238,7 +246,7 @@ static int spawn_daemon_detached(const char *daemon_dir) {
             dup2(dn, STDERR_FILENO);
             close(dn);
         }
-        execlp("node", "node", script, "--serve", daemon_dir, (char *)NULL);
+        execl(self, self, "--serve", daemon_dir, (char *)NULL);
         _exit(127);
     }
     return 1;

@@ -186,7 +186,7 @@ export class SessionManager {
     }
   }
 
-  open({ session = 'default', url, engine, executablePath, cdpUrl, headless, lowMemory, timeout, signal }) {
+  open({ session = 'default', url, engine, executablePath, cdpUrl, headless, lowMemory, timeout, waitUntil, signal }) {
     const options = { engine, executablePath, cdpUrl, headless, lowMemory, timeout };
     return this.#run(session, async (queue) => {
       let current = this.#sessions.get(session);
@@ -203,7 +203,7 @@ export class SessionManager {
       const state = current.state(page);
       state.lastSnapshotLines = undefined;
       state.refs.clear();
-      await page.goto(url, { timeout });
+      await page.goto(url, { timeout, waitUntil });
       return { session, ...await current.info(page) };
     }, signal);
   }

@@ -51,8 +51,13 @@ const chromiumAutomationFlags = [
     'msEdgeUpdateLaunchServicesPreferredVersion',
   ].join(','),
 ];
-// Playwright's headless extras: no overlay scrollbars, and a mouse-like hover/pointer.
+// Playwright's headless extras: no overlay scrollbars, software compositor (skips slow GPU process boot!), and a mouse-like hover/pointer.
 const chromiumHeadlessFlags = [
+  '--disable-gpu',
+  '--disable-software-rasterizer',
+  '--no-pings',
+  '--disable-crash-reporter',
+  '--disable-domain-reliability',
   '--hide-scrollbars',
   '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
 ];
@@ -197,7 +202,7 @@ function mergeFeatures(defaults, args) {
 
 export function launchArgs(engine, profile, {
   headless = true, args = [], lowMemory = true, chromiumSandbox, ignoreDefaultArgs = false, proxy,
-  autoplay = false, muteAudio = false,
+  autoplay = false, muteAudio = false, initialUrl,
 } = {}, pipe = false) {
   if (typeof ignoreDefaultArgs !== 'boolean' && !Array.isArray(ignoreDefaultArgs)) {
     throw new TypeError('ignoreDefaultArgs must be a boolean or an array of flags');
@@ -212,20 +217,21 @@ export function launchArgs(engine, profile, {
       throw new Error('Browser arguments must not override managed CDP, profile, or headless flags');
     }
   }
+  const hasInitialUrl = typeof initialUrl === 'string' && initialUrl.length > 0 && !opensPage(args);
   return [
     ...(pipe ? ['--remote-debugging-pipe'] : ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0']),
     '--user-data-dir=' + profile,
     ...(chromiumSandbox === false ? ['--no-sandbox'] : []),
     ...(proxy ? proxyArgs(proxy) : []),
     ...(engine === 'chromium' ? mediaArgs(autoplay, muteAudio) : []),
-    ...(engine !== 'chromium' ? [...args, ...defaults(['about:blank'])] : mergeFeatures(defaults([
+    ...(engine !== 'chromium' ? [...args, ...defaults([hasInitialUrl ? initialUrl : 'about:blank'])] : mergeFeatures(defaults([
       ...(headless ? ['--headless=new', ...chromiumHeadlessFlags] : []),
       '--no-first-run', '--no-default-browser-check',
       ...chromiumAutomationFlags,
-      ...(opensPage(args) ? [] : ['--no-startup-window']),
+      ...(opensPage(args) || hasInitialUrl ? [] : ['--no-startup-window']),
       '--disable-dev-shm-usage', '--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies',
       ...(lowMemory ? chromiumLowMemoryFlags : []),
-    ]), args)),
+    ]), hasInitialUrl ? [...args, initialUrl] : args)),
   ];
 }
 

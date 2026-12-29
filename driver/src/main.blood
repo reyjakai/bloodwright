@@ -21,6 +21,14 @@ pub shareable extern service BwIpc {
     fn default_daemon_dir(mut out_buf: [u8]) -> i32 = "bw_default_daemon_dir"
     fn resolve_path(in_path: [u8], mut out_buf: [u8]) -> i32 = "bw_resolve_path"
     fn exec_passthrough(args_nul_sep: [u8]) -> i32 = "bw_exec_passthrough"
+    fn run_mcp(
+        session: [u8],
+        engine: [u8],
+        cdp_url: [u8],
+        headed: i32,
+        timeout_ms: i32,
+    ) -> i32 = "bw_run_mcp"
+    fn run_daemon(daemon_dir: [u8], idle_timeout_ms: i32) -> i32 = "bw_run_daemon"
 }
 
 const APP_VERSION: str = "0.1.0-alpha.3"
@@ -351,6 +359,7 @@ priv fn build_params(
     pos: [str],
     session: str,
     engine: str,
+    wait_until: str,
     headed: bool,
     cdp_url: str,
     diff: bool,
@@ -368,8 +377,11 @@ priv fn build_params(
     if method == "open" {
         if pos.len() >= 1u64 { fields.push("\"url\":${json_quote(pos[0u64])}") }
         if !engine.is_empty() { fields.push("\"engine\":${json_quote(engine)}") }
+        if !wait_until.is_empty() { fields.push("\"waitUntil\":${json_quote(wait_until)}") }
         if headed { fields.push("\"headless\":false") }
         if !cdp_url.is_empty() { fields.push("\"cdpUrl\":${json_quote(cdp_url)}") }
+    } else if method == "reload" {
+        if !wait_until.is_empty() { fields.push("\"waitUntil\":${json_quote(wait_until)}") }
     } else if method == "snapshot" {
         if diff { fields.push("\"diff\":true") }
         if interactive { fields.push("\"interactive\":true") }
@@ -492,10 +504,22 @@ pub fn main() -> u8
             ai += 1u64
         }
 
+        // Fast-path native daemon server: `bloodwright --serve <dir> [idleTimeoutMs]`
+        if raw_args.len() >= 1u64 && raw_args[0u64] == "--serve" {
+            let sdir: str = if raw_args.len() >= 2u64 { resolve_abs(raw_args[1u64]) } else { default_dir() }
+            let idle_ms: i32 = if raw_args.len() >= 3u64 {
+                (std.num.parse_u64(raw_args[2u64]) ?? 900000u64).to_i32()
+            } else { 900000 }
+            let sb = std.bytes.of_str(sdir)
+            let rc: i32 = BwIpc.run_daemon(sb.view_of(), idle_ms)
+            return if rc == 0 { 0u8 } else { 1u8 }
+        }
+
         let pos: Vec<str> = []
         let session: str = ""
         let daemon_dir: str = ""
         let engine: str = ""
+        let wait_until: str = ""
         let cdp_url: str = ""
         let json_out: bool = false
         let headed: bool = false
@@ -524,6 +548,8 @@ pub fn main() -> u8
                 i += 1u64; daemon_dir = raw_args[i].clone()
             } else if a == "--engine" && i + 1u64 < raw_args.len() {
                 i += 1u64; engine = raw_args[i].clone()
+            } else if a == "--wait-until" && i + 1u64 < raw_args.len() {
+                i += 1u64; wait_until = raw_args[i].clone()
             } else if a == "--cdp-url" && i + 1u64 < raw_args.len() {
                 i += 1u64; cdp_url = raw_args[i].clone()
             } else if a == "--timeout" && i + 1u64 < raw_args.len() {
@@ -550,7 +576,15 @@ pub fn main() -> u8
         if verb == "probe" {
             return run_probe(no_sandbox)
         }
-        if verb == "mcp" || verb == "test" {
+        if verb == "mcp" {
+            let sb = std.bytes.of_str(session)
+            let eb = std.bytes.of_str(engine)
+            let cb = std.bytes.of_str(cdp_url)
+            let hflag: i32 = if headed { 1 } else { 0 }
+            let rc: i32 = BwIpc.run_mcp(sb.view_of(), eb.view_of(), cb.view_of(), hflag, timeout_ms)
+            return if rc == 0 { 0u8 } else { 1u8 }
+        }
+        if verb == "test" {
             return passthrough_args(raw_args.view_of())
         }
 
@@ -589,7 +623,7 @@ pub fn main() -> u8
         let params: str = if method == "daemonStart" || method == "daemonStop" || method == "daemonStatus" {
             "{}"
         } else {
-            build_params(rpc_method, cmd_args.view_of(), session, engine, headed, cdp_url, diff, interactive, full_page, timeout_ms)
+            build_params(rpc_method, cmd_args.view_of(), session, engine, wait_until, headed, cdp_url, diff, interactive, full_page, timeout_ms)
         }
 
         let db = std.bytes.of_str(ddir)
