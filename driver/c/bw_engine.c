@@ -1202,45 +1202,20 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         s->cdp.cancel_cb = session_cdp_cancel_cb;
         s->cdp.cancel_ud = s;
 
-        if (cdp_u && cdp_u[0]) {
-            // External browser: isolate via Target.createBrowserContext({ disposeOnDetach: true })
-            BwJson *bc = bw_cdp_call(&s->cdp, NULL, "Target.createBrowserContext",
-                                     "{\"disposeOnDetach\":true}", timeout_ms, err, err_cap);
-            if (!bc) { session_destroy(s); return 0; }
-            const char *bcid = bw_json_str(bw_json_get(bc, "browserContextId"), "");
-            snprintf(s->browser_ctx_id, sizeof(s->browser_ctx_id), "%s", bcid);
-            s->has_browser_ctx = (bcid[0] != '\0');
-            bw_json_free(bc);
-            BwJson *dt = bw_cdp_call(&s->cdp, NULL, "Target.setDiscoverTargets",
-                                     "{\"discover\":true}", timeout_ms, err, err_cap);
-            if (dt) bw_json_free(dt);
-        } else {
-            // Fresh isolated temp profile: enable target discovery & reuse initial about:blank page target
-            // so we avoid an extra createTarget RTT while still performing exactly one clean Page.navigate!
-            int64_t id_disc = bw_cdp_send_async(&s->cdp, NULL, "Target.setDiscoverTargets",
-                                                "{\"discover\":true}", err, err_cap);
-            int64_t id_get  = bw_cdp_send_async(&s->cdp, NULL, "Target.getTargets", "{}", err, err_cap);
-            BwJson *r1 = id_disc ? bw_cdp_wait_id(&s->cdp, id_disc, timeout_ms, err, err_cap) : NULL;
-            BwJson *r2 = id_get  ? bw_cdp_wait_id(&s->cdp, id_get,  timeout_ms, err, err_cap) : NULL;
-            if (r1) bw_json_free(r1);
-            if (r2) {
-                const BwJson *infos = bw_json_get(r2, "targetInfos");
-                if (infos && infos->type == BW_J_ARR) {
-                    for (size_t i = 0; i < infos->u.arr.len; i++) {
-                        const BwJson *ti = infos->u.arr.items[i];
-                        if (strcmp(bw_json_str(bw_json_get(ti, "type"), ""), "page") == 0) {
-                            const char *tid = bw_json_str(bw_json_get(ti, "targetId"), "");
-                            if (tid[0]) {
-                                BwTab *t = session_add_tab(s, tid);
-                                if (t && !s->active_tab) s->active_tab = t;
-                                break;
-                            }
-                        }
-                    }
-                }
-                bw_json_free(r2);
-            }
-        }
+        // Always use an off-the-record in-memory BrowserContext (matching Playwright newContext()!):
+        // Avoids Chromium's ~220ms on-disk SQLite/cache fsync init on first HTTP navigation!
+        int64_t id_bc   = bw_cdp_send_async(&s->cdp, NULL, "Target.createBrowserContext",
+                                            "{\"disposeOnDetach\":true}", err, err_cap);
+        int64_t id_disc = id_bc ? bw_cdp_send_async(&s->cdp, NULL, "Target.setDiscoverTargets",
+                                                    "{\"discover\":true}", err, err_cap) : 0;
+        BwJson *bc = id_bc   ? bw_cdp_wait_id(&s->cdp, id_bc,   timeout_ms, err, err_cap) : NULL;
+        BwJson *dt = id_disc ? bw_cdp_wait_id(&s->cdp, id_disc, timeout_ms, err, err_cap) : NULL;
+        if (dt) bw_json_free(dt);
+        if (!bc) { session_destroy(s); return 0; }
+        const char *bcid = bw_json_str(bw_json_get(bc, "browserContextId"), "");
+        snprintf(s->browser_ctx_id, sizeof(s->browser_ctx_id), "%s", bcid);
+        s->has_browser_ctx = (bcid[0] != '\0');
+        bw_json_free(bc);
 
         if (e->count == e->cap) {
             size_t nc = e->cap ? e->cap * 2 : 8;

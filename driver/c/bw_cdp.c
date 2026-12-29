@@ -1208,7 +1208,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         args[argc++] = "--remote-debugging-port=0";
         args[argc++] = ud_arg;
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) args[argc++] = "--no-sandbox";
-        args[argc++] = (initial_url && initial_url[0]) ? initial_url : "about:blank";
+        args[argc++] = "--no-startup-window";
     } else {
         int is_hs = (strstr(exe, "chrome-headless-shell") != NULL);
         if (headless) args[argc++] = is_hs ? "--headless" : "--headless=new";
@@ -1256,7 +1256,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
             args[argc++] = "--disable-back-forward-cache";
         }
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) args[argc++] = "--no-sandbox";
-        args[argc++] = (initial_url && initial_url[0]) ? initial_url : "about:blank";
+        args[argc++] = "--no-startup-window";
     }
 
     BwBuf cmd;
@@ -1431,7 +1431,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         argv[argc++] = "--remote-debugging-port=0";
         argv[argc++] = ud_arg;
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) argv[argc++] = "--no-sandbox";
-        argv[argc++] = (initial_url && initial_url[0]) ? initial_url : "about:blank";
+        argv[argc++] = "--no-startup-window";
     } else {
         int is_hs = (strstr(exe, "chrome-headless-shell") != NULL);
         if (headless) argv[argc++] = is_hs ? "--headless" : "--headless=new";
@@ -1479,7 +1479,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
             argv[argc++] = "--enable-features=NetworkServiceInProcess2";
         }
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) argv[argc++] = "--no-sandbox";
-        argv[argc++] = (initial_url && initial_url[0]) ? initial_url : "about:blank";
+        argv[argc++] = "--no-startup-window";
     }
     argv[argc] = NULL;
     char **clean_env = build_sanitized_posix_env();
