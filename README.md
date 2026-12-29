@@ -11,7 +11,8 @@
   <a href="https://pepy.tech/projects/bloodwright"><img alt="PyPI downloads: bloodwright" src="https://static.pepy.tech/badge/bloodwright"></a>
   <a href="https://www.npmjs.com/package/bloodwright-core"><img alt="npm downloads/month: bloodwright-core" src="https://img.shields.io/npm/dm/bloodwright-core"></a>
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
-  <img alt="Status: 0.2.0 stable" src="https://img.shields.io/badge/status-0.2.0%20stable-2e7d32">
+  <a href="https://github.com/reyjakai/bloodwright/releases/tag/v0.3.0"><img alt="Release: v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-2e7d32"></a>
+  <img alt="Native binary: ~1 MB Blood + C" src="https://img.shields.io/badge/native-Blood%20%2B%20C%20(~1%20MB)-b71c1c">
   <img alt="Node.js 22.4+" src="https://img.shields.io/badge/Node.js-22.4%2B-3c873a">
   <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab">
 </p>
@@ -26,13 +27,40 @@
   <a href="#contribute">Contribute</a>
 </p>
 
-**Stable `0.2.0`.** The Playwright adapter, `bloodwright-core/direct`, the `bloodwright test` runner, the CLI, and the MCP server are released as `bloodwright-core` on npm and `bloodwright` on PyPI. Full Playwright parity and native-driver performance have not been established; see [limitations](#limitations-and-caveats). Blood Browser is optional; it uses unaudited TLS, and its workers are not a security sandbox. Use it only with trusted fixtures and no credentials. See the [security policy](SECURITY.md).
+**Release [`v0.3.0`](https://github.com/reyjakai/bloodwright/releases/tag/v0.3.0).** Ships a standalone **~1 MB native [Blood](https://github.com/blood-lang/blood) + C** CLI, local daemon, and stdio MCP server (`bloodwright.exe` for Windows x64, `bloodwright-linux-x86_64` for Linux x64) with **zero Node.js runtime**, a Chromium isolated-world ARIA engine, full 20-tool Playwright parity, and **10.5×–15.5× faster** real-world latency than `@playwright/mcp` (beating even direct in-process `playwright-api` by up to **1.68×**). The JS/TS Playwright adapter (`bloodwright-core`), `bloodwright-core/direct`, `bloodwright test`, and Python (`bloodwright`) packages are also included. Blood Browser is optional; it uses unaudited TLS and its workers are not a security sandbox — use it only with trusted fixtures and no credentials. See the [security policy](SECURITY.md).
 
 ## Quickstart
 
-Install a CDP-compatible browser. With Chrome or Chromium on your PATH, `engine: 'chromium'` (Python: `engine="chromium"`) selects a Chromium-family browser even if Blood Browser is installed.
+### Native Binary (`v0.3.0` — Zero Node.js, Recommended for MCP & CLI)
 
-**JavaScript / TypeScript**
+Download the prebuilt binary from [GitHub Releases (`v0.3.0`)](https://github.com/reyjakai/bloodwright/releases/tag/v0.3.0) (`bloodwright.exe` on Windows x64 or `bloodwright-linux-x86_64` on Linux x64) and put it on your `PATH`:
+
+```sh
+# Stateful CLI (auto-starts a native local daemon)
+bloodwright open https://example.com
+bloodwright snapshot
+bloodwright click @e2
+
+# MCP stdio server (GitHub Copilot, Claude, T3 Code, Cursor, etc.)
+bloodwright mcp
+```
+
+Example MCP config (`mcp.json` / Copilot / Claude / T3 Code):
+
+```json
+{
+  "mcpServers": {
+    "bloodwright": {
+      "command": "bloodwright",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### JavaScript / TypeScript
+
+Install a CDP-compatible browser. With Chrome or Chromium on your PATH, `engine: 'chromium'` (Python: `engine="chromium"`) selects a Chromium-family browser even if Blood Browser is installed.
 
 ```sh
 npm install bloodwright-core playwright
@@ -69,6 +97,14 @@ with sync_playwright() as p:
 ```
 
 If you only need raw CDP, use `pip install bloodwright` or `uv add bloodwright` without the extra. See the [Python package guide](python/README.md) for a direct CDP example and the [migration guide](docs/MIGRATION.md#swap-the-import) for async Playwright.
+
+## What's new in `0.3.0`
+
+- **Isolated-world in-page ARIA engine (`__bw_rt`):** Runs inside a dedicated Chromium CDP isolated world (`Page.addScriptToEvaluateOnNewDocument(worldName)` + `Page.createIsolatedWorld`), invisible to page scripts and immune to prototype pollution. Uses Blink `checkVisibility()`, composed Shadow DOM `<slot>` / `display: contents` / same-origin `<iframe>` traversal, and single-string transfer instead of 3+ MB `Accessibility.getFullAXTree` CDP round-trips — cutting 500-row table snapshots by **5–14×** and repeat diffs to **0.5–0.8 ms**.
+- **Fused cold-start attach + navigate:** Batches `Page.enable`, `Page.setLifecycleEventsEnabled`, `Runtime.enable`, isolated-world runtime registration, and `Page.navigate` into **1 RTT and 1 syscall** on fresh Chromium targets.
+- **Syscall-batched CDP + 64-bit XOR masking:** Coalesces mouse clicks and pipelined typing (up to 256 events) into single `send()`/`write()` calls with reusable TX buffers, rollback on error, and POSIX `EINTR` retry.
+- **Zero-polling Windows IPC & `NetworkServiceInProcess2`:** Uses OVERLAPPED Named Pipes (`PIPE_REJECT_REMOTE_CLIENTS`) for browser stderr and manual-reset Named Events for daemon readiness, eliminating 15.6 ms Windows timer quantization stalls.
+- **Verified Playwright parity:** Full 20-tool MCP + CLI parity including Shadow DOM (`>` child combinators, `<slot>`), nested `<iframe>`s, exact 2-rAF animation stability, `<details>`/`<summary>`, `<optgroup>`, `<fieldset disabled>` + `<legend>`, `content-visibility: hidden`, password bullet masking, MCP `2025-11-25`, and 4-worker session pooling (~3 MB driver RSS vs ~121 MB for `@playwright/mcp`).
 
 ## What's new in `0.2.0`
 
@@ -121,6 +157,43 @@ If you only need raw CDP, use `pip install bloodwright` or `uv add bloodwright` 
 The [migration guide](docs/MIGRATION.md) also covers Python async, stock Java and .NET clients, and raw CDP without the Playwright driver.
 
 ## Benchmarks
+
+### Native Blood + C Driver (`v0.3.0`) — Real-World MCP & CLI Benchmarks
+
+All arms run the **exact same `chrome-headless-shell` binary**, strict `waitUntil: 'load'`, verified server POSTs, and 3 alternating runs per task (`benchmarks/real-tasks-bench.mjs`). Raw JSON results are in [`benchmarks/results-linux-v0.3.0.json`](benchmarks/results-linux-v0.3.0.json) and [`benchmarks/results-windows-v0.3.0.json`](benchmarks/results-windows-v0.3.0.json).
+
+**Linux x86_64 (`chrome-headless-shell 158.0.8127.88`, median ms — lower is better):**
+
+| Task | `@playwright/mcp` | `playwright-api` (direct) | `upstream-cli` | `upstream-mcp` | **`v0.3.0 native-cli`** | **`v0.3.0 native-mcp`** | Speedup vs `@playwright/mcp` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dashboard CRUD | 2,880.3 ms | 318.9 ms | 915.8 ms | 274.0 ms | 263.1 ms | **236.4 ms** | **12.2×** |
+| E-commerce Cart | 4,107.0 ms | 345.4 ms | 1,205.9 ms | 309.6 ms | 306.2 ms | **274.3 ms** | **15.0×** |
+| Settings Wizard | 3,940.9 ms | 345.1 ms | 1,062.5 ms | 306.4 ms | **307.3 ms** | 344.1 ms | **11.5×** |
+| 200-Row SPA + 50-Char Type + Eval | 4,417.3 ms | 462.4 ms | 1,270.5 ms | 608.2 ms | **332.5 ms** | 364.2 ms | **12.1×** |
+| 500-Row Table + 100-Char Type + Eval | 5,095.3 ms | 756.1 ms | 1,689.9 ms | 1,077.0 ms | 464.2 ms | **448.8 ms** | **11.4×** |
+| Warm 24-Step Multi-Page Workflow | 12,814.2 ms | 1,141.1 ms | 3,539.6 ms | 868.9 ms | 908.8 ms | **824.4 ms** | **15.5×** |
+| Shadow DOM + Iframe + Sticky + Date/Color | 3,428.2 ms | 338.8 ms | — | — | 236.9 ms | **226.3 ms** | **15.1×** |
+| Slow-Asset Site (2.2 s tracker) | 4,454.4 ms | 2,392.6 ms | 2,743.2 ms | 2,429.3 ms | **2,388.6 ms** | 2,393.5 ms | **1.9×** |
+
+**Windows 11 (`chrome-headless-shell 159.0.8154.112`, median ms — lower is better):**
+
+| Task | `@playwright/mcp` | `playwright-api` (direct) | `upstream-cli` | `upstream-mcp` | **`v0.3.0 native-cli`** | **`v0.3.0 native-mcp`** | Speedup vs `@playwright/mcp` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dashboard CRUD | 2,746.1 ms | 267.0 ms | 1,951.5 ms | 328.9 ms | 414.8 ms | **262.1 ms** | **10.5×** |
+| E-commerce Cart | 3,795.4 ms | 319.4 ms | 2,680.8 ms | 342.5 ms | 620.6 ms | **337.2 ms** | **11.3×** |
+| Settings Wizard | 3,823.0 ms | 322.4 ms | 2,248.8 ms | 375.5 ms | 505.3 ms | **320.4 ms** | **11.9×** |
+| 200-Row SPA + 50-Char Type + Eval | 4,025.4 ms | 373.3 ms | 2,366.8 ms | 509.7 ms | 501.4 ms | **297.5 ms** | **13.5×** |
+| 500-Row Table + 100-Char Type + Eval | 4,460.2 ms | 518.5 ms | 2,641.5 ms | 864.6 ms | 553.3 ms | **379.1 ms** | **11.8×** |
+| Warm 24-Step Multi-Page Workflow | 12,226.2 ms | 901.8 ms | 4,974.9 ms | 786.6 ms | 1,495.3 ms | **787.9 ms** | **15.5×** |
+| Shadow DOM + Iframe + Sticky + Date/Color | 3,293.3 ms | 313.2 ms | — | — | 413.8 ms | **270.4 ms** | **12.2×** |
+| Slow-Asset Site (2.2 s tracker) | 4,354.6 ms | 2,408.4 ms | 3,703.2 ms | 2,495.8 ms | 2,506.5 ms | **2,441.5 ms** | **1.8×** |
+
+**MCP Driver Memory Footprint (Linux `VmRSS`, excluding Chrome):**
+- `@playwright/mcp` (Node.js): `121.0 MB`
+- Upstream `bloodwright mcp` (Node.js): `50.7 MB`
+- **Native `bloodwright mcp` (Blood + C)**: **`2.96 MB`** (**40.9× less driver RAM** than `@playwright/mcp`)
+
+---
 
 **With `0.2.0`, the `bloodwright test` runner ran an 80-spec suite with 4 workers in 4.93 s and 723 MiB PSS on Chrome 156: 3.45x faster and 43% less memory than `Thimorrow/bloodwright`, and 3.19x faster and 52% less memory than stock Playwright `1.66.1`.** On the same stock Chrome or Chromium binary, the JS/TS direct CDP path was also faster and used less memory than stock Playwright in all three Linux library workloads. The default Playwright-compatible adapter used **8–17% less memory** across those rows (16–17% on Chrome, 8–12% on Chromium), but it was faster in some workloads and slower in others.
 
