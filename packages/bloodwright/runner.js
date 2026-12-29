@@ -71,6 +71,13 @@ function describe(title, body, mode) {
 function createTest(fixtures = new Map()) {
   function test(title, body) { define(title, body, undefined, fixtures); }
   test.only = (title, body) => define(title, body, 'only', fixtures);
+  test.step = async (title, body) => {
+    const pending = runtime.getStore()?.pendingSteps;
+    const step = { label: title };
+    pending?.add(step);
+    try { return await body(); }
+    finally { pending?.delete(step); }
+  };
   test.skip = (title, body) => {
     if (typeof title === 'string' && typeof body === 'function') return define(title, body, 'skip', fixtures);
     if (!runtime.getStore()) throw new Error('Conditional test.skip is only supported inside a test or hook');
@@ -80,10 +87,19 @@ function createTest(fixtures = new Map()) {
   test.describe = (title, body) => describe(title, body);
   test.describe.skip = (title, body) => describe(title, body, 'skip');
   test.describe.only = (title, body) => describe(title, body, 'only');
+  test.describe.serial = (title, body) => describe(title, body, 'serial');
   test.use = options => {
-    const { viewport, baseURL } = options;
+    const { viewport, baseURL, colorScheme, reducedMotion } = options;
     for (const key of Object.keys(options)) {
-      if (key !== 'viewport' && key !== 'baseURL') throw new Error('Unsupported lightweight runner fixture option: ' + key);
+      if (!['viewport', 'baseURL', 'colorScheme', 'reducedMotion'].includes(key)) {
+        throw new Error('Unsupported lightweight runner fixture option: ' + key);
+      }
+    }
+    if (![undefined, null, 'light', 'dark', 'no-preference'].includes(colorScheme)) {
+      throw new TypeError('colorScheme must be light, dark, no-preference, or null');
+    }
+    if (![undefined, null, 'reduce', 'no-preference'].includes(reducedMotion)) {
+      throw new TypeError('reducedMotion must be reduce, no-preference, or null');
     }
     if (viewport !== undefined && viewport !== null
         && !['width', 'height'].every(key => Number.isInteger(viewport[key]) && viewport[key] > 0)) {
@@ -103,9 +119,15 @@ function createTest(fixtures = new Map()) {
     const extended = new Map(fixtures);
     for (const [name, value] of Object.entries(definitions)) {
       const inherited = fixtures.get(name);
-      const [setup, { scope = inherited?.scope ?? 'test', auto = inherited?.auto ?? false } = {}] =
-        Array.isArray(value) ? value : [value];
-      if (name === 'page' || typeof setup !== 'function' || !['test', 'worker'].includes(scope)) {
+      const options = Array.isArray(value) && value[1];
+      const isTuple = Array.isArray(value) && value.length === 2 && options
+        && typeof options === 'object' && !Array.isArray(options)
+        && (typeof value[0] === 'function'
+          || ['option', 'scope', 'auto', 'box', 'timeout', 'title'].some(key => Object.hasOwn(options, key)));
+      const [valueOrSetup, { scope = inherited?.scope ?? (name === 'browser' ? 'worker' : 'test'), auto = inherited?.auto ?? false } = {}] =
+        isTuple ? value : [value];
+      const setup = typeof valueOrSetup === 'function' ? valueOrSetup : async ({}, use) => use(valueOrSetup);
+      if (!['test', 'worker'].includes(scope)) {
         throw new TypeError('Invalid lightweight runner fixture: ' + name);
       }
       extended.set(name, { setup, scope, auto, inherited });
@@ -155,27 +177,36 @@ async function setLoaderActive(active) {
   } finally { loaderPort.unref(); }
 }
 
-async function collect(files, knownFiles = files) {
+async function collect(files) {
   if (collected) throw new Error('The lightweight runner supports one run per process; start a new process to run again');
   collected = true;
+  return collectSpecs(files, createSpecRoots(files));
+}
+
+async function collectSpecs(files, roots) {
   try {
+    specRoots = roots;
     await setLoaderActive(true);
-    return await importSpecs(files, knownFiles);
+    return await importSpecs(files);
   } finally {
     specRoots = undefined;
     if (loaderPort) await setLoaderActive(false);
   }
 }
 
-async function importSpecs(files, knownFiles) {
-  const cases = [];
-  const ids = new Set();
-  specRoots = new Map();
+function createSpecRoots(knownFiles) {
+  const roots = new Map();
   for (const file of knownFiles) {
     const root = { ...suite(relative(process.cwd(), file)), isRoot: true };
-    specRoots.set(pathToFileURL(file).href, root);
-    specRoots.set(file, root);
+    roots.set(pathToFileURL(file).href, root);
+    roots.set(file, root);
   }
+  return roots;
+}
+
+async function importSpecs(files) {
+  const cases = [];
+  const ids = new Set();
   try {
     for (const file of files) {
       current = specRoots.get(file);
@@ -187,6 +218,7 @@ async function importSpecs(files, knownFiles) {
   for (const file of files) {
     const root = specRoots.get(file);
     function walk(group, parents, skipped, focused) {
+      root.wholeFile ||= group.mode === 'serial' || group.hooks.beforeAll.length > 0 || group.hooks.afterAll.length > 0;
       const groups = [...parents, group];
       skipped ||= group.mode === 'skip';
       focused ||= group.mode === 'only';
@@ -290,6 +322,7 @@ function startFixture(name, setup, deps, info) {
     get signal() { return phase.signal; },
     get timers() { return phase.timers; },
     get timedOut() { return phase.timedOut; },
+    get pendingSteps() { return phase.pendingSteps; },
   };
   const done = Promise.resolve().then(() => runtime.run(scope, setup, deps, async value => {
     if (used || stopped) throw new Error('Fixture ' + name + ' called use after setup or more than once');
@@ -395,11 +428,46 @@ function requestSharedBrowser(signal) {
   });
 }
 
-async function execute(cases, options, workerIndex, shutdown) {
+async function execute(units, options, workerIndex, shutdown) {
   const results = [];
-  if (!cases.length) return { results };
   const { timeout, sharedBrowser, ...launchOptions } = options;
   let browser;
+  const getBrowser = () => browser ??= (async () => {
+    const launchTimeout = timeout && Math.max(timeout, 30_000);
+    if (sharedBrowser && process.send) {
+      const acquired = await requestSharedBrowser(shutdown.signal);
+      if (!acquired.fallback) {
+        return launchDirect({ cdpUrl: acquired.endpoint, sharedPid: acquired.pid, timeout: launchTimeout }, shutdown.signal);
+      }
+    }
+    return launchDirect({ ...launchOptions, timeout: launchTimeout }, shutdown.signal);
+  })();
+  const browserValue = {
+    async newContext(pageOptions = {}) {
+      const client = await getBrowser();
+      const { browserContextId } = await client.send('Target.createBrowserContext', { disposeOnDetach: true });
+      const pages = new Set();
+      let closing;
+      const context = {
+        browser: () => browserValue,
+        async newPage() {
+          const page = await Page.create(
+            client, browserContextId, { timeout, sharedBrowser: !!sharedBrowser, ...pageOptions }, () => runtime.getStore(),
+          );
+          pages.add(page);
+          page.context = () => context;
+          return page;
+        },
+        close() {
+          return closing ??= (async () => {
+            for (const page of pages) page.dispose();
+            await client.send('Target.disposeBrowserContext', { browserContextId });
+          })();
+        },
+      };
+      return context;
+    },
+  };
   let closeError;
   const closeBrowser = async () => {
     const client = await browser?.catch(error => {
@@ -412,7 +480,6 @@ async function execute(cases, options, workerIndex, shutdown) {
   const workerInstances = [];
   const remaining = new Map();
   const started = new Map();
-  for (const { groups } of cases) for (const group of groups) remaining.set(group, (remaining.get(group) ?? 0) + 1);
 
   async function tearDown(instances, errors, title) {
     for (const instance of instances.reverse()) {
@@ -424,35 +491,41 @@ async function execute(cases, options, workerIndex, shutdown) {
   function testScope(entry, info) {
     const cache = new Map();
     const instances = [];
-    let page, contextId, client, opening;
+    let context, opening, page;
 
-    function getPage() {
-      // Keep the existing test deadline for user code, not lazy browser/page startup.
+    const pageOptions = Object.assign({ timeout }, ...entry.groups.map(group => group.options));
+    function getContext(browserFixture) {
       return opening ??= runtime.getStore().withoutDeadline(() => runtime.exit(async () => {
         shutdown.signal.throwIfAborted();
-        client = await (browser ??= (async () => {
-          const launchTimeout = timeout && Math.max(timeout, 30_000);
-          if (sharedBrowser && process.send) {
-            const acquired = await requestSharedBrowser(shutdown.signal);
-            if (!acquired.fallback) {
-              return launchDirect({ cdpUrl: acquired.endpoint, sharedPid: acquired.pid, timeout: launchTimeout }, shutdown.signal);
-            }
-          }
-          return launchDirect({ ...launchOptions, timeout: launchTimeout }, shutdown.signal);
-        })());
-        const context = await client.send('Target.createBrowserContext', { disposeOnDetach: true });
-        contextId = context.browserContextId;
-        const pageOptions = Object.assign({ timeout, sharedBrowser: !!sharedBrowser }, ...entry.groups.map(group => group.options));
-        page = await Page.create(client, contextId, pageOptions, () => runtime.getStore());
-        return page;
+        return context = await browserFixture.newContext(pageOptions);
       }));
     }
 
-    async function resolveFixture(name, fixtures, chain = [], worker = false, definition = fixtures.get(name)) {
+    async function resolveFixture(name, fixtures, chain = [], worker = false) {
+      const previous = chain.at(-1);
+      const definition = previous?.name === name ? previous.definition.inherited : fixtures.get(name);
       runtime.getStore().signal.throwIfAborted();
-      if (name === 'page' && !worker) return { instance: getPage, value: await getPage() };
-      if (!definition) throw new Error(worker && name === 'page'
-        ? 'Worker fixture cannot depend on test fixture: page' : 'Unknown fixture: ' + name);
+      if (!definition) {
+        if (name === 'browser') {
+          await runtime.getStore().withoutDeadline(() => runtime.exit(getBrowser));
+          return { instance: browserValue, value: browserValue };
+        }
+        if (name === 'context' || name === 'page') {
+          if (worker) throw new Error('Worker fixture cannot depend on test fixture: ' + name);
+          if (name === 'context') {
+            const { value } = await resolveFixture('browser', fixtures, chain);
+            const base = await getContext(value);
+            return { instance: base, value: base };
+          }
+          const { value } = await resolveFixture('context', fixtures, chain);
+          page ??= await runtime.getStore().withoutDeadline(() => runtime.exit(() => value.newPage()));
+          return { instance: page, value: page };
+        }
+        if (previous?.name === name) {
+          throw new Error('Fixture dependency cycle: ' + [...chain.map(item => item.name), name].join(' -> '));
+        }
+        throw new Error('Unknown fixture: ' + name);
+      }
       if (worker && definition.scope !== 'worker') throw new Error('Worker fixture cannot depend on test fixture: ' + name);
       if (chain.some(item => item.definition === definition)) {
         throw new Error('Fixture dependency cycle: ' + [...chain.map(item => item.name), name].join(' -> '));
@@ -463,8 +536,7 @@ async function execute(cases, options, workerIndex, shutdown) {
       const names = fixtureNames(definition.setup);
       if (!names) throw new Error('Fixture setup must destructure its dependencies: ' + name);
       for (const dep of names) {
-        const next = dep === name && definition.inherited ? definition.inherited : fixtures.get(dep);
-        const { instance, value } = await resolveFixture(dep, fixtures, [...chain, { name, definition }], isWorker, next);
+        const { instance, value } = await resolveFixture(dep, fixtures, [...chain, { name, definition }], isWorker);
         dependencies.push(instance);
         args.push([dep, value]);
       }
@@ -496,14 +568,9 @@ async function execute(cases, options, workerIndex, shutdown) {
       },
       async close(errors) {
         await tearDown(instances, errors, entry.name);
-        if (opening) {
-          await opening.catch(() => {});
-          page?.dispose();
-          if (contextId) {
-            try { await client.send('Target.disposeBrowserContext', { browserContextId: contextId }); }
-            catch (error) { errors.push(error); }
-          }
-        }
+        await opening?.catch(() => {});
+        try { await context?.close(); }
+        catch (error) { errors.push(error); }
       },
     };
   }
@@ -581,27 +648,32 @@ async function execute(cases, options, workerIndex, shutdown) {
   }
   timerHook.enable();
   try {
-    for (const entry of cases) {
-      shutdown.signal.throwIfAborted();
-      const info = {
-        workerIndex, parallelIndex: workerIndex, title: entry.title, titlePath: [...entry.titlePath],
-        file: entry.file, retry: 0, timeout,
-      };
-      let result;
-      try { await run(entry, info); result = { name: entry.name, status: 'passed' }; }
-      catch (error) { result = failure(entry.name, error); }
-      for (const group of [...entry.groups].reverse()) {
-        const count = remaining.get(group) - 1;
-        remaining.set(group, count);
-        if (count === 0 && started.has(group)) {
-          try { await allHooks(entry, info, group, 'afterAll'); }
-          catch (error) {
-            if (result.status === 'failed') result.error += '\n' + errorText(error);
-            else result = failure(entry.name, error);
+    for await (const cases of units) {
+      for (const { groups } of cases) for (const group of groups) remaining.set(group, (remaining.get(group) ?? 0) + 1);
+      for (const entry of cases) {
+        shutdown.signal.throwIfAborted();
+        const info = {
+          workerIndex, parallelIndex: workerIndex, title: entry.title, titlePath: [...entry.titlePath],
+          file: entry.file, retry: 0, timeout,
+        };
+        let result;
+        const began = performance.now();
+        try { await run(entry, info); result = { name: entry.name, status: 'passed' }; }
+        catch (error) { result = failure(entry.name, error); }
+        const duration = Math.round(performance.now() - began);
+        for (const group of [...entry.groups].reverse()) {
+          const count = remaining.get(group) - 1;
+          remaining.set(group, count);
+          if (count === 0 && started.has(group)) {
+            try { await allHooks(entry, info, group, 'afterAll'); }
+            catch (error) {
+              if (result.status === 'failed') result.error += '\n' + errorText(error);
+              else result = failure(entry.name, error);
+            }
           }
         }
+        results.push({ ...result, duration });
       }
-      results.push(result);
     }
     const errors = [];
     await tearDown(workerInstances, errors, 'Worker');
@@ -632,7 +704,7 @@ async function workerExitedWithin(child, timeout) {
   }
 }
 
-function worker(files, knownFiles, ids, options, workerIndex, shutdown, onAcquireBrowser) {
+function worker(nextUnit, knownFiles, options, workerIndex, shutdown, onAcquireBrowser) {
   return new Promise((resolve, reject) => {
     const child = fork(fileURLToPath(import.meta.url), [workerFlag], { execArgv: [] });
     shutdown.cleanups.push(async signal => {
@@ -642,6 +714,14 @@ function worker(files, knownFiles, ids, options, workerIndex, shutdown, onAcquir
       if (!await workerExitedWithin(child, 500)) throw new Error('Test worker did not exit: ' + child.pid);
     });
     let reply;
+    function send(message) {
+      child.send(message, error => {
+        if (error && !shutdown.signal.aborted) {
+          child.kill();
+          reject(error);
+        }
+      });
+    }
     child.on('message', message => {
       if (message?.type === 'acquireBrowser' && onAcquireBrowser) {
         Promise.resolve().then(() => onAcquireBrowser()).then(
@@ -656,7 +736,8 @@ function worker(files, knownFiles, ids, options, workerIndex, shutdown, onAcquir
         );
         return;
       }
-      reply = message;
+      if (message.type !== 'ready') reply = message;
+      else if (!shutdown.signal.aborted) send(nextUnit() ?? null);
     });
     child.once('error', reject);
     child.once('exit', (code, signal) => {
@@ -664,25 +745,38 @@ function worker(files, knownFiles, ids, options, workerIndex, shutdown, onAcquir
       else if (code !== 0 || !reply?.results) reject(new Error('Test worker exited with ' + (signal ?? code)));
       else resolve(reply);
     });
-    child.send({ files, knownFiles, ids, options, workerIndex }, (error) => {
-      if (error) {
-        child.kill();
-        reject(error);
-      }
-    });
+    send({ unit: nextUnit(), knownFiles, options, workerIndex });
   });
 }
 
+async function* workerUnits(unit, knownFiles, { signal }) {
+  const roots = createSpecRoots(knownFiles);
+  const loaded = new Map();
+  while (unit) {
+    const { file, ids } = unit;
+    let byId = loaded.get(file);
+    if (!byId) {
+      const cases = await collectSpecs([file], roots);
+      byId = new Map(cases.map(entry => [entry.id, entry]));
+      loaded.set(file, byId);
+    }
+    const selected = ids.map(id => byId.get(id));
+    if (selected.some(entry => !entry || entry.skipped)) throw new Error('Worker and parent discovered different tests');
+    yield selected;
+    signal.throwIfAborted();
+    [[unit]] = await Promise.all([
+      once(process, 'message', { signal }),
+      new Promise((resolve, reject) => process.send({ type: 'ready' }, error => error ? reject(error) : resolve())),
+    ]);
+  }
+}
+
 function workerMain() {
-  process.once('message', async ({ files, knownFiles, ids, options, workerIndex }) => {
+  process.once('message', async ({ unit, knownFiles, options, workerIndex }) => {
     await withSignalCleanup(async shutdown => {
       let reply;
       try {
-        const cases = await collect(files, knownFiles);
-        const byId = new Map(cases.map(entry => [entry.id, entry]));
-        const selected = ids.map(id => byId.get(id));
-        if (selected.some(entry => !entry || entry.skipped)) throw new Error('Worker and parent discovered different tests');
-        reply = await execute(selected, options, workerIndex, shutdown);
+        reply = await execute(workerUnits(unit, knownFiles, shutdown), options, workerIndex, shutdown);
       } catch (error) { reply = { error: errorText(error) }; }
       if (shutdown.signal.aborted || !process.connected) return;
       await new Promise(resolve => process.send(reply, () => {
@@ -693,36 +787,38 @@ function workerMain() {
   });
 }
 
-function assignments(active, workers, singleFile) {
-  if (singleFile) {
-    const slices = Array.from({ length: Math.min(workers, active.length) }, () => []);
-    active.forEach((entry, index) => slices[index % slices.length].push(entry));
-    return slices;
-  }
+function workUnits(active) {
   const byFile = new Map();
   for (const entry of active) {
     let entries = byFile.get(entry.file);
     if (!entries) byFile.set(entry.file, entries = []);
     entries.push(entry);
   }
-  const slices = Array.from({ length: Math.min(workers, byFile.size) }, () => []);
-  for (const entries of [...byFile.values()].sort((a, b) => b.length - a.length)) {
-    const slice = slices.reduce((least, next) => next.length < least.length ? next : least);
-    for (const entry of entries) slice.push(entry);
-  }
-  const fileOrder = new Map([...byFile.keys()].map((file, index) => [file, index]));
-  for (const slice of slices) slice.sort((a, b) => fileOrder.get(a.file) - fileOrder.get(b.file));
-  return slices;
+  return [...byFile.values()].flatMap(entries => entries[0].groups[0].wholeFile
+    ? [{ file: entries[0].file, ids: entries.map(entry => entry.id) }]
+    : entries.map(({ file, id }) => ({ file, ids: [id] })))
+    .sort((a, b) => b.ids.length - a.ids.length);
 }
 
-export async function runTests(paths = [], { workers = 1, timeout, ...options } = {}) {
-  return withSignalCleanup(shutdown => run(paths, workers, timeout, options, shutdown));
+function titleFilter(grep) {
+  if (grep === undefined) return () => true;
+  const literal = typeof grep === 'string' && /^\/(.*)\/([a-z]*)$/.exec(grep);
+  const pattern = literal ? new RegExp(literal[1], literal[2])
+    : typeof grep === 'string' ? new RegExp(grep, 'i') : new RegExp(grep);
+  return entry => {
+    pattern.lastIndex = 0;
+    return pattern.test(entry.titlePath.join(' '));
+  };
 }
 
-async function run(paths, workers, timeout, options, shutdown) {
+export async function runTests(paths = [], { workers = 1, timeout, grep, durations = false, ...options } = {}) {
+  return withSignalCleanup(shutdown => run(paths, workers, timeout, titleFilter(grep), durations, options, shutdown));
+}
+
+async function run(paths, workers, timeout, matchesTitle, durations, options, shutdown) {
   if (!Number.isSafeInteger(workers) || workers < 1) throw new Error('Workers must be a positive integer');
   const files = await specFiles(paths);
-  const cases = await collect(files);
+  const cases = (await collect(files)).filter(matchesTitle);
   if (!cases.length) throw new Error('No tests found');
   const focused = cases.some(entry => entry.focused && !entry.skipped);
   const active = cases.filter(entry => !entry.skipped && (!focused || entry.focused));
@@ -730,10 +826,11 @@ async function run(paths, workers, timeout, options, shutdown) {
   const execution = { ...launchOptions, timeout: operationTimeout(timeout) };
   let reports = [];
   let sharedCloseError;
-  if (workers === 1) reports = [await execute(active, execution, 0, shutdown)];
+  if (active.length && workers === 1) reports = [await execute([active], execution, 0, shutdown)];
   else if (active.length) {
-    const slices = assignments(active, workers, files.length === 1);
-    const shareBrowser = wantShareBrowser && !isolateBrowsers && slices.length > 1 && !execution.cdpUrl &&
+    const units = workUnits(active);
+    const workerCount = Math.min(workers, units.length);
+    const shareBrowser = wantShareBrowser && !isolateBrowsers && workerCount > 1 && !execution.cdpUrl &&
       execution.transport !== 'pipe' && execution.engine !== 'blood' &&
       !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(execution.executablePath ?? '');
     let sharedBrowserPromise;
@@ -753,11 +850,10 @@ async function run(paths, workers, timeout, options, shutdown) {
       );
     })()) : undefined;
     const workerExec = shareBrowser ? { ...execution, sharedBrowser: true } : execution;
+    let next = 0;
     try {
-      const batches = await Promise.allSettled(slices.map((entries, index) => worker(
-        [...new Set(entries.map(entry => entry.file))], files, entries.map(entry => entry.id),
-        workerExec, index, shutdown, acquireShared,
-      )));
+      const batches = await Promise.allSettled(Array.from({ length: workerCount },
+        (_, index) => worker(() => units[next++], files, workerExec, index, shutdown, acquireShared)));
       const error = batches.find(batch => batch.status === 'rejected');
       if (error) throw error.reason;
       reports = batches.map(batch => batch.value);
@@ -770,8 +866,11 @@ async function run(paths, workers, timeout, options, shutdown) {
   }
   shutdown.signal.throwIfAborted();
   const results = reports.flatMap(report => report.results);
-  for (const result of results) {
-    if (result.status === 'failed') console.error('FAIL ' + result.name + '\n' + result.error);
+  for (const { name, status, duration, error } of results) {
+    const line = { passed: 'PASS ', failed: 'FAIL ', skipped: 'SKIP ' }[status] + name
+      + (durations ? ' (' + duration + ' ms)' : '');
+    if (status === 'failed') console.error(line + '\n' + error);
+    else if (durations) console.log(line);
   }
   const passed = results.filter(result => result.status === 'passed').length;
   const failed = results.filter(result => result.status === 'failed').length;

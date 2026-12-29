@@ -751,7 +751,9 @@ static int nav_wait_loop(BwSession *s, BwTab *t, int timeout_ms, char *err, size
 static int rem_timeout_ms(double until, int timeout_ms) {
     if (timeout_ms <= 0) return 0;
     double rem = until - bw_now_ms();
-    return (rem > 1.0) ? (int)rem : 1;
+    if (rem <= 1.0) return 1;
+    double c = ceil(rem);
+    return (c > 2147483647.0) ? 2147483647 : (int)c;
 }
 
 static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_nav_url,
@@ -2142,8 +2144,15 @@ static BwJson *frame_rt_wait(BwSession *s, BwTab *t, const BwFrameTarget *ft, co
             snprintf(err, err_cap, "Operation cancelled");
             break;
         }
-        BwJson *r = frame_rt_eval_ensure(s, t, ft, expr.data, await_promise, timeout_ms, err, err_cap);
-        if (!r) break;
+        BwJson *r = frame_rt_eval_ensure(s, t, ft, expr.data, await_promise, rem_timeout_ms(until, timeout_ms), err, err_cap);
+        if (!r) {
+            if (last_reason[0] && timeout_ms > 0 &&
+                (bw_now_ms() >= until || strstr(err, "Timed out") != NULL) &&
+                !s->cdp.disconnected && !(s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud))) {
+                snprintf(err, err_cap, "Timed out waiting for target to be %s: %s", state_label, last_reason);
+            }
+            break;
+        }
         const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
         if (val && bw_json_bool(bw_json_get(val, "ready"), 0)) {
             result_val = r;
@@ -3211,7 +3220,8 @@ static int resolve_pointer_coords(BwSession *s, BwTab *t, const BwJson *params,
         BwJson *r = frame_rt_wait(s, t, &ft, target, "clickPrep", prep_args, 1,
                                   state_lbl, rem, err, err_cap);
         if (!r) {
-            if (last_hit_err[0] && timeout_ms > 0 && bw_now_ms() >= until &&
+            if (last_hit_err[0] && timeout_ms > 0 &&
+                (bw_now_ms() >= until || strstr(err, "Timed out") != NULL) &&
                 !s->cdp.disconnected && !(s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud))) {
                 snprintf(err, err_cap, "Timed out waiting for target to be %s: %s", state_lbl, last_hit_err);
             }
@@ -3231,7 +3241,8 @@ static int resolve_pointer_coords(BwSession *s, BwTab *t, const BwJson *params,
         double ox = 0.0, oy = 0.0;
         int64_t top_bnid = 0;
         if (!frame_offset_to_top(s, t, &ft, 1, rem_timeout_ms(until, timeout_ms), &ox, &oy, &top_bnid, err, err_cap)) {
-            if (last_hit_err[0] && timeout_ms > 0 && bw_now_ms() >= until &&
+            if (last_hit_err[0] && timeout_ms > 0 &&
+                (bw_now_ms() >= until || strstr(err, "Timed out") != NULL) &&
                 !s->cdp.disconnected && !(s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud))) {
                 snprintf(err, err_cap, "Timed out waiting for target to be %s: %s", state_lbl, last_hit_err);
             }
