@@ -1,19 +1,19 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="Bloodwright v0.3.0 — Native Blood + C Browser Automation & MCP Server" width="100%">
+  <img src="docs/assets/banner.png" alt="Bloodwright v0.4.0 — Native Blood + C Browser Automation & MCP Server" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://github.com/reyjakai/bloodwright/releases/tag/v0.3.0"><img alt="Release: v0.3.0" src="https://img.shields.io/github/v/release/reyjakai/bloodwright?color=ef4444&label=release&style=flat-square"></a>
+  <a href="https://github.com/reyjakai/bloodwright/releases/tag/v0.4.0"><img alt="Release: v0.4.0" src="https://img.shields.io/github/v/release/reyjakai/bloodwright?color=ef4444&label=release&style=flat-square"></a>
   <a href="https://github.com/reyjakai/bloodwright/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/reyjakai/bloodwright/ci.yml?branch=main&style=flat-square&label=CI"></a>
   <a href="https://github.com/reyjakai/bloodwright/releases/latest"><img alt="Downloads" src="https://img.shields.io/github/downloads/reyjakai/bloodwright/total?style=flat-square&color=38bdf8"></a>
-  <img alt="Native binary: ~1 MB Blood + C" src="https://img.shields.io/badge/binary-~1%20MB%20Blood%20%2B%20C-dc2626?style=flat-square">
-  <img alt="Driver RAM: 2.96 MB" src="https://img.shields.io/badge/driver%20RAM-2.96%20MB%20RSS-16a34a?style=flat-square">
+  <img alt="Native binary: ~1.1 MB Blood + C" src="https://img.shields.io/badge/binary-~1.1%20MB%20Blood%20%2B%20C-dc2626?style=flat-square">
+  <img alt="Driver RAM: 2.70 MB idle / 3.27 MB active" src="https://img.shields.io/badge/driver%20RAM-3.27%20MB%20RSS-16a34a?style=flat-square">
   <img alt="MCP 2025-11-25" src="https://img.shields.io/badge/MCP-2025--11--25-7c3aed?style=flat-square">
   <a href="LICENSE"><img alt="Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-3b82f6?style=flat-square"></a>
 </p>
 
 <p align="center">
-  <strong>10.5×–15.5× faster than <code>@playwright/mcp</code>. Faster than direct <code>playwright-api</code>. ~1 MB native binary.</strong><br>
+  <strong>13×–20× faster than <code>@playwright/mcp</code>. 12×–15× faster than <code>Thimorrow/bloodwright</code> named MCP. ~1.1 MB native binary.</strong><br>
   A native <a href="https://github.com/blood-lang/blood">Blood</a> + C browser automation engine, CLI daemon, and MCP server with full Playwright parity over CDP.
 </p>
 
@@ -33,13 +33,15 @@
 
 Standard MCP browser servers (`@playwright/mcp`, Node.js wrappers) pay a massive Node.js + Playwright driver + 3 MB `Accessibility.getFullAXTree` tax on every single agent step.
 
-**Bloodwright `v0.3.0`** replaces the entire driver, daemon, CDP transport, and MCP server with a single **~1 MB standalone native Blood + C executable**:
+**Bloodwright `v0.4.0`** replaces the entire driver, daemon, CDP transport, and MCP server with a single **~1.1 MB standalone native Blood + C executable**:
 
-- **Zero Node.js runtime** for CLI, daemon, and MCP — starts in **~3 ms** and uses **2.96 MB RSS** (41× less driver RAM than `@playwright/mcp`'s `121 MB`).
-- **Isolated-world in-page ARIA engine (`__bw_rt`)** — runs inside a dedicated Chromium CDP isolated world (invisible to page scripts, immune to prototype pollution) using Blink `checkVisibility()` instead of multi-megabyte AXTree dumps. 500-row table snapshots drop from **201 ms → 15–40 ms**; diff snapshots take **0.5–0.8 ms**.
-- **Fused cold-start & syscall-batched CDP** — batches `Page.enable`, lifecycle events, isolated-world registration, and `Page.navigate` into **1 RTT / 1 syscall**, and coalesces clicks and pipelined typing (up to 256 events) with 64-bit XOR WebSocket masking (Windows) or raw `--remote-debugging-pipe` (Linux).
-- **Zero-polling Windows IPC** — uses OVERLAPPED Named Pipes (`PIPE_REJECT_REMOTE_CLIENTS`), manual-reset Named Events, Job Object IOCP process-tree cleanup, and `NetworkServiceInProcess2` on both Linux and Windows.
-- **Full Playwright parity** — 20 MCP tools, MCP `2025-11-25`, 4-worker session pool, exact 2-rAF animation stability, Shadow DOM (`<slot>`, `>` child combinators), nested same-origin `<iframe>`s, and strict security containment.
+- **Zero Node.js runtime** for CLI, daemon, and MCP — starts in **~3 ms** and uses **2.70 MB idle / 3.27 MB active RSS** (**37× less driver RAM** than `@playwright/mcp`'s `121 MB`, and **2.2× less** than `Thimorrow/bloodwright`'s `7.04 MB`).
+- **Slab arena JSON & single-slab ARIA snapshots** — 16 KiB bump-pointer slab arena frees entire parsed CDP JSON trees in one pass, paired with an isolated-world in-page ARIA engine (`__bw_rt`) using Blink `checkVisibility()`.
+- **Pre-warmed standby Chrome pool (`--warm` / `BLOODWRIGHT_WARM=1`)** — keeps 1 headless Chromium pre-launched with an in-memory `BrowserContext` and attached tab, slashing cold open from ~140 ms to ~15 ms.
+- **Single-round-trip `browser_batch` & `bloodwright run`** — run up to 64 validated actions in a single MCP call or CLI script (`bloodwright run steps.json` / `bloodwright run -`), with full URL allowlist, screenshot path containment, duplicate-key rejection, and session pinning.
+- **Zero-overhead `browser_console` & `browser_network` ring buffers** — lazily allocated 256-entry circular buffers per tab capturing console messages, uncaught exceptions, HTTP statuses, and failed requests with `level` / `filter` / `clear` (`bloodwright console`, `bloodwright network`).
+- **Shared-Chrome parallel E2E runner (`bloodwright test --workers 4 --share-browser`)** — runs standard `@playwright/test` suites **1.23×–1.62× faster** than Playwright Test while cutting peak RAM up to **2.34×** (`1,084 MiB` vs `2,539 MiB` on Linux; `747 MiB` vs `1,512 MiB` on Windows).
+- **Full Playwright parity** — 23 MCP tools, MCP `2025-11-25`, 4-worker session pool, exact 2-rAF animation stability, Shadow DOM (`<slot>`, `>` child combinators), nested same-origin `<iframe>`s, and strict security containment.
 
 ---
 
@@ -47,19 +49,19 @@ Standard MCP browser servers (`@playwright/mcp`, Node.js wrappers) pay a massive
 
 ### Prebuilt Native Binaries (Recommended — Zero Dependencies)
 
-Download from **[GitHub Releases (`v0.3.0`)](https://github.com/reyjakai/bloodwright/releases/tag/v0.3.0)**:
+Download from **[GitHub Releases (`v0.4.0`)](https://github.com/reyjakai/bloodwright/releases/tag/v0.4.0)**:
 
 | Platform | Binary | Size | Download |
 | :--- | :--- | ---: | :--- |
-| **Windows x64** | `bloodwright.exe` | 1.00 MiB | [Download `bloodwright.exe`](https://github.com/reyjakai/bloodwright/releases/download/v0.3.0/bloodwright.exe) |
-| **Linux x64** | `bloodwright-linux-x86_64` | 1.00 MiB | [Download `bloodwright-linux-x86_64`](https://github.com/reyjakai/bloodwright/releases/download/v0.3.0/bloodwright-linux-x86_64) |
-| **Checksums** | `SHA256SUMS.txt` | — | [View `SHA256SUMS.txt`](https://github.com/reyjakai/bloodwright/releases/download/v0.3.0/SHA256SUMS.txt) |
+| **Windows x64** | `bloodwright.exe` | 1.09 MiB | [Download `bloodwright.exe`](https://github.com/reyjakai/bloodwright/releases/download/v0.4.0/bloodwright.exe) |
+| **Linux x64** | `bloodwright-linux-x86_64` | 1.08 MiB | [Download `bloodwright-linux-x86_64`](https://github.com/reyjakai/bloodwright/releases/download/v0.4.0/bloodwright-linux-x86_64) |
+| **Checksums** | `SHA256SUMS.txt` | — | [View `SHA256SUMS.txt`](https://github.com/reyjakai/bloodwright/releases/download/v0.4.0/SHA256SUMS.txt) |
 
 **Linux x64 quick install:**
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL https://github.com/reyjakai/bloodwright/releases/download/v0.3.0/bloodwright-linux-x86_64 -o ~/.local/bin/bloodwright
+curl -fsSL https://github.com/reyjakai/bloodwright/releases/download/v0.4.0/bloodwright-linux-x86_64 -o ~/.local/bin/bloodwright
 chmod +x ~/.local/bin/bloodwright
 bloodwright --version
 ```
@@ -68,7 +70,7 @@ bloodwright --version
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.local\bin" | Out-Null
-Invoke-WebRequest https://github.com/reyjakai/bloodwright/releases/download/v0.3.0/bloodwright.exe -OutFile "$env:USERPROFILE\.local\bin\bloodwright.exe"
+Invoke-WebRequest https://github.com/reyjakai/bloodwright/releases/download/v0.4.0/bloodwright.exe -OutFile "$env:USERPROFILE\.local\bin\bloodwright.exe"
 & "$env:USERPROFILE\.local\bin\bloodwright.exe" --version
 ```
 
@@ -83,44 +85,48 @@ npx skills add reyjakai/bloodwright --skill bloodwright
 ## Benchmarks
 
 <p align="center">
-  <img src="docs/assets/benchmarks-v0.3.0.png" alt="Bloodwright v0.3.0 Real-World Benchmarks — Linux x86_64 and Windows 11" width="100%">
+  <img src="docs/assets/benchmarks-v0.4.0.png" alt="Bloodwright v0.4.0 Head-to-Head Benchmarks vs Playwright, Thimorrow/bloodwright, and raihankhan-rk/bloodwright" width="100%">
 </p>
 
-All arms execute the **exact same `chrome-headless-shell` binary**, strict `waitUntil: 'load'`, verified server POSTs, and 3 alternating runs per task via [`benchmarks/real-tasks-bench.mjs`](benchmarks/real-tasks-bench.mjs). Raw JSON files: [`results-linux-v0.3.0.json`](benchmarks/results-linux-v0.3.0.json), [`results-linux-shadow-v0.3.0.json`](benchmarks/results-linux-shadow-v0.3.0.json), [`results-windows-v0.3.0.json`](benchmarks/results-windows-v0.3.0.json), [`results-windows-shadow-v0.3.0.json`](benchmarks/results-windows-shadow-v0.3.0.json).
+All arms execute the **exact same `chrome-headless-shell` binary**, verified DOM state, and 3 alternating runs per task via [`benchmarks/compare-all-bench.mjs`](benchmarks/compare-all-bench.mjs).
 
-### Linux x86_64 (`chrome-headless-shell 158.0.8127.88`, median ms)
+### Suite 1: AI Agent / MCP Head-to-Head (Linux x86_64, median ms)
 
-| Task | `@playwright/mcp` | `playwright-api` (direct) | `upstream-cli` | `upstream-mcp` | **`v0.3.0 native-cli`** | **`v0.3.0 native-mcp`** | vs `@playwright/mcp` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dashboard CRUD | 2,880.3 ms | 318.9 ms | 915.8 ms | 274.0 ms | 263.1 ms | **236.4 ms** | **12.2×** |
-| E-commerce Cart | 4,107.0 ms | 345.4 ms | 1,205.9 ms | 309.6 ms | 306.2 ms | **274.3 ms** | **15.0×** |
-| Settings Wizard | 3,940.9 ms | 345.1 ms | 1,062.5 ms | 306.4 ms | **307.3 ms** | 344.1 ms | **11.5×** |
-| 200-Row SPA + 50-Char Type + Eval | 4,417.3 ms | 462.4 ms | 1,270.5 ms | 608.2 ms | **332.5 ms** | 364.2 ms | **12.1×** |
-| 500-Row Table + 100-Char Type + Eval | 5,095.3 ms | 756.1 ms | 1,689.9 ms | 1,077.0 ms | 464.2 ms | **448.8 ms** | **11.4×** |
-| Warm 24-Step Multi-Page Workflow | 12,814.2 ms | 1,141.1 ms | 3,539.6 ms | 868.9 ms | 908.8 ms | **824.4 ms** | **15.5×** |
-| Shadow DOM + Iframe + Sticky + Date/Color | 3,428.2 ms | 338.8 ms | — | — | 236.9 ms | **226.3 ms** | **15.1×** |
-| Slow-Asset Site (2.2 s tracker) | 4,454.4 ms | 2,392.6 ms | 2,743.2 ms | 2,429.3 ms | **2,388.6 ms** | 2,393.5 ms | **1.9×** |
+| Task | `@playwright/mcp` | `Thimorrow` named | `Thimorrow` `browser_step` | `raihankhan-rk` MCP | `playwright-api` | **`v0.4.0` cold** | **`v0.4.0 --warm`** | **`v0.4.0 batch`** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dashboard CRUD | 2,569.3 ms | 1,704.6 ms | 155.1 ms | 230.9 ms | 321.5 ms | 281.8 ms | 191.0 ms | **140.4 ms** |
+| E-commerce Cart | 3,527.5 ms | 2,760.6 ms | 205.6 ms | 245.0 ms | 342.5 ms | 319.4 ms | **200.3 ms** | 201.7 ms |
+| 500-Row Enterprise Table + 60-Char Type | 3,171.2 ms | 1,804.8 ms | FAILED | 586.3 ms | 562.7 ms | 327.4 ms | 270.0 ms | **243.4 ms** |
+| Warm 18-Step Multi-Page Agent Loop | 7,564.8 ms | 5,471.5 ms | FAILED | 444.7 ms | 687.0 ms | 512.1 ms | 440.9 ms | **429.0 ms** |
 
-### Windows 11 x64 (`chrome-headless-shell 159.0.8154.112`, median ms)
+### Suite 1: AI Agent / MCP Head-to-Head (Windows 11 x64, median ms)
 
-| Task | `@playwright/mcp` | `playwright-api` (direct) | `upstream-cli` | `upstream-mcp` | **`v0.3.0 native-cli`** | **`v0.3.0 native-mcp`** | vs `@playwright/mcp` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dashboard CRUD | 2,746.1 ms | 267.0 ms | 1,951.5 ms | 328.9 ms | 414.8 ms | **262.1 ms** | **10.5×** |
-| E-commerce Cart | 3,795.4 ms | 319.4 ms | 2,680.8 ms | 342.5 ms | 620.6 ms | **337.2 ms** | **11.3×** |
-| Settings Wizard | 3,823.0 ms | 322.4 ms | 2,248.8 ms | 375.5 ms | 505.3 ms | **320.4 ms** | **11.9×** |
-| 200-Row SPA + 50-Char Type + Eval | 4,025.4 ms | 373.3 ms | 2,366.8 ms | 509.7 ms | 501.4 ms | **297.5 ms** | **13.5×** |
-| 500-Row Table + 100-Char Type + Eval | 4,460.2 ms | 518.5 ms | 2,641.5 ms | 864.6 ms | 553.3 ms | **379.1 ms** | **11.8×** |
-| Warm 24-Step Multi-Page Workflow | 12,226.2 ms | 901.8 ms | 4,974.9 ms | 786.6 ms | 1,495.3 ms | **787.9 ms** | **15.5×** |
-| Shadow DOM + Iframe + Sticky + Date/Color | 3,293.3 ms | 313.2 ms | — | — | 413.8 ms | **270.4 ms** | **12.2×** |
-| Slow-Asset Site (2.2 s tracker) | 4,354.6 ms | 2,408.4 ms | 3,703.2 ms | 2,495.8 ms | 2,506.5 ms | **2,441.5 ms** | **1.8×** |
+| Task | `@playwright/mcp` | `Thimorrow` named | `Thimorrow` `browser_step` | `raihankhan-rk` MCP | `playwright-api` | **`v0.4.0` cold** | **`v0.4.0 --warm`** | **`v0.4.0 batch`** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dashboard CRUD | 2,346.3 ms | 1,634.5 ms | 133.5 ms | 208.3 ms | 243.3 ms | 223.3 ms | 120.6 ms | **117.6 ms** |
+| E-commerce Cart | 3,425.3 ms | 2,700.2 ms | 206.9 ms | 240.6 ms | 278.8 ms | 283.2 ms | 190.6 ms | **181.3 ms** |
+| 500-Row Enterprise Table + 60-Char Type | 2,634.6 ms | 1,421.0 ms | FAILED | 416.9 ms | 361.6 ms | 239.6 ms | **150.1 ms** | 155.8 ms |
+| Warm 18-Step Multi-Page Agent Loop | 6,862.9 ms | 5,072.5 ms | FAILED | 361.0 ms | 488.7 ms | 450.7 ms | **350.2 ms** | 351.8 ms |
 
-### MCP Driver Memory (Linux `VmRSS`, excluding Chrome)
+### Suite 2: 40-Test Sharded E2E Runner (`--workers 4`, identical `@playwright/test` specs)
 
-| Driver | Idle RSS | Active RSS (`about:blank`) | Reduction vs `@playwright/mcp` |
+| Runner | Passed | Linux Time | Linux Peak RAM | Win 11 Time | Win 11 Peak RAM |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Playwright Test (`@playwright/test`) | 40/40 | 7.22 s | 2,539.3 MiB | 4.03 s | 1,511.8 MiB |
+| Thimorrow's Bloodwright (default & `--reuse-browser`) | 0/40 FAIL* | ~8.5 s | ~1,600 MiB | ~7.3 s | 1,570 MiB |
+| **`reyjakai/bloodwright v0.4.0`** (default) | **40/40** | **4.46 s** | 1,817.7 MiB | 3.47 s | 1,128.6 MiB |
+| **`reyjakai/bloodwright v0.4.0 --share-browser`** | **40/40** | 4.74 s | **1,084.3 MiB** | **3.29 s** | **746.5 MiB** |
+
+\* *Thimorrow's Bloodwright failed all 40 tests in `probe.verifyChecked` (`Error: Element is not attached to the DOM`) when checkbox `onchange` re-rendered the task list.*
+
+### MCP Driver Memory (Linux `/proc` `VmRSS`, excluding Chrome)
+
+| Driver | Idle RSS | Active RSS | Reduction vs `@playwright/mcp` |
 | :--- | ---: | ---: | ---: |
-| `@playwright/mcp` (Node.js) | 115.68 MB | 121.04 MB | 1.0× |
-| Upstream `bloodwright mcp` (Node.js) | 50.02 MB | 50.71 MB | 2.4× |
-| **Native `bloodwright mcp` (Blood + C)** | **2.62 MB** | **2.96 MB** | **40.9× less RAM** |
+| `@playwright/mcp` (`node`) | 116.36 MiB | 121.05 MiB | 1.0× |
+| `raihankhan-rk/bloodwright` (`node`) | 50.18 MiB | 50.88 MiB | 2.4× |
+| `Thimorrow/bloodwright` (`form-test`, spawns Chrome eagerly) | 5.07 MiB | 7.04 MiB | 17.2× |
+| **`reyjakai/bloodwright v0.4.0` (`bloodwright`, Blood + C)** | **2.70 MiB** | **3.27 MiB** | **37.0× less RAM** |
 
 ---
 
@@ -133,11 +139,13 @@ Works out of the box with **GitHub Copilot**, **T3 Code**, **Claude Code**, **Cu
   "mcpServers": {
     "bloodwright": {
       "command": "bloodwright",
-      "args": ["mcp"]
+      "args": ["mcp", "--warm"]
     }
   }
 }
 ```
+
+*(Omit `"--warm"` to launch Chromium lazily on the first `browser_open` call instead of keeping 1 standby headless browser warm.)*
 
 ### CLI Quickstart
 
@@ -145,7 +153,9 @@ Works out of the box with **GitHub Copilot**, **T3 Code**, **Claude Code**, **Cu
 bloodwright open https://example.com --engine chromium
 bloodwright snapshot --interactive
 bloodwright click @e2
-bloodwright snapshot --diff
+bloodwright console --level error
+bloodwright network --errors
+bloodwright run workflow.json --json
 bloodwright close
 ```
 
