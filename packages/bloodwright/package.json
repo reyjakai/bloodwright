@@ -11,13 +11,13 @@
     "blood-browser",
     "headless"
   ],
-  "homepage": "https://github.com/raihankhan-rk/bloodwright#readme",
+  "homepage": "https://github.com/reyjakai/bloodwright#readme",
   "bugs": {
-    "url": "https://github.com/raihankhan-rk/bloodwright/issues"
+    "url": "https://github.com/reyjakai/bloodwright/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/raihankhan-rk/bloodwright.git",
+    "url": "git+https://github.com/reyjakai/bloodwright.git",
     "directory": "packages/bloodwright"
   },
   "license": "Apache-2.0",

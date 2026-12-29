@@ -41,7 +41,7 @@ Omit `engine` to auto-detect a browser (Blood Browser first, then Chrome, Chromi
 - `autoplay`: `true` lets audio and video play without a user gesture.
 - `muteAudio`: `true` silences audio output; media still plays.
 
-`autoplay` and `muteAudio` are Bloodwright options for Chromium-family launches. See [audio and video](https://github.com/raihankhan-rk/bloodwright/blob/main/docs/MIGRATION.md#audio-and-video).
+`autoplay` and `muteAudio` are Bloodwright options for Chromium-family launches. See [audio and video](https://github.com/reyjakai/bloodwright/blob/main/docs/MIGRATION.md#audio-and-video).
 
 ## Playwright Test
 
@@ -87,4 +87,4 @@ try {
 
 Use `launchDirect()` to start a local browser instead. It uses a private CDP pipe on POSIX and WebSocket on Windows. Pass `{ transport: 'websocket' }` to opt into WebSocket locally. Connecting to an existing browser with `cdpUrl` or `connectDirect()` still uses WebSocket.
 
-See the [migration guide](https://github.com/raihankhan-rk/bloodwright/blob/main/docs/MIGRATION.md) and the [repository](https://github.com/raihankhan-rk/bloodwright) for more. Licensed under Apache 2.0.
+See the [migration guide](https://github.com/reyjakai/bloodwright/blob/main/docs/MIGRATION.md) and the [repository](https://github.com/reyjakai/bloodwright) for more. Licensed under Apache 2.0.

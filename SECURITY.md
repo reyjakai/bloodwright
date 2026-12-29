@@ -2,13 +2,13 @@
 
 ## Report a vulnerability privately
 
-Use [GitHub Security Advisories](https://github.com/raihankhan-rk/bloodwright/security/advisories/new) to report a Bloodwright vulnerability to the maintainers. Do not file a public issue or pull request. Include the affected revision or version, platform, impact, and safe reproduction steps. Do not include real credentials or personal data.
+Use [GitHub Security Advisories](https://github.com/reyjakai/bloodwright/security/advisories/new) to report a Bloodwright vulnerability to the maintainers. Do not file a public issue or pull request. Include the affected revision or version, platform, impact, and safe reproduction steps. Do not include real credentials or personal data.
 
 For an issue in Blood, Blood Browser, or Playwright itself, follow that upstream project's reporting policy.
 
 ## Current security posture
 
-Security fixes target the latest release, currently `0.2.0` (`bloodwright-core` on npm, `bloodwright` on PyPI). Earlier releases, including `0.1.0` and its alpha prereleases, are unsupported; upgrade to `0.2.0`.
+Security fixes target the latest release, currently `0.3.0` (native binaries on [GitHub Releases](https://github.com/reyjakai/bloodwright/releases), plus JS/TS and Python packages). Earlier releases are unsupported; upgrade to `0.3.0`.
 
 Bloodwright launches and drives the browser you choose; it does not add a sandbox of its own. With Chrome or Chromium, keep Chromium's sandbox enabled. Treat browser debugging endpoints as privileged and keep them local or otherwise isolated.
 

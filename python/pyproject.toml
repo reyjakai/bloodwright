@@ -21,9 +21,9 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/raihankhan-rk/bloodwright"
-Documentation = "https://github.com/raihankhan-rk/bloodwright/blob/main/docs/MIGRATION.md"
-Issues = "https://github.com/raihankhan-rk/bloodwright/issues"
+Homepage = "https://github.com/reyjakai/bloodwright"
+Documentation = "https://github.com/reyjakai/bloodwright/blob/main/docs/MIGRATION.md"
+Issues = "https://github.com/reyjakai/bloodwright/issues"
 
 [project.optional-dependencies]
 playwright = ["playwright>=1.59,<2"]

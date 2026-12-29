@@ -3,7 +3,7 @@
 Bloodwright is a Python SDK for launching Chromium-family browsers and
 attaching to Chrome DevTools Protocol (CDP) endpoints. Use the optional
 Playwright adapter to keep Playwright's locators and assertions, or the direct
-CDP client without installing Playwright. The current stable release is `0.2.0`.
+CDP client without installing Playwright. The current release is `0.3.0`.
 
 ## Install
 
@@ -38,7 +38,7 @@ Chrome blocks unmuted autoplay until the user interacts with the page. Pass `aut
 browser = p.chromium.launch(engine="chromium", autoplay=True, mute_audio=True)
 ```
 
-See [audio and video](https://github.com/raihankhan-rk/bloodwright/blob/main/docs/MIGRATION.md#audio-and-video) for codec and browser limits.
+See [audio and video](https://github.com/reyjakai/bloodwright/blob/main/docs/MIGRATION.md#audio-and-video) for codec and browser limits.
 
 ## Direct CDP quickstart
 
@@ -59,7 +59,7 @@ with launch_direct(engine="chromium") as cdp:
     print(cdp.send("Browser.getVersion")["product"])
 ```
 
-See the [migration guide](https://github.com/raihankhan-rk/bloodwright/blob/main/docs/MIGRATION.md)
+See the [migration guide](https://github.com/reyjakai/bloodwright/blob/main/docs/MIGRATION.md)
 for async examples, remote endpoints, and compatibility limits.
 
-Licensed under [Apache 2.0](https://github.com/raihankhan-rk/bloodwright/blob/main/LICENSE).
+Licensed under [Apache 2.0](https://github.com/reyjakai/bloodwright/blob/main/LICENSE).

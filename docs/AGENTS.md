@@ -5,27 +5,27 @@
 Install the [Bloodwright skill](../skills/bloodwright/SKILL.md) with the [`skills` CLI](https://skills.sh):
 
 ```sh
-npx skills add raihankhan-rk/bloodwright --skill bloodwright
+npx skills add reyjakai/bloodwright --skill bloodwright
 ```
 
 The skill drives the `bloodwright` command line and explains how to install it.
 
 ## MCP server
 
-The server runs over stdio and needs Node.js 22.4+ and a CDP-compatible browser, but not Playwright. Without Playwright, use snapshot refs or CSS selectors. Use `bloodwright-core` `0.1.0` or later. Add it to your MCP client:
+The recommended native binary (`v0.3.0`) runs over stdio with **zero Node.js runtime**, **~3 MB RAM**, and full 20-tool Playwright parity. Download `bloodwright.exe` (Windows x64) or `bloodwright-linux-x86_64` (Linux x64) from [GitHub Releases](https://github.com/reyjakai/bloodwright/releases/latest) and add it to your MCP client:
 
 ```json
 {
   "mcpServers": {
     "bloodwright": {
-      "command": "npx",
-      "args": ["-y", "--package=bloodwright-core", "bloodwright", "mcp"]
+      "command": "bloodwright",
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-Keep `--package=bloodwright-core`: the unscoped `bloodwright` package on npm is a different project. Set `BLOODWRIGHT_BROWSER_PATH` in the server's `env` to choose a browser.
+Set `BLOODWRIGHT_BROWSER_PATH` in the server's `env` to pin a specific browser executable.
 
 MCP navigation accepts only HTTP, HTTPS, and `about:blank` by default; CDP endpoints accept HTTP(S) and WS(S). Set `BLOODWRIGHT_MCP_ALLOW_UNSAFE_URLS=1` only for a trusted client that needs additional schemes. Screenshot output stays under the server's working directory unless you set `BLOODWRIGHT_MCP_OUTPUT_DIR` to a different directory. Use a directory that untrusted local users cannot modify. A request line can be at most 1 MiB, a batch can contain at most 32 requests, and the server rejects new requests when 16 are in flight.
 

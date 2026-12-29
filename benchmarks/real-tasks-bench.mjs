@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// @ts-nocheck
 // Cross-platform (Windows & Linux) Real-Task Benchmark Suite:
 // Compares Upstream Bloodwright (CLI & MCP), Playwright (API & @playwright/mcp),
 // and Optimized Bloodwright (JS + Native Blood CLI/Daemon/MCP) on:

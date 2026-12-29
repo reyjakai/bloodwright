@@ -10,19 +10,13 @@ A local daemon keeps the browser open between `bloodwright` commands.
 
 ## Setup
 
-Requires Node.js 22.4+ and a CDP-compatible browser. Playwright is not required. Check with `bloodwright --help`. If the command is missing, install `bloodwright-core` `0.1.0` or later:
-
-```sh
-npm install -g bloodwright-core
-```
-
-Do not run `npx bloodwright`: the unscoped `bloodwright` package on npm is a different project. Without a global install, use `npx --package=bloodwright-core bloodwright <command>`.
+Requires the standalone native `bloodwright` binary (`v0.3.0+`, zero Node.js required) and a CDP-compatible browser (Chrome, Chromium, Edge, Brave, or Blood Browser). Check with `bloodwright --help`. If missing, download the latest binary from [GitHub Releases](https://github.com/reyjakai/bloodwright/releases/latest) (`bloodwright.exe` on Windows x64, `bloodwright-linux-x86_64` on Linux x64) and place it on your `PATH`.
 
 ## Workflow
 
 1. Open a page. `--engine chromium` avoids auto-selecting Blood Browser.
 2. Take an interactive snapshot to get element refs (`e1`, `e2`, ...).
-3. Act on a ref or a CSS selector. Playwright-specific selectors require the optional `playwright` package.
+3. Act on a snapshot ref (`@e1`) or any Playwright selector (`CSS`, `role=`, `text=`, `:has-text()`, `:visible`, `>>`, Shadow DOM, same-origin iframes).
 4. Check the result with `snapshot --diff`.
 5. Close the session when done.
 
