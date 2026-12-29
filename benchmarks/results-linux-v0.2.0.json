@@ -1,0 +1,71 @@
+{
+  "browser": "/home/poppy/.t3/tools/chrome-headless-shell/linux64/158.0.8127.88/chrome-headless-shell",
+  "platform": "linux",
+  "runs": 3,
+  "version": "0.2.0",
+  "commit": "7715c55",
+  "summary": {
+    "dashboard": {
+      "playwright-mcp": 2800.9,
+      "playwright-api": 278.9,
+      "upstream-cli": 827.3,
+      "upstream-mcp": 261.7,
+      "native-cli": 257.8,
+      "native-mcp": 238.6
+    },
+    "store": {
+      "playwright-mcp": 3914.7,
+      "playwright-api": 333.4,
+      "upstream-cli": 1118.4,
+      "upstream-mcp": 290.2,
+      "native-cli": 319.3,
+      "native-mcp": 284
+    },
+    "settings": {
+      "playwright-mcp": 3886.7,
+      "playwright-api": 333.8,
+      "upstream-cli": 1005.7,
+      "upstream-mcp": 295.8,
+      "native-cli": 318.2,
+      "native-mcp": 292.3
+    },
+    "heavy-grid": {
+      "playwright-mcp": 4374.4,
+      "playwright-api": 484,
+      "upstream-cli": 1179.5,
+      "upstream-mcp": 566.3,
+      "native-cli": 493.8,
+      "native-mcp": 505.7
+    },
+    "slow-site": {
+      "playwright-mcp": 4431,
+      "playwright-api": 2383.6,
+      "upstream-cli": 2713.4,
+      "upstream-mcp": 2417.6,
+      "native-cli": 2393.3,
+      "native-mcp": 2376.5
+    },
+    "enterprise-table": {
+      "playwright-mcp": 5041.7,
+      "playwright-api": 744.6,
+      "upstream-cli": 1626.1,
+      "upstream-mcp": 1001.2,
+      "native-cli": 890.3,
+      "native-mcp": 889.5
+    },
+    "warm-workflow": {
+      "playwright-mcp": 12686.3,
+      "playwright-api": 1126.5,
+      "upstream-cli": 3381.3,
+      "upstream-mcp": 844.5,
+      "native-cli": 1077.4,
+      "native-mcp": 987.4
+    },
+    "shadow-iframe": {
+      "playwright-mcp": 3418.7,
+      "playwright-api": 326.4,
+      "native-cli": 251.3,
+      "native-mcp": 233.9
+    }
+  }
+}

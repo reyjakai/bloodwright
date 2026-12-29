@@ -1,0 +1,37 @@
+{
+  "browser": "C:\\Users\\reyja\\.t3\\tools\\chrome-headless-shell\\win64\\159.0.8154.112\\chrome-headless-shell.exe",
+  "platform": "win32",
+  "runs": 3,
+  "summary": {
+    "shadow-iframe": {
+      "playwright-mcp": 3311,
+      "playwright-api": 305.2,
+      "native-cli": 425.8,
+      "native-mcp": 280.9
+    }
+  },
+  "raw": {
+    "shadow-iframe": {
+      "playwright-mcp": [
+        3367.1802,
+        3264.0330999999996,
+        3311.029699999999
+      ],
+      "playwright-api": [
+        654.3492000000001,
+        303.5787,
+        305.22779999999875
+      ],
+      "native-cli": [
+        425.78279999999995,
+        433.6778999999997,
+        425.84380000000056
+      ],
+      "native-mcp": [
+        311.3870999999999,
+        280.9337999999998,
+        278.15160000000105
+      ]
+    }
+  }
+}
