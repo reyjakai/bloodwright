@@ -62,7 +62,8 @@ static int is_plain_css(const char *sel) {
     return 1;
 }
 
-static int opt_timeout(const BwJson *params, int def_ms) {
+static int opt_timeout_eng(const BwEngine *e, const BwJson *params) {
+    int def_ms = (e && e->user_cfg.has_timeout) ? e->user_cfg.timeout_ms : 30000;
     const BwJson *t = bw_json_get(params, "timeout");
     if (!t || t->type != BW_J_NUM) return def_ms;
     int64_t v = bw_json_i64(t, def_ms);
@@ -94,10 +95,157 @@ static void tab_unref(BwTab *t) {
     t->refcount--;
     if (t->refcount <= 0) {
         if (t->has_snap) bw_aria_free(&t->last_snap);
+        free(t->oopifs);
+        free(t->frame_ctxs);
+        free(t->ref_ranges);
         free(t->console_ring);
         free(t->net_ring);
         free(t);
     }
+}
+
+static int str_contains_ci_local(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+static BwTab *session_find_tab_by_any_sid(BwSession *s, const char *sid, int *out_oopif_idx) {
+    if (out_oopif_idx) *out_oopif_idx = -1;
+    if (!s || !sid || !sid[0]) return NULL;
+    for (size_t i = 0; i < s->tab_count; i++) {
+        BwTab *t = s->tabs[i];
+        if (t->session_id[0] && strcmp(t->session_id, sid) == 0) {
+            if (out_oopif_idx) *out_oopif_idx = -1;
+            return t;
+        }
+        for (size_t k = 0; k < t->oopif_count; k++) {
+            if (t->oopifs[k].session_id[0] && strcmp(t->oopifs[k].session_id, sid) == 0) {
+                if (out_oopif_idx) *out_oopif_idx = (int)k;
+                return t;
+            }
+        }
+    }
+    return NULL;
+}
+
+static int tab_find_oopif_by_tid(const BwTab *t, const char *tid) {
+    if (!t || !tid || !tid[0]) return -1;
+    for (size_t k = 0; k < t->oopif_count; k++) {
+        if (strcmp(t->oopifs[k].target_id, tid) == 0) return (int)k;
+    }
+    return -1;
+}
+
+static int tab_upsert_oopif(BwSession *s, BwTab *t, const char *tid, const char *sid,
+                            const char *parent_sid, const char *url, const char *title) {
+    if (!t || !tid || !tid[0] || !sid || !sid[0]) return -1;
+    for (size_t k = 0; k < t->oopif_count; k++) {
+        if (strcmp(t->oopifs[k].session_id, sid) == 0 || strcmp(t->oopifs[k].target_id, tid) == 0) {
+            BwOopif *oo = &t->oopifs[k];
+            if (oo->session_id[0] && strcmp(oo->session_id, sid) != 0) {
+                if (s) bw_cdp_fail_session(&s->cdp, oo->session_id, "Frame re-attached");
+                oo->attached_ready = 0;
+                oo->rt_context_id = 0;
+                oo->main_context_id = 0;
+                oo->name[0] = '\0';
+                oo->url[0] = '\0';
+                oo->title[0] = '\0';
+            }
+            snprintf(oo->target_id, sizeof(oo->target_id), "%s", tid);
+            snprintf(oo->session_id, sizeof(oo->session_id), "%s", sid);
+            if (parent_sid && parent_sid[0]) snprintf(oo->parent_session_id, sizeof(oo->parent_session_id), "%s", parent_sid);
+            if (url && url[0]) snprintf(oo->url, sizeof(oo->url), "%s", url);
+            if (title && title[0]) snprintf(oo->title, sizeof(oo->title), "%s", title);
+            return (int)k;
+        }
+    }
+    if (t->oopif_count == t->oopif_cap) {
+        size_t nc = t->oopif_cap ? t->oopif_cap * 2 : 4;
+        BwOopif *no = (BwOopif *)realloc(t->oopifs, nc * sizeof(BwOopif));
+        if (!no) return -1;
+        t->oopifs = no;
+        t->oopif_cap = nc;
+    }
+    BwOopif *oo = &t->oopifs[t->oopif_count];
+    memset(oo, 0, sizeof(*oo));
+    snprintf(oo->target_id, sizeof(oo->target_id), "%s", tid);
+    snprintf(oo->session_id, sizeof(oo->session_id), "%s", sid);
+    if (parent_sid && parent_sid[0]) snprintf(oo->parent_session_id, sizeof(oo->parent_session_id), "%s", parent_sid);
+    if (url && url[0]) snprintf(oo->url, sizeof(oo->url), "%s", url);
+    if (title && title[0]) snprintf(oo->title, sizeof(oo->title), "%s", title);
+    return (int)(t->oopif_count++);
+}
+
+static void tab_clear_snap(BwTab *t);
+
+static void tab_remove_oopif_by_sid(BwSession *s, BwTab *t, const char *sid) {
+    if (!t || !sid || !sid[0]) return;
+    for (size_t k = 0; k < t->oopif_count; k++) {
+        if (strcmp(t->oopifs[k].session_id, sid) == 0) {
+            bw_cdp_fail_session(&s->cdp, sid, "Frame detached");
+            for (size_t j = k + 1; j < t->oopif_count; j++) t->oopifs[j - 1] = t->oopifs[j];
+            t->oopif_count--;
+            tab_clear_snap(t);
+            return;
+        }
+    }
+}
+
+static void tab_set_frame_ctx(BwTab *t, const char *fid, int is_default, int64_t cid) {
+    if (!t || !fid || !fid[0] || cid <= 0) return;
+    for (size_t i = 0; i < t->frame_ctx_count; i++) {
+        if (strcmp(t->frame_ctxs[i].frame_id, fid) == 0) {
+            if (is_default) t->frame_ctxs[i].main_context_id = cid;
+            else t->frame_ctxs[i].rt_context_id = cid;
+            return;
+        }
+    }
+    if (t->frame_ctx_count == t->frame_ctx_cap) {
+        size_t nc = t->frame_ctx_cap ? t->frame_ctx_cap * 2 : 8;
+        BwFrameCtx *nf = (BwFrameCtx *)realloc(t->frame_ctxs, nc * sizeof(BwFrameCtx));
+        if (!nf) return;
+        t->frame_ctxs = nf;
+        t->frame_ctx_cap = nc;
+    }
+    BwFrameCtx *fc = &t->frame_ctxs[t->frame_ctx_count++];
+    memset(fc, 0, sizeof(*fc));
+    snprintf(fc->frame_id, sizeof(fc->frame_id), "%s", fid);
+    if (is_default) fc->main_context_id = cid;
+    else fc->rt_context_id = cid;
+}
+
+static BwFrameCtx *tab_find_frame_ctx(BwTab *t, const char *fid) {
+    if (!t || !fid || !fid[0]) return NULL;
+    for (size_t i = 0; i < t->frame_ctx_count; i++) {
+        if (strcmp(t->frame_ctxs[i].frame_id, fid) == 0) return &t->frame_ctxs[i];
+    }
+    return NULL;
+}
+
+static void push_local_ref_range(BwRefRange **arr, size_t *count, size_t *cap,
+                                 int start_ref, int end_ref, int is_oopif,
+                                 int is_cross_origin, const char *frame_id) {
+    if (end_ref < start_ref) return;
+    if (*count == *cap) {
+        size_t nc = *cap ? (*cap * 2) : 4;
+        BwRefRange *nr = (BwRefRange *)realloc(*arr, nc * sizeof(BwRefRange));
+        if (!nr) return;
+        *arr = nr;
+        *cap = nc;
+    }
+    BwRefRange *rr = &(*arr)[(*count)++];
+    memset(rr, 0, sizeof(*rr));
+    rr->start_ref = start_ref;
+    rr->end_ref = end_ref;
+    rr->is_oopif = is_oopif;
+    rr->is_cross_origin = is_cross_origin;
+    if (frame_id && frame_id[0]) snprintf(rr->frame_id, sizeof(rr->frame_id), "%s", frame_id);
 }
 
 static void tab_push_console(BwTab *t, const char *level, const char *text, double ts) {
@@ -213,6 +361,11 @@ static void session_remove_tab(BwSession *s, const char *tid) {
             if (dead->session_id[0]) {
                 bw_cdp_fail_session(&s->cdp, dead->session_id, "Tab was closed");
             }
+            for (size_t k = 0; k < dead->oopif_count; k++) {
+                if (dead->oopifs[k].session_id[0]) {
+                    bw_cdp_fail_session(&s->cdp, dead->oopifs[k].session_id, "Tab was closed");
+                }
+            }
             for (size_t j = i + 1; j < s->tab_count; j++) s->tabs[j - 1] = s->tabs[j];
             s->tab_count--;
             if (s->active_tab == dead) {
@@ -232,7 +385,9 @@ static BwTab *session_active_tab(BwSession *s) {
 }
 
 static void tab_clear_snap(BwTab *t) {
-    if (!t || !t->has_snap) return;
+    if (!t) return;
+    t->ref_range_count = 0;
+    if (!t->has_snap) return;
     bw_aria_free(&t->last_snap);
     t->has_snap = 0;
 }
@@ -246,6 +401,35 @@ static void on_cdp_event(void *ud, const char *session_id,
     BwSession *s = (BwSession *)ud;
     if (!s || !method) return;
 
+    if (strcmp(method, "Target.attachedToTarget") == 0) {
+        const BwJson *ti = bw_json_get(params, "targetInfo");
+        const char *type = bw_json_str(bw_json_get(ti, "type"), "");
+        const char *tid = bw_json_str(bw_json_get(ti, "targetId"), "");
+        const char *csid = bw_json_str(bw_json_get(params, "sessionId"), "");
+        const char *turl = bw_json_str(bw_json_get(ti, "url"), "");
+        const char *ttitle = bw_json_str(bw_json_get(ti, "title"), "");
+        if (strcmp(type, "iframe") == 0 && tid[0] && csid[0] && session_id && session_id[0]) {
+            int parent_oi = -1;
+            BwTab *owner = session_find_tab_by_any_sid(s, session_id, &parent_oi);
+            if (owner) {
+                tab_upsert_oopif(s, owner, tid, csid, session_id, turl, ttitle);
+                tab_clear_snap(owner);
+            }
+        }
+        return;
+    }
+    if (strcmp(method, "Target.detachedFromTarget") == 0) {
+        const char *dsid = bw_json_str(bw_json_get(params, "sessionId"), "");
+        if (dsid[0]) {
+            int oi = -1;
+            BwTab *owner = session_find_tab_by_any_sid(s, dsid, &oi);
+            if (owner && oi >= 0) {
+                tab_remove_oopif_by_sid(s, owner, dsid);
+            }
+        }
+        return;
+    }
+
     if (strcmp(method, "Target.targetCreated") == 0 || strcmp(method, "Target.targetInfoChanged") == 0) {
         const BwJson *ti = bw_json_get(params, "targetInfo");
         const char *type = bw_json_str(bw_json_get(ti, "type"), "");
@@ -253,6 +437,17 @@ static void on_cdp_event(void *ud, const char *session_id,
         const char *bcid = bw_json_str(bw_json_get(ti, "browserContextId"), "");
         const char *turl = bw_json_str(bw_json_get(ti, "url"), "");
         const char *ttitle = bw_json_str(bw_json_get(ti, "title"), "");
+        if (strcmp(type, "iframe") == 0 && tid[0]) {
+            for (size_t i = 0; i < s->tab_count; i++) {
+                int oi = tab_find_oopif_by_tid(s->tabs[i], tid);
+                if (oi >= 0) {
+                    if (turl[0]) snprintf(s->tabs[i]->oopifs[oi].url, sizeof(s->tabs[i]->oopifs[oi].url), "%s", turl);
+                    if (ttitle[0]) snprintf(s->tabs[i]->oopifs[oi].title, sizeof(s->tabs[i]->oopifs[oi].title), "%s", ttitle);
+                    break;
+                }
+            }
+            return;
+        }
         if (strcmp(type, "page") == 0 && tid[0] && !session_is_target_closed(s, tid)) {
             if (!s->has_browser_ctx || strcmp(bcid, s->browser_ctx_id) == 0) {
                 BwTab *tab = (strcmp(method, "Target.targetCreated") == 0)
@@ -269,15 +464,79 @@ static void on_cdp_event(void *ud, const char *session_id,
     if (strcmp(method, "Target.targetDestroyed") == 0) {
         const char *tid = bw_json_str(bw_json_get(params, "targetId"), "");
         if (tid[0]) {
-            session_mark_target_closed(s, tid);
-            session_remove_tab(s, tid);
+            int was_oopif = 0;
+            for (size_t i = 0; i < s->tab_count; i++) {
+                int oi = tab_find_oopif_by_tid(s->tabs[i], tid);
+                if (oi >= 0) {
+                    char osid[128];
+                    snprintf(osid, sizeof(osid), "%s", s->tabs[i]->oopifs[oi].session_id);
+                    tab_remove_oopif_by_sid(s, s->tabs[i], osid);
+                    was_oopif = 1;
+                    break;
+                }
+            }
+            if (!was_oopif && session_find_tab_by_target(s, tid) != NULL) {
+                session_mark_target_closed(s, tid);
+                session_remove_tab(s, tid);
+            }
         }
         return;
     }
 
     if (!session_id || !session_id[0]) return;
-    BwTab *t = session_find_tab_by_sid(s, session_id);
+    int oopif_idx = -1;
+    BwTab *t = session_find_tab_by_any_sid(s, session_id, &oopif_idx);
     if (!t) return;
+
+    if (oopif_idx >= 0) {
+        BwOopif *oo = &t->oopifs[oopif_idx];
+        if (strcmp(method, "Runtime.executionContextCreated") == 0) {
+            const BwJson *ctx = bw_json_get(params, "context");
+            const BwJson *aux = bw_json_get(ctx, "auxData");
+            const char *cname = bw_json_str(bw_json_get(ctx, "name"), "");
+            const char *fid = bw_json_str(bw_json_get(aux, "frameId"), "");
+            int is_def = bw_json_bool(bw_json_get(aux, "isDefault"), 1);
+            int64_t cid = bw_json_i64(bw_json_get(ctx, "id"), 0);
+            if (cid > 0 && (!fid[0] || strcmp(fid, oo->target_id) == 0)) {
+                if (is_def) oo->main_context_id = cid;
+                else if (strcmp(cname, "__bw_rt") == 0) oo->rt_context_id = cid;
+            }
+            return;
+        }
+        if (strcmp(method, "Runtime.executionContextDestroyed") == 0) {
+            int64_t cid = bw_json_i64(bw_json_get(params, "executionContextId"), 0);
+            if (cid > 0 && cid == oo->rt_context_id) oo->rt_context_id = 0;
+            if (cid > 0 && cid == oo->main_context_id) oo->main_context_id = 0;
+            return;
+        }
+        if (strcmp(method, "Runtime.executionContextsCleared") == 0) {
+            oo->rt_context_id = 0;
+            oo->main_context_id = 0;
+            return;
+        }
+        if (strcmp(method, "Page.frameNavigated") == 0) {
+            const BwJson *fr = bw_json_get(params, "frame");
+            const char *fid = bw_json_str(bw_json_get(fr, "id"), "");
+            // In Chromium OOPIFs, parentId is always non-empty; match by frame.id == oo->target_id!
+            if (fid[0] && strcmp(fid, oo->target_id) == 0) {
+                const char *u = bw_json_str(bw_json_get(fr, "url"), "");
+                const char *frag = bw_json_str(bw_json_get(fr, "urlFragment"), "");
+                const char *fn = bw_json_str(bw_json_get(fr, "name"), "");
+                if (u[0]) snprintf(oo->url, sizeof(oo->url), "%s%s", u, frag);
+                if (fn[0]) snprintf(oo->name, sizeof(oo->name), "%s", fn);
+                oo->rt_context_id = 0;
+                oo->main_context_id = 0;
+                tab_clear_snap(t);
+            }
+            return;
+        }
+        // Fall through for JS dialogs & console errors so OOPIF dialogs auto-dismiss and logs are captured!
+        if (strcmp(method, "Page.javascriptDialogOpening") != 0 &&
+            strcmp(method, "Runtime.consoleAPICalled") != 0 &&
+            strcmp(method, "Runtime.exceptionThrown") != 0) {
+            return;
+        }
+    }
 
     if (strcmp(method, "Page.javascriptDialogOpening") == 0) {
         // Match Playwright: accept `beforeunload` ("Leave page"), dismiss alert/confirm/prompt.
@@ -301,6 +560,7 @@ static void on_cdp_event(void *ud, const char *session_id,
             const char *ntype = bw_json_str(bw_json_get(params, "type"), "");
             if (fid[0]) snprintf(t->frame_id, sizeof(t->frame_id), "%s", fid);
             snprintf(t->url, sizeof(t->url), "%s%s", u, frag);
+            t->frame_ctx_count = 0;
             tab_clear_snap(t);
 
             if (s->nav_waiting && strcmp(t->frame_id, s->nav_frame_id) == 0) {
@@ -314,6 +574,9 @@ static void on_cdp_event(void *ud, const char *session_id,
                     }
                 }
             }
+        } else {
+            // In-process subframe navigated: invalidate snapshot refs cleanly
+            tab_clear_snap(t);
         }
         return;
     }
@@ -339,9 +602,16 @@ static void on_cdp_event(void *ud, const char *session_id,
         const char *fid = bw_json_str(bw_json_get(aux, "frameId"), "");
         int is_def = bw_json_bool(bw_json_get(aux, "isDefault"), 1);
         int64_t cid = bw_json_i64(bw_json_get(ctx, "id"), 0);
-        if (!is_def && cid > 0 && strcmp(cname, "__bw_rt") == 0 &&
-            t->frame_id[0] && (!fid[0] || strcmp(fid, t->frame_id) == 0)) {
-            t->rt_context_id = cid;
+        if (cid > 0) {
+            int is_main = (!fid[0] || (t->frame_id[0] && strcmp(fid, t->frame_id) == 0));
+            if (is_main) {
+                if (is_def) t->main_context_id = cid;
+                else if (strcmp(cname, "__bw_rt") == 0) t->rt_context_id = cid;
+            }
+            if (fid[0]) {
+                if (is_def) tab_set_frame_ctx(t, fid, 1, cid);
+                else if (strcmp(cname, "__bw_rt") == 0) tab_set_frame_ctx(t, fid, 0, cid);
+            }
         }
         return;
     }
@@ -349,11 +619,24 @@ static void on_cdp_event(void *ud, const char *session_id,
     if (strcmp(method, "Runtime.executionContextDestroyed") == 0) {
         int64_t cid = bw_json_i64(bw_json_get(params, "executionContextId"), 0);
         if (cid > 0 && cid == t->rt_context_id) t->rt_context_id = 0;
+        if (cid > 0 && cid == t->main_context_id) t->main_context_id = 0;
+        for (size_t i = 0; i < t->frame_ctx_count; ) {
+            if (t->frame_ctxs[i].rt_context_id == cid) t->frame_ctxs[i].rt_context_id = 0;
+            if (t->frame_ctxs[i].main_context_id == cid) t->frame_ctxs[i].main_context_id = 0;
+            if (t->frame_ctxs[i].rt_context_id == 0 && t->frame_ctxs[i].main_context_id == 0) {
+                t->frame_ctxs[i] = t->frame_ctxs[t->frame_ctx_count - 1];
+                t->frame_ctx_count--;
+            } else {
+                i++;
+            }
+        }
         return;
     }
 
     if (strcmp(method, "Runtime.executionContextsCleared") == 0) {
         t->rt_context_id = 0;
+        t->main_context_id = 0;
+        t->frame_ctx_count = 0;
         return;
     }
 
@@ -510,11 +793,11 @@ static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_na
     }
 
     // Batch ALL setup commands into ONE single send()/write() syscall and wait for them
-    // to finish BEFORE Page.navigate so Network.enable + Runtime.enable + __bw_rt are
-    // guaranteed active from byte 0 even on sub-millisecond localhost responses!
+    // to finish BEFORE Page.navigate so Network.enable + Runtime.enable + __bw_rt +
+    // Target.setAutoAttach (for cross-origin OOPIFs!) are guaranteed active from byte 0!
     int enable_net = !s->cdp.is_blood;
     bw_cdp_batch_begin(&s->cdp);
-    int64_t ids[6] = {0, 0, 0, 0, 0, 0};
+    int64_t ids[7] = {0, 0, 0, 0, 0, 0, 0};
     int n_ids = 0;
     int64_t prev_id = 0;
     prev_id = bw_cdp_send_async(&s->cdp, t->session_id, "Page.enable", "{}", err, err_cap);
@@ -525,6 +808,9 @@ static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_na
     ids[n_ids++] = prev_id;
     if (enable_net) {
         prev_id = prev_id ? bw_cdp_send_async(&s->cdp, t->session_id, "Network.enable", "{\"maxTotalBufferSize\":0,\"maxResourceBufferSize\":0}", err, err_cap) : 0;
+        ids[n_ids++] = prev_id;
+        prev_id = prev_id ? bw_cdp_send_async(&s->cdp, t->session_id, "Target.setAutoAttach",
+                                              "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}", err, err_cap) : 0;
         ids[n_ids++] = prev_id;
     }
     prev_id = prev_id ? bw_cdp_send_async(&s->cdp, t->session_id, "Page.addScriptToEvaluateOnNewDocument", sp.data, err, err_cap) : 0;
@@ -878,8 +1164,8 @@ static int utf8_codepoint_count(const char *s) {
 }
 
 // Queues keyDown + keyUp for a chord (returns 1 on success and writes 2 CDP ids)
-static int queue_key_chord(BwSession *s, BwTab *t, const char *chord,
-                           int64_t out_ids[2], char *err, size_t err_cap) {
+static int queue_key_chord_sid(BwSession *s, const char *cdp_sid, const char *chord,
+                               int64_t out_ids[2], char *err, size_t err_cap) {
     if (!chord || !chord[0]) { snprintf(err, err_cap, "Unknown key: "); return 0; }
     int mask = 0;
     char key_buf[64] = {0};
@@ -1040,8 +1326,8 @@ static int queue_key_chord(BwSession *s, BwTab *t, const char *chord,
 
     bw_buf_puts(&pup, ",\"type\":\"keyUp\"}");
 
-    out_ids[0] = bw_cdp_send_async(&s->cdp, t->session_id, "Input.dispatchKeyEvent", pdown.data, err, err_cap);
-    out_ids[1] = out_ids[0] ? bw_cdp_send_async(&s->cdp, t->session_id, "Input.dispatchKeyEvent", pup.data, err, err_cap) : 0;
+    out_ids[0] = bw_cdp_send_async(&s->cdp, cdp_sid, "Input.dispatchKeyEvent", pdown.data, err, err_cap);
+    out_ids[1] = out_ids[0] ? bw_cdp_send_async(&s->cdp, cdp_sid, "Input.dispatchKeyEvent", pup.data, err, err_cap) : 0;
     bw_buf_free(&pdown);
     bw_buf_free(&pup);
     if (out_ids[0] > 0 && out_ids[1] <= 0) {
@@ -1052,11 +1338,12 @@ static int queue_key_chord(BwSession *s, BwTab *t, const char *chord,
     return (out_ids[0] > 0 && out_ids[1] > 0);
 }
 
-static int tab_press_chord(BwSession *s, BwTab *t, const char *chord, int timeout_ms, char *err, size_t err_cap) {
+static int tab_press_chord_sid(BwSession *s, BwTab *t, const char *cdp_sid, const char *chord, int timeout_ms, char *err, size_t err_cap) {
     if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) return 0;
+    const char *sid = (cdp_sid && cdp_sid[0]) ? cdp_sid : t->session_id;
     int64_t ids[2] = {0, 0};
     bw_cdp_batch_begin(&s->cdp);
-    if (!queue_key_chord(s, t, chord, ids, err, err_cap)) {
+    if (!queue_key_chord_sid(s, sid, chord, ids, err, err_cap)) {
         bw_cdp_batch_abort(&s->cdp);
         return 0;
     }
@@ -1076,7 +1363,8 @@ static int tab_press_chord(BwSession *s, BwTab *t, const char *chord, int timeou
 }
 
 // Pipelined pressSequentially: batches up to 128 chars (256 CDP msgs) into ONE single send()/write() syscall!
-static int tab_type_text_pipelined(BwSession *s, BwTab *t, const char *text, int timeout_ms, char *err, size_t err_cap) {
+static int tab_type_text_pipelined_sid(BwSession *s, BwTab *t, const char *cdp_sid, const char *text, int timeout_ms, char *err, size_t err_cap) {
+    const char *sid = (cdp_sid && cdp_sid[0]) ? cdp_sid : t->session_id;
     const unsigned char *p = (const unsigned char *)text;
     double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
     while (*p) {
@@ -1086,7 +1374,7 @@ static int tab_type_text_pipelined(BwSession *s, BwTab *t, const char *text, int
         while (*p && n_ids < 254) {
             if (*p == '\t') {
                 // Match Playwright pressSequentially('\t'): insert literal tab char without moving focus!
-                int64_t tid = bw_cdp_send_async(&s->cdp, t->session_id, "Input.insertText",
+                int64_t tid = bw_cdp_send_async(&s->cdp, sid, "Input.insertText",
                                                 "{\"text\":\"\\t\"}", err, err_cap);
                 if (tid <= 0) {
                     bw_cdp_batch_abort(&s->cdp);
@@ -1111,7 +1399,7 @@ static int tab_type_text_pipelined(BwSession *s, BwTab *t, const char *text, int
                 p += actual;
             }
             int64_t pair[2];
-            if (!queue_key_chord(s, t, chord, pair, err, err_cap)) {
+            if (!queue_key_chord_sid(s, sid, chord, pair, err, err_cap)) {
                 bw_cdp_batch_abort(&s->cdp);
                 for (int k = 0; k < n_ids; k++) bw_cdp_forget_id(&s->cdp, ids[k]);
                 return 0;
@@ -1136,26 +1424,646 @@ static int tab_type_text_pipelined(BwSession *s, BwTab *t, const char *text, int
 }
 
 // ============================================================================
-// Pre-Injected Isolated-World Runtime Helper (invisible to page scripts!)
+// Cross-Origin Iframe (OOPIF) & Same-Origin Subframe Resolution Engine
+// Zero extra RTTs on single-frame pages!
 // ============================================================================
 
-static int tab_ensure_rt_world(BwSession *s, BwTab *t, int timeout_ms, char *err, size_t err_cap) {
-    if (s->cdp.is_blood) return 1; // blood-browser fallback uses main world
-    if (t->rt_context_id > 0) return 1;
-    if (!t->frame_id[0]) {
-        snprintf(err, err_cap, "Tab has no active main frame");
+typedef struct {
+    int  index;
+    char id[128];
+    char parent_id[128];
+    char url[2048];
+    char name[256];
+    char security_origin[256];
+    int  is_main;
+    int  is_cross_origin;
+    int  is_oopif;
+} BwFrameInfo;
+
+typedef struct {
+    char session_id[128];
+    char frame_id[128];
+    int  is_oopif;
+    int  is_main;
+    int  is_cross_origin;
+} BwFrameTarget;
+
+static int frame_ensure_rt_world(BwSession *s, BwTab *t, const BwFrameTarget *ft, int timeout_ms, char *err, size_t err_cap);
+static int64_t frame_get_rt_cid(BwTab *t, const BwFrameTarget *ft);
+
+static BwJson *sid_eval_ctx(BwSession *s, const char *cdp_sid, const char *expr,
+                            int64_t context_id, int await_promise, int return_by_value,
+                            int timeout_ms, char *err, size_t err_cap) {
+    BwBuf p;
+    bw_buf_init(&p, strlen(expr) + 128);
+    bw_buf_puts(&p, "{\"expression\":");
+    bw_buf_put_json_cstr(&p, expr);
+    if (context_id > 0) {
+        bw_buf_puts(&p, ",\"contextId\":");
+        bw_buf_put_i64(&p, context_id);
+    }
+    bw_buf_puts(&p, await_promise ? ",\"awaitPromise\":true" : ",\"awaitPromise\":false");
+    if (return_by_value) bw_buf_puts(&p, ",\"returnByValue\":true");
+    bw_buf_putc(&p, '}');
+    BwJson *r = bw_cdp_call(&s->cdp, cdp_sid, "Runtime.evaluate", p.data, timeout_ms, err, err_cap);
+    bw_buf_free(&p);
+    if (!r) return NULL;
+    if (check_eval_exception(r, err, err_cap)) {
+        bw_json_free(r);
+        return NULL;
+    }
+    return r;
+}
+
+static int oopif_ensure_ready(BwSession *s, BwTab *t, int oopif_idx, int timeout_ms, char *err, size_t err_cap) {
+    if (oopif_idx < 0 || (size_t)oopif_idx >= t->oopif_count) {
+        snprintf(err, err_cap, "Frame no longer attached");
+        return 0;
+    }
+    if (t->oopifs[oopif_idx].attached_ready) return 1;
+    // Copy session_id locally because CDP calls can pump events that mutate t->oopifs!
+    char sid[128], tid[128];
+    snprintf(sid, sizeof(sid), "%s", t->oopifs[oopif_idx].session_id);
+    snprintf(tid, sizeof(tid), "%s", t->oopifs[oopif_idx].target_id);
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
+
+    BwBuf sp;
+    bw_buf_init(&sp, strlen(BW_RUNTIME_JS) + 96);
+    bw_buf_puts(&sp, "{\"source\":");
+    bw_buf_put_json_cstr(&sp, BW_RUNTIME_JS);
+    if (!s->cdp.is_blood) bw_buf_puts(&sp, ",\"worldName\":\"__bw_rt\"");
+    bw_buf_putc(&sp, '}');
+
+    bw_cdp_batch_begin(&s->cdp);
+    int64_t ids[5] = {0, 0, 0, 0, 0};
+    int n_ids = 0;
+    int64_t prev = 0;
+    prev = bw_cdp_send_async(&s->cdp, sid, "Page.enable", "{}", err, err_cap);
+    ids[n_ids++] = prev;
+    prev = prev ? bw_cdp_send_async(&s->cdp, sid, "Runtime.enable", "{}", err, err_cap) : 0;
+    ids[n_ids++] = prev;
+    prev = prev ? bw_cdp_send_async(&s->cdp, sid, "Target.setAutoAttach",
+                                    "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}", err, err_cap) : 0;
+    ids[n_ids++] = prev;
+    prev = prev ? bw_cdp_send_async(&s->cdp, sid, "Page.addScriptToEvaluateOnNewDocument", sp.data, err, err_cap) : 0;
+    ids[n_ids++] = prev;
+    prev = prev ? bw_cdp_send_async(&s->cdp, sid, "Page.getFrameTree", "{}", err, err_cap) : 0;
+    ids[n_ids++] = prev;
+    bw_buf_free(&sp);
+
+    int all_ok = 1;
+    for (int k = 0; k < n_ids; k++) if (ids[k] <= 0) all_ok = 0;
+    if (!all_ok) {
+        bw_cdp_batch_abort(&s->cdp);
+        for (int k = 0; k < n_ids; k++) if (ids[k] > 0) bw_cdp_forget_id(&s->cdp, ids[k]);
+        return 0;
+    }
+    if (!bw_cdp_batch_flush(&s->cdp, err, err_cap)) {
+        for (int k = 0; k < n_ids; k++) bw_cdp_forget_id(&s->cdp, ids[k]);
+        return 0;
+    }
+    BwJson *ft = NULL;
+    for (int k = 0; k < n_ids; k++) {
+        BwJson *rk = bw_cdp_wait_id(&s->cdp, ids[k], rem_timeout_ms(until, timeout_ms), err, err_cap);
+        if (!rk) {
+            for (int j = k + 1; j < n_ids; j++) bw_cdp_forget_id(&s->cdp, ids[j]);
+            if (ft) bw_json_free(ft);
+            return 0;
+        }
+        if (k == n_ids - 1) ft = rk;
+        else bw_json_free(rk);
+    }
+    // Re-lookup OOPIF by target_id in case t->oopifs reallocated during wait
+    int idx = tab_find_oopif_by_tid(t, tid);
+    if (idx < 0) {
+        if (ft) bw_json_free(ft);
+        snprintf(err, err_cap, "Frame detached while initializing");
+        return 0;
+    }
+    if (ft) {
+        const BwJson *fr = bw_json_get(bw_json_get(ft, "frameTree"), "frame");
+        const char *u = bw_json_str(bw_json_get(fr, "url"), "");
+        const char *fn = bw_json_str(bw_json_get(fr, "name"), "");
+        if (u[0]) snprintf(t->oopifs[idx].url, sizeof(t->oopifs[idx].url), "%s", u);
+        if (fn[0]) snprintf(t->oopifs[idx].name, sizeof(t->oopifs[idx].name), "%s", fn);
+        bw_json_free(ft);
+    }
+    t->oopifs[idx].attached_ready = 1;
+    return 1;
+}
+
+static int walk_frame_tree_json(const BwTab *t, const BwJson *node, int is_root, int depth,
+                                const char *main_origin,
+                                BwFrameInfo **list, size_t *count, size_t *cap) {
+    if (!node || node->type != BW_J_OBJ || depth > 32) return 1;
+    const BwJson *fr = bw_json_get(node, "frame");
+    char root_origin[256] = {0};
+    if (main_origin && main_origin[0]) snprintf(root_origin, sizeof(root_origin), "%s", main_origin);
+    if (fr && fr->type == BW_J_OBJ) {
+        const char *fid = bw_json_str(bw_json_get(fr, "id"), "");
+        const char *pid = bw_json_str(bw_json_get(fr, "parentId"), "");
+        const char *url = bw_json_str(bw_json_get(fr, "url"), "");
+        const char *frag = bw_json_str(bw_json_get(fr, "urlFragment"), "");
+        const char *name = bw_json_str(bw_json_get(fr, "name"), "");
+        const char *orig = bw_json_str(bw_json_get(fr, "securityOrigin"), "");
+        if (is_root && orig[0]) snprintf(root_origin, sizeof(root_origin), "%s", orig);
+        if (fid[0]) {
+            if (*count == *cap) {
+                size_t nc = *cap ? (*cap * 2) : 8;
+                BwFrameInfo *nl = (BwFrameInfo *)realloc(*list, nc * sizeof(BwFrameInfo));
+                if (!nl) return 0;
+                *list = nl;
+                *cap = nc;
+            }
+            BwFrameInfo *fi = &(*list)[*count];
+            memset(fi, 0, sizeof(*fi));
+            fi->index = (int)(*count);
+            snprintf(fi->id, sizeof(fi->id), "%s", fid);
+            if (pid[0]) snprintf(fi->parent_id, sizeof(fi->parent_id), "%s", pid);
+            snprintf(fi->url, sizeof(fi->url), "%s%s", url, frag);
+            snprintf(fi->name, sizeof(fi->name), "%s", name);
+            if (orig[0]) snprintf(fi->security_origin, sizeof(fi->security_origin), "%s", orig);
+            fi->is_main = is_root ? 1 : 0;
+            int oi = is_root ? -1 : tab_find_oopif_by_tid(t, fid);
+            fi->is_oopif = (oi >= 0) ? 1 : 0;
+            int is_data_url = (strncmp(url, "data:", 5) == 0);
+            int origin_diff = (!is_root && (is_data_url ||
+                               (orig[0] && root_origin[0] && strcmp(orig, root_origin) != 0)));
+            fi->is_cross_origin = (oi >= 0 || origin_diff) ? 1 : 0;
+            if (oi >= 0 && t->oopifs[oi].url[0] && (!url[0] || strcmp(url, "about:blank") == 0)) {
+                snprintf(fi->url, sizeof(fi->url), "%s", t->oopifs[oi].url);
+            }
+            if (oi >= 0 && !fi->name[0] && t->oopifs[oi].name[0]) {
+                snprintf(fi->name, sizeof(fi->name), "%s", t->oopifs[oi].name);
+            }
+            (*count)++;
+        }
+    }
+    const BwJson *kids = bw_json_get(node, "childFrames");
+    if (kids && kids->type == BW_J_ARR) {
+        for (size_t i = 0; i < kids->u.arr.len; i++) {
+            if (!walk_frame_tree_json(t, kids->u.arr.items[i], 0, depth + 1, root_origin, list, count, cap)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int collect_tab_frames(BwSession *s, BwTab *t, int timeout_ms,
+                              BwFrameInfo **out_list, size_t *out_count,
+                              char *err, size_t err_cap) {
+    *out_list = NULL;
+    *out_count = 0;
+    if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) return 0;
+    while (bw_cdp_poll(&s->cdp, 0) > 0) {}
+
+    // Initialize any uninitialized attached OOPIFs (up to 3 passes for nested OOPIFs)
+    // so url, HTML name, and nested OOPIFs are always populated even before first snapshot!
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
+    for (int pass = 0; pass < 3 && t->oopif_count > 0; pass++) {
+        size_t n_snap = t->oopif_count;
+        char (*tids)[128] = (char (*)[128])calloc(n_snap, 128);
+        if (!tids) break;
+        size_t todo = 0;
+        for (size_t k = 0; k < n_snap; k++) {
+            if (!t->oopifs[k].attached_ready) snprintf(tids[todo++], 128, "%s", t->oopifs[k].target_id);
+        }
+        int any_init = 0;
+        for (size_t k = 0; k < todo; k++) {
+            int oi = tab_find_oopif_by_tid(t, tids[k]);
+            if (oi >= 0 && !t->oopifs[oi].attached_ready) {
+                char oerr[256] = {0};
+                if (oopif_ensure_ready(s, t, oi, rem_timeout_ms(until, timeout_ms), oerr, sizeof(oerr))) {
+                    any_init = 1;
+                }
+            }
+        }
+        free(tids);
+        while (bw_cdp_poll(&s->cdp, 0) > 0) {}
+        if (!any_init) break;
+    }
+
+    BwJson *r = bw_cdp_call(&s->cdp, t->session_id, "Page.getFrameTree", "{}", rem_timeout_ms(until, timeout_ms), err, err_cap);
+    if (!r) return 0;
+    BwFrameInfo *list = NULL;
+    size_t count = 0, cap = 0;
+    int wok = walk_frame_tree_json(t, bw_json_get(r, "frameTree"), 1, 0, "", &list, &count, &cap);
+    bw_json_free(r);
+    if (!wok) { free(list); snprintf(err, err_cap, "Out of memory"); return 0; }
+
+    // Append any attached OOPIFs not present in top-level Page.getFrameTree (standard for Chromium OOPIFs!)
+    for (size_t k = 0; k < t->oopif_count; k++) {
+        int seen = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(list[i].id, t->oopifs[k].target_id) == 0) { seen = 1; break; }
+        }
+        if (!seen) {
+            if (count == cap) {
+                size_t nc = cap ? (cap * 2) : 8;
+                BwFrameInfo *nl = (BwFrameInfo *)realloc(list, nc * sizeof(BwFrameInfo));
+                if (!nl) { free(list); snprintf(err, err_cap, "Out of memory"); return 0; }
+                list = nl;
+                cap = nc;
+            }
+            BwFrameInfo *fi = &list[count];
+            memset(fi, 0, sizeof(*fi));
+            fi->index = (int)count;
+            snprintf(fi->id, sizeof(fi->id), "%s", t->oopifs[k].target_id);
+            snprintf(fi->url, sizeof(fi->url), "%s", t->oopifs[k].url);
+            snprintf(fi->name, sizeof(fi->name), "%s", t->oopifs[k].name);
+            fi->is_main = 0;
+            fi->is_cross_origin = 1;
+            fi->is_oopif = 1;
+            count++;
+        }
+    }
+    *out_list = list;
+    *out_count = count;
+    return 1;
+}
+
+static int resolve_iframe_selector_to_fid(BwSession *s, BwTab *t, const char *sel,
+                                          int timeout_ms, char *out_fid, size_t fid_cap) {
+    out_fid[0] = '\0';
+    BwFrameTarget mft;
+    memset(&mft, 0, sizeof(mft));
+    snprintf(mft.session_id, sizeof(mft.session_id), "%s", t->session_id);
+    snprintf(mft.frame_id, sizeof(mft.frame_id), "%s", t->frame_id);
+    mft.is_main = 1;
+    char dummy[128] = {0};
+    int64_t cid = 0;
+    if (!s->cdp.is_blood && frame_ensure_rt_world(s, t, &mft, timeout_ms, dummy, sizeof(dummy))) {
+        cid = frame_get_rt_cid(t, &mft);
+    }
+    BwBuf expr;
+    bw_buf_init(&expr, strlen(sel) + 64);
+    bw_buf_puts(&expr, "document.querySelector(");
+    bw_buf_put_json_cstr(&expr, sel);
+    bw_buf_putc(&expr, ')');
+    BwJson *r = sid_eval_ctx(s, t->session_id, expr.data, cid, 0, 0, timeout_ms, dummy, sizeof(dummy));
+    bw_buf_free(&expr);
+    if (!r) return 0;
+    const char *oid = bw_json_str(bw_json_get(bw_json_get(r, "result"), "objectId"), NULL);
+    if (!oid || !oid[0]) { bw_json_free(r); return 0; }
+    char oid_copy[256];
+    snprintf(oid_copy, sizeof(oid_copy), "%s", oid);
+    bw_json_free(r);
+
+    BwBuf dp;
+    bw_buf_init(&dp, 300);
+    bw_buf_puts(&dp, "{\"objectId\":");
+    bw_buf_put_json_cstr(&dp, oid_copy);
+    bw_buf_putc(&dp, '}');
+    BwJson *dr = bw_cdp_call(&s->cdp, t->session_id, "DOM.describeNode", dp.data, timeout_ms, dummy, sizeof(dummy));
+    bw_buf_free(&dp);
+    // Fire-and-forget release
+    BwBuf rel;
+    bw_buf_init(&rel, 300);
+    bw_buf_puts(&rel, "{\"objectId\":");
+    bw_buf_put_json_cstr(&rel, oid_copy);
+    bw_buf_putc(&rel, '}');
+    int64_t rid = bw_cdp_send_async(&s->cdp, t->session_id, "Runtime.releaseObject", rel.data, dummy, sizeof(dummy));
+    if (rid > 0) bw_cdp_forget_id(&s->cdp, rid);
+    bw_buf_free(&rel);
+
+    if (!dr) return 0;
+    const char *fid = bw_json_str(bw_json_get(bw_json_get(dr, "node"), "frameId"), NULL);
+    if (fid && fid[0]) snprintf(out_fid, fid_cap, "%s", fid);
+    bw_json_free(dr);
+    return out_fid[0] != '\0';
+}
+
+static int resolve_frame_target(BwSession *s, BwTab *t, const char *frame_spec, int ref_num,
+                                BwFrameTarget *out, int timeout_ms, char *err, size_t err_cap) {
+    memset(out, 0, sizeof(*out));
+    if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) return 0;
+
+    // Fast path 1: no explicit frame_spec
+    if (!frame_spec || !frame_spec[0]) {
+        if (ref_num > 0 && t->ref_range_count > 0) {
+            for (size_t i = 0; i < t->ref_range_count; i++) {
+                if (ref_num >= t->ref_ranges[i].start_ref && ref_num <= t->ref_ranges[i].end_ref) {
+                    int is_oopif = t->ref_ranges[i].is_oopif;
+                    int is_xo = t->ref_ranges[i].is_cross_origin;
+                    char fid[128];
+                    snprintf(fid, sizeof(fid), "%s", t->ref_ranges[i].frame_id);
+                    if (is_oopif) {
+                        int oi = tab_find_oopif_by_tid(t, fid);
+                        if (oi < 0) { snprintf(err, err_cap, "Cross-origin frame detached"); return 0; }
+                        if (!oopif_ensure_ready(s, t, oi, timeout_ms, err, err_cap)) return 0;
+                        // Re-lookup live index by stable frame_id after CDP event pumping!
+                        oi = tab_find_oopif_by_tid(t, fid);
+                        if (oi < 0) { snprintf(err, err_cap, "Cross-origin frame detached"); return 0; }
+                        snprintf(out->session_id, sizeof(out->session_id), "%s", t->oopifs[oi].session_id);
+                        snprintf(out->frame_id, sizeof(out->frame_id), "%s", t->oopifs[oi].target_id);
+                        out->is_oopif = 1;
+                        out->is_main = 0;
+                        out->is_cross_origin = 1;
+                        return 1;
+                    }
+                    if (fid[0]) {
+                        snprintf(out->session_id, sizeof(out->session_id), "%s", t->session_id);
+                        snprintf(out->frame_id, sizeof(out->frame_id), "%s", fid);
+                        out->is_oopif = 0;
+                        out->is_main = (strcmp(fid, t->frame_id) == 0);
+                        out->is_cross_origin = is_xo;
+                        return 1;
+                    }
+                }
+            }
+        }
+        snprintf(out->session_id, sizeof(out->session_id), "%s", t->session_id);
+        snprintf(out->frame_id, sizeof(out->frame_id), "%s", t->frame_id);
+        out->is_oopif = 0;
+        out->is_main = 1;
+        out->is_cross_origin = 0;
+        return 1;
+    }
+
+    // Fast path 2: explicit "main" or "0"
+    if (strcmp(frame_spec, "main") == 0 || strcmp(frame_spec, "0") == 0) {
+        snprintf(out->session_id, sizeof(out->session_id), "%s", t->session_id);
+        snprintf(out->frame_id, sizeof(out->frame_id), "%s", t->frame_id);
+        out->is_oopif = 0;
+        out->is_main = 1;
+        out->is_cross_origin = 0;
+        return 1;
+    }
+
+    BwFrameInfo *frames = NULL;
+    size_t fcount = 0;
+    if (!collect_tab_frames(s, t, timeout_ms, &frames, &fcount, err, err_cap)) return 0;
+
+    int match = -1;
+    // 1. Numeric index
+    int all_dig = 1;
+    for (const char *p = frame_spec; *p; p++) if (!isdigit((unsigned char)*p)) { all_dig = 0; break; }
+    if (all_dig) {
+        long idx = strtol(frame_spec, NULL, 10);
+        if (idx >= 0 && (size_t)idx < fcount) match = (int)idx;
+    }
+    // 2. Exact frame id or frame name
+    if (match < 0) {
+        for (size_t i = 0; i < fcount; i++) {
+            if (strcmp(frames[i].id, frame_spec) == 0 ||
+                (frames[i].name[0] && strcmp(frames[i].name, frame_spec) == 0)) {
+                match = (int)i;
+                break;
+            }
+        }
+    }
+    // 3. Case-insensitive substring on name or URL (prefer non-main frames first)
+    if (match < 0) {
+        for (size_t i = 1; i < fcount; i++) {
+            if (str_contains_ci_local(frames[i].name, frame_spec) ||
+                str_contains_ci_local(frames[i].url, frame_spec)) {
+                match = (int)i;
+                break;
+            }
+        }
+    }
+    // 4. CSS selector matching an <iframe> element in the main document
+    if (match < 0) {
+        char sel_fid[128] = {0};
+        if (resolve_iframe_selector_to_fid(s, t, frame_spec, timeout_ms, sel_fid, sizeof(sel_fid))) {
+            for (size_t i = 0; i < fcount; i++) {
+                if (strcmp(frames[i].id, sel_fid) == 0) { match = (int)i; break; }
+            }
+        }
+    }
+
+    if (match < 0) {
+        free(frames);
+        snprintf(err, err_cap, "No frame matched %s (run `frames` to list available frames)", frame_spec);
+        return 0;
+    }
+
+    BwFrameInfo chosen = frames[match];
+    free(frames);
+
+    if (chosen.is_oopif) {
+        int oi = tab_find_oopif_by_tid(t, chosen.id);
+        if (oi < 0) { snprintf(err, err_cap, "Cross-origin frame detached"); return 0; }
+        if (!oopif_ensure_ready(s, t, oi, timeout_ms, err, err_cap)) return 0;
+        oi = tab_find_oopif_by_tid(t, chosen.id);
+        if (oi < 0) { snprintf(err, err_cap, "Cross-origin frame detached"); return 0; }
+        snprintf(out->session_id, sizeof(out->session_id), "%s", t->oopifs[oi].session_id);
+        snprintf(out->frame_id, sizeof(out->frame_id), "%s", t->oopifs[oi].target_id);
+        out->is_oopif = 1;
+        out->is_main = 0;
+        out->is_cross_origin = 1;
+        return 1;
+    }
+
+    snprintf(out->session_id, sizeof(out->session_id), "%s", t->session_id);
+    snprintf(out->frame_id, sizeof(out->frame_id), "%s", chosen.id);
+    out->is_oopif = 0;
+    out->is_main = chosen.is_main;
+    out->is_cross_origin = chosen.is_cross_origin;
+    return 1;
+}
+
+static int owner_node_is_visible(BwSession *s, const char *sid, int64_t bnid, int timeout_ms) {
+    char rp[96], dummy[128] = {0};
+    snprintf(rp, sizeof(rp), "{\"backendNodeId\":%lld}", (long long)bnid);
+    BwJson *rn = bw_cdp_call(&s->cdp, sid, "DOM.resolveNode", rp, timeout_ms, dummy, sizeof(dummy));
+    if (!rn) return 1;
+    const char *oid = bw_json_str(bw_json_get(bw_json_get(rn, "object"), "objectId"), "");
+    if (!oid[0]) { bw_json_free(rn); return 1; }
+    BwBuf cp;
+    bw_buf_init(&cp, 256);
+    bw_buf_puts(&cp, "{\"objectId\":");
+    bw_buf_put_json_cstr(&cp, oid);
+    bw_buf_puts(&cp, ",\"functionDeclaration\":\"function(){const s=getComputedStyle(this);return s.visibility!=='hidden'&&s.visibility!=='collapse'&&s.display!=='none';}\",\"returnByValue\":true}");
+    BwJson *cr = bw_cdp_call(&s->cdp, sid, "Runtime.callFunctionOn", cp.data, timeout_ms, dummy, sizeof(dummy));
+    bw_buf_free(&cp);
+    int vis = 1;
+    if (cr) {
+        vis = bw_json_bool(bw_json_get(bw_json_get(cr, "result"), "value"), 1);
+        bw_json_free(cr);
+    }
+    BwBuf rel;
+    bw_buf_init(&rel, 128);
+    bw_buf_puts(&rel, "{\"objectId\":");
+    bw_buf_put_json_cstr(&rel, oid);
+    bw_buf_putc(&rel, '}');
+    BwJson *rr = bw_cdp_call(&s->cdp, sid, "Runtime.releaseObject", rel.data, 1000, dummy, sizeof(dummy));
+    if (rr) bw_json_free(rr);
+    bw_buf_free(&rel);
+    bw_json_free(rn);
+    return vis;
+}
+
+// Translates coordinates inside ANY cross-origin iframe (out-of-process OOPIF OR in-process
+// cross-origin / sandboxed iframe) into top-level viewport CSS px via DOM.getFrameOwner +
+// DOM.scrollIntoViewIfNeeded + DOM.getBoxModel, and returns the top-level iframe's backendNodeId.
+static int frame_offset_to_top(BwSession *s, BwTab *t, const BwFrameTarget *ft,
+                               int scroll_into_view, int timeout_ms,
+                               double *out_ox, double *out_oy, int64_t *out_top_bnid,
+                               char *err, size_t err_cap) {
+    *out_ox = 0.0;
+    *out_oy = 0.0;
+    if (out_top_bnid) *out_top_bnid = 0;
+    if (ft->is_main) return 1;
+    if (ft->is_oopif) {
+        char cur_tid[128];
+        snprintf(cur_tid, sizeof(cur_tid), "%s", ft->frame_id);
+        int reached_top = 0;
+        for (int depth = 0; depth < 16; depth++) {
+            int oi = tab_find_oopif_by_tid(t, cur_tid);
+            if (oi < 0) { snprintf(err, err_cap, "Cross-origin frame detached"); return 0; }
+            char parent_sid[128];
+            snprintf(parent_sid, sizeof(parent_sid), "%s", t->oopifs[oi].parent_session_id);
+            if (!parent_sid[0]) snprintf(parent_sid, sizeof(parent_sid), "%s", t->session_id);
+
+            BwBuf fp;
+            bw_buf_init(&fp, 192);
+            bw_buf_puts(&fp, "{\"frameId\":");
+            bw_buf_put_json_cstr(&fp, cur_tid);
+            bw_buf_putc(&fp, '}');
+            BwJson *fo = bw_cdp_call(&s->cdp, parent_sid, "DOM.getFrameOwner", fp.data, timeout_ms, err, err_cap);
+            bw_buf_free(&fp);
+            if (!fo) return 0;
+            int64_t bnid = bw_json_i64(bw_json_get(fo, "backendNodeId"), 0);
+            bw_json_free(fo);
+            if (bnid <= 0) { snprintf(err, err_cap, "Could not locate cross-origin iframe owner element"); return 0; }
+
+            char bp[96];
+            snprintf(bp, sizeof(bp), "{\"backendNodeId\":%lld}", (long long)bnid);
+            if (scroll_into_view) {
+                char dummy[128] = {0};
+                BwJson *sr = bw_cdp_call(&s->cdp, parent_sid, "DOM.scrollIntoViewIfNeeded", bp, timeout_ms, dummy, sizeof(dummy));
+                if (sr) bw_json_free(sr);
+            } else if (!owner_node_is_visible(s, parent_sid, bnid, timeout_ms)) {
+                snprintf(err, err_cap, "Cross-origin iframe is hidden");
+                return 0;
+            }
+
+            BwJson *bm = bw_cdp_call(&s->cdp, parent_sid, "DOM.getBoxModel", bp, timeout_ms, err, err_cap);
+            if (!bm) return 0;
+            const BwJson *model = bw_json_get(bm, "model");
+            const BwJson *content = bw_json_get(model, "content");
+            int64_t mw = bw_json_i64(bw_json_get(model, "width"), 0);
+            int64_t mh = bw_json_i64(bw_json_get(model, "height"), 0);
+            if (!content || content->type != BW_J_ARR || content->u.arr.len < 2 || mw <= 0 || mh <= 0) {
+                bw_json_free(bm);
+                snprintf(err, err_cap, "Cross-origin iframe has no visible box model");
+                return 0;
+            }
+            *out_ox += bw_json_f64(content->u.arr.items[0], 0.0);
+            *out_oy += bw_json_f64(content->u.arr.items[1], 0.0);
+            bw_json_free(bm);
+
+            if (strcmp(parent_sid, t->session_id) == 0) {
+                if (out_top_bnid) *out_top_bnid = bnid;
+                reached_top = 1;
+                break;
+            }
+            int parent_oi = -1;
+            for (size_t k = 0; k < t->oopif_count; k++) {
+                if (strcmp(t->oopifs[k].session_id, parent_sid) == 0) { parent_oi = (int)k; break; }
+            }
+            if (parent_oi < 0) {
+                snprintf(err, err_cap, "Parent cross-origin frame detached");
+                return 0;
+            }
+            snprintf(cur_tid, sizeof(cur_tid), "%s", t->oopifs[parent_oi].target_id);
+        }
+        if (!reached_top) {
+            snprintf(err, err_cap, "Cross-origin iframe nesting exceeded maximum depth");
+            return 0;
+        }
+        return 1;
+    }
+
+    // In-process cross-origin iframe (shared CDP session): DOM.getBoxModel on t->session_id
+    // ALREADY returns top-level viewport CSS coordinates even for deeply nested subframes!
+    BwBuf fp;
+    bw_buf_init(&fp, 192);
+    bw_buf_puts(&fp, "{\"frameId\":");
+    bw_buf_put_json_cstr(&fp, ft->frame_id);
+    bw_buf_putc(&fp, '}');
+    BwJson *fo = bw_cdp_call(&s->cdp, t->session_id, "DOM.getFrameOwner", fp.data, timeout_ms, err, err_cap);
+    bw_buf_free(&fp);
+    if (!fo) return 0;
+    int64_t bnid = bw_json_i64(bw_json_get(fo, "backendNodeId"), 0);
+    bw_json_free(fo);
+    if (bnid <= 0) { snprintf(err, err_cap, "Could not locate cross-origin iframe owner element"); return 0; }
+
+    char bp[96];
+    snprintf(bp, sizeof(bp), "{\"backendNodeId\":%lld}", (long long)bnid);
+    if (scroll_into_view) {
+        char dummy[128] = {0};
+        BwJson *sr = bw_cdp_call(&s->cdp, t->session_id, "DOM.scrollIntoViewIfNeeded", bp, timeout_ms, dummy, sizeof(dummy));
+        if (sr) bw_json_free(sr);
+    } else if (!owner_node_is_visible(s, t->session_id, bnid, timeout_ms)) {
+        snprintf(err, err_cap, "Cross-origin iframe is hidden");
+        return 0;
+    }
+
+    BwJson *bm = bw_cdp_call(&s->cdp, t->session_id, "DOM.getBoxModel", bp, timeout_ms, err, err_cap);
+    if (!bm) return 0;
+    const BwJson *model = bw_json_get(bm, "model");
+    const BwJson *content = bw_json_get(model, "content");
+    int64_t mw = bw_json_i64(bw_json_get(model, "width"), 0);
+    int64_t mh = bw_json_i64(bw_json_get(model, "height"), 0);
+    if (!content || content->type != BW_J_ARR || content->u.arr.len < 2 || mw <= 0 || mh <= 0) {
+        bw_json_free(bm);
+        snprintf(err, err_cap, "Cross-origin iframe has no visible box model");
+        return 0;
+    }
+    *out_ox = bw_json_f64(content->u.arr.items[0], 0.0);
+    *out_oy = bw_json_f64(content->u.arr.items[1], 0.0);
+    bw_json_free(bm);
+    if (out_top_bnid) *out_top_bnid = bnid;
+    return 1;
+}
+
+// ============================================================================
+// Pre-Injected Isolated-World Runtime Helper (works in main, same-origin & OOPIF!)
+// ============================================================================
+
+static int64_t frame_get_rt_cid(BwTab *t, const BwFrameTarget *ft) {
+    if (ft->is_oopif) {
+        int oi = tab_find_oopif_by_tid(t, ft->frame_id);
+        return (oi >= 0) ? t->oopifs[oi].rt_context_id : 0;
+    }
+    if (ft->is_main) return t->rt_context_id;
+    BwFrameCtx *fc = tab_find_frame_ctx(t, ft->frame_id);
+    return fc ? fc->rt_context_id : 0;
+}
+
+static void frame_set_rt_cid(BwTab *t, const BwFrameTarget *ft, int64_t cid) {
+    if (ft->is_oopif) {
+        int oi = tab_find_oopif_by_tid(t, ft->frame_id);
+        if (oi >= 0) t->oopifs[oi].rt_context_id = cid;
+        return;
+    }
+    if (ft->is_main) { t->rt_context_id = cid; return; }
+    if (cid > 0) tab_set_frame_ctx(t, ft->frame_id, 0, cid);
+    else {
+        BwFrameCtx *fc = tab_find_frame_ctx(t, ft->frame_id);
+        if (fc) fc->rt_context_id = 0;
+    }
+}
+
+static int frame_ensure_rt_world(BwSession *s, BwTab *t, const BwFrameTarget *ft, int timeout_ms, char *err, size_t err_cap) {
+    if (s->cdp.is_blood) return 1;
+    if (frame_get_rt_cid(t, ft) > 0) return 1;
+    if (!ft->frame_id[0]) {
+        snprintf(err, err_cap, "Frame has no active frameId");
         return 0;
     }
     BwBuf wp;
     bw_buf_init(&wp, 256);
     bw_buf_puts(&wp, "{\"frameId\":");
-    bw_buf_put_json_cstr(&wp, t->frame_id);
+    bw_buf_put_json_cstr(&wp, ft->frame_id);
     bw_buf_puts(&wp, ",\"worldName\":\"__bw_rt\"}");
     char werr[256] = {0};
-    BwJson *wr = bw_cdp_call(&s->cdp, t->session_id, "Page.createIsolatedWorld", wp.data, timeout_ms, werr, sizeof(werr));
+    BwJson *wr = bw_cdp_call(&s->cdp, ft->session_id, "Page.createIsolatedWorld", wp.data, timeout_ms, werr, sizeof(werr));
     bw_buf_free(&wp);
     if (!wr) {
-        // Only fall back to main world if the target browser engine lacks Page.createIsolatedWorld
         if (!s->cdp.disconnected &&
             (strstr(werr, "wasn't found") || strstr(werr, "Method not found") || strstr(werr, "not implemented"))) {
             return 1;
@@ -1165,42 +2073,40 @@ static int tab_ensure_rt_world(BwSession *s, BwTab *t, int timeout_ms, char *err
     }
     int64_t cid = bw_json_i64(bw_json_get(wr, "executionContextId"), 0);
     bw_json_free(wr);
-    if (cid > 0) t->rt_context_id = cid;
+    if (cid > 0) frame_set_rt_cid(t, ft, cid);
     return 1;
 }
 
-static BwJson *tab_rt_eval_ensure(BwSession *s, BwTab *t, const char *call_expr,
-                                  int await_promise, int timeout_ms, char *err, size_t err_cap) {
+static BwJson *frame_rt_eval_ensure(BwSession *s, BwTab *t, const BwFrameTarget *ft, const char *call_expr,
+                                    int await_promise, int timeout_ms, char *err, size_t err_cap) {
     double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
     if (!tab_ensure_attached(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) return NULL;
-    if (!tab_ensure_rt_world(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) return NULL;
-    int64_t cid = s->cdp.is_blood ? 0 : t->rt_context_id;
-    BwJson *r = tab_eval_ctx(s, t, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
+    if (!frame_ensure_rt_world(s, t, ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) return NULL;
+    int64_t cid = s->cdp.is_blood ? 0 : frame_get_rt_cid(t, ft);
+    BwJson *r = sid_eval_ctx(s, ft->session_id, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
     if (!r && cid > 0 && strstr(err, "Cannot find context")) {
-        // Navigation raced with cached contextId: refresh isolated world once and retry!
-        t->rt_context_id = 0;
+        frame_set_rt_cid(t, ft, 0);
         err[0] = '\0';
-        if (!tab_ensure_rt_world(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) return NULL;
-        cid = t->rt_context_id;
-        r = tab_eval_ctx(s, t, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
+        if (!frame_ensure_rt_world(s, t, ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) return NULL;
+        cid = frame_get_rt_cid(t, ft);
+        r = sid_eval_ctx(s, ft->session_id, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
     }
     if (!r) return NULL;
     const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
     if (val && bw_json_bool(bw_json_get(val, "__needRt"), 0)) {
         bw_json_free(r);
-        // Pre-loaded external cdpUrl tab or about:blank before nav: inject BW_RUNTIME_JS into isolated world!
-        BwJson *inj = tab_eval_ctx(s, t, BW_RUNTIME_JS, cid, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
+        BwJson *inj = sid_eval_ctx(s, ft->session_id, BW_RUNTIME_JS, cid, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
         if (!inj) return NULL;
         bw_json_free(inj);
-        r = tab_eval_ctx(s, t, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
+        r = sid_eval_ctx(s, ft->session_id, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
     }
     return r;
 }
 
-static BwJson *tab_rt_wait(BwSession *s, BwTab *t, const char *target,
-                           const char *fn_name, const char *extra_arg_json,
-                           int await_promise, const char *state_label,
-                           int timeout_ms, char *err, size_t err_cap) {
+static BwJson *frame_rt_wait(BwSession *s, BwTab *t, const BwFrameTarget *ft, const char *target,
+                             const char *fn_name, const char *extra_arg_json,
+                             int await_promise, const char *state_label,
+                             int timeout_ms, char *err, size_t err_cap) {
     if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) return NULL;
     int ref_num = parse_ref_num(target);
     if (ref_num > 0) {
@@ -1230,13 +2136,13 @@ static BwJson *tab_rt_wait(BwSession *s, BwTab *t, const char *target,
     double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
     int wait_ms = 8;
     BwJson *result_val = NULL;
-    char last_reason[256] = {0};
+    char last_reason[512] = {0};
     for (;;) {
         if (s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud)) {
             snprintf(err, err_cap, "Operation cancelled");
             break;
         }
-        BwJson *r = tab_rt_eval_ensure(s, t, expr.data, await_promise, timeout_ms, err, err_cap);
+        BwJson *r = frame_rt_eval_ensure(s, t, ft, expr.data, await_promise, timeout_ms, err, err_cap);
         if (!r) break;
         const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
         if (val && bw_json_bool(bw_json_get(val, "ready"), 0)) {
@@ -1267,6 +2173,7 @@ void bw_engine_init(BwEngine *e, const char *profile_dir) {
     if (profile_dir && profile_dir[0]) {
         snprintf(e->profile_dir, sizeof(e->profile_dir), "%s", profile_dir);
     }
+    bw_load_user_config(&e->user_cfg);
 }
 
 static BwSession *engine_find(BwEngine *e, const char *name) {
@@ -1427,7 +2334,7 @@ static BwSession *warm_launch_one(BwWarmPool *pool) {
     s->cdp.cancel_ud = pool;
     if (!bw_cdp_launch(&s->cdp, s->opt_engine, NULL, NULL, 1, 1,
                        pool->profile_dir[0] ? pool->profile_dir : NULL,
-                       NULL, 20000, err, sizeof(err))) {
+                       NULL, NULL, 20000, err, sizeof(err))) {
         free(s);
         return NULL;
     }
@@ -1693,17 +2600,33 @@ void bw_warm_pool_destroy(BwWarmPool *pool) {
 }
 
 static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
+    const BwUserConfig *ucfg = &e->user_cfg;
+
     const char *sname = opt_session(params);
     const char *url = bw_json_str(bw_json_get(params, "url"), NULL);
     if (!url || !url[0]) { snprintf(err, err_cap, "Missing required argument: url"); return 0; }
     const char *engine = bw_json_str(bw_json_get(params, "engine"), NULL);
+    if ((!engine || !engine[0]) && ucfg->engine[0]) engine = ucfg->engine;
     const char *exec_p = bw_json_str(bw_json_get(params, "executablePath"), NULL);
     const char *cdp_u  = bw_json_str(bw_json_get(params, "cdpUrl"), NULL);
     const char *wait_u = bw_json_str(bw_json_get(params, "waitUntil"), "load");
+    const char *param_profile = bw_json_str(bw_json_get(params, "profile"), NULL);
+    int has_explicit_profile = (param_profile && param_profile[0]);
+    const char *profile = param_profile;
+    if (!profile || !profile[0]) {
+        if (e->default_profile[0]) profile = e->default_profile;
+        else {
+            const char *ep = getenv("BLOODWRIGHT_PROFILE");
+            if (ep && ep[0]) profile = ep;
+            else if (ucfg->profile[0]) profile = ucfg->profile;
+        }
+    }
     int has_headless   = bw_json_has(params, "headless");
-    int headless       = has_headless ? bw_json_bool(bw_json_get(params, "headless"), 1) : 1;
+    int headless       = has_headless ? bw_json_bool(bw_json_get(params, "headless"), 1)
+                                      : (ucfg->has_headed ? !ucfg->headed : 1);
     int low_mem        = bw_json_bool(bw_json_get(params, "lowMemory"), 1);
-    int timeout_ms     = opt_timeout(params, 30000);
+    int timeout_ms     = opt_timeout_eng(e, params);
+    const char *prof_eff = (profile && profile[0]) ? profile : "";
 
     BwSession *s = engine_find(e, sname);
     if (s && s->cdp.disconnected) {
@@ -1712,10 +2635,12 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     }
     if (s) {
         // Match session.js selectionOptions relaunch check!
+        // Only relaunch on profile if caller explicitly passed a different --profile!
         int changed = 0;
         if (engine && strcmp(engine, s->opt_engine) != 0) changed = 1;
         if (exec_p && strcmp(exec_p, s->opt_exec) != 0) changed = 1;
         if (cdp_u  && strcmp(cdp_u,  s->opt_cdp_url) != 0) changed = 1;
+        if (has_explicit_profile && strcmp(prof_eff, s->opt_profile) != 0) changed = 1;
         if (has_headless && headless != s->opt_headless) changed = 1;
         if (changed) {
             engine_retire(e, sname);
@@ -1723,7 +2648,7 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         }
     }
 
-    if (!s && e->warm_pool && !exec_p && !cdp_u && headless && low_mem) {
+    if (!s && e->warm_pool && !prof_eff[0] && !exec_p && !cdp_u && headless && low_mem) {
         s = bw_warm_pool_take(e->warm_pool, sname, e, engine, timeout_ms);
         if (s) {
             if (e->count == e->cap) {
@@ -1738,12 +2663,35 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     }
 
     if (!s) {
+        // Prevent two concurrent daemon sessions from colliding on Chrome's SingletonLock
+        // or deleting each other's DevToolsActivePort when sharing a persistent profile!
+        if (prof_eff[0] && (!cdp_u || !cdp_u[0])) {
+            char cand_dir[4096] = {0};
+            if (!bw_resolve_persistent_profile(prof_eff, cand_dir, sizeof(cand_dir), err, err_cap)) {
+                return 0;
+            }
+            for (size_t i = 0; i < e->count; i++) {
+                BwSession *os = e->sessions[i];
+                if (!os || strcmp(os->name, sname) == 0 || os->cdp.disconnected ||
+                    !os->cdp.owns_process || os->cdp.owns_profile || !os->cdp.profile_dir[0]) continue;
+#ifdef _WIN32
+                int same_prof = (_stricmp(os->cdp.profile_dir, cand_dir) == 0);
+#else
+                int same_prof = (strcmp(os->cdp.profile_dir, cand_dir) == 0);
+#endif
+                if (same_prof) {
+                    snprintf(err, err_cap, "Persistent profile is already in use by active session '%s'; close it before opening another session with the same profile", os->name);
+                    return 0;
+                }
+            }
+        }
         s = (BwSession *)calloc(1, sizeof(BwSession));
         if (!s) { snprintf(err, err_cap, "Out of memory"); return 0; }
         snprintf(s->name, sizeof(s->name), "%s", sname);
         snprintf(s->opt_engine, sizeof(s->opt_engine), "%s", engine ? engine : "auto");
         snprintf(s->opt_exec, sizeof(s->opt_exec), "%s", exec_p ? exec_p : "");
         snprintf(s->opt_cdp_url, sizeof(s->opt_cdp_url), "%s", cdp_u ? cdp_u : "");
+        snprintf(s->opt_profile, sizeof(s->opt_profile), "%s", prof_eff);
         s->opt_headless = headless;
         s->owner = e;
         s->cdp.cancel_cb = session_cdp_cancel_cb;
@@ -1751,6 +2699,7 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
 
         if (!bw_cdp_launch(&s->cdp, s->opt_engine, exec_p, cdp_u, headless, low_mem,
                            e->profile_dir[0] ? e->profile_dir : NULL,
+                           prof_eff[0] ? prof_eff : NULL,
                            NULL, timeout_ms, err, err_cap)) {
             free(s);
             return 0;
@@ -1758,36 +2707,47 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         s->cdp.on_event = on_cdp_event;
         s->cdp.event_ud = s;
 
-        // Always use an off-the-record in-memory BrowserContext (matching Playwright newContext()!):
-        // Avoids Chromium's ~220ms on-disk SQLite/cache fsync init on first HTTP navigation!
-        bw_cdp_batch_begin(&s->cdp);
-        int64_t id_bc   = bw_cdp_send_async(&s->cdp, NULL, "Target.createBrowserContext",
-                                            "{\"disposeOnDetach\":true}", err, err_cap);
-        int64_t id_disc = id_bc ? bw_cdp_send_async(&s->cdp, NULL, "Target.setDiscoverTargets",
-                                                    "{\"discover\":true}", err, err_cap) : 0;
-        if (!id_bc || !id_disc) {
-            bw_cdp_batch_abort(&s->cdp);
-            if (id_bc > 0) bw_cdp_forget_id(&s->cdp, id_bc);
-            if (id_disc > 0) bw_cdp_forget_id(&s->cdp, id_disc);
-            session_destroy(s);
-            return 0;
+        if (prof_eff[0] && s->cdp.owns_process) {
+            // Persistent profile: use Chrome's default on-disk BrowserContext so cookies,
+            // localStorage, IndexedDB, and M365/SSO sign-in sessions persist across runs!
+            BwJson *dt = bw_cdp_call(&s->cdp, NULL, "Target.setDiscoverTargets",
+                                     "{\"discover\":true}", timeout_ms, err, err_cap);
+            if (!dt) { session_destroy(s); return 0; }
+            bw_json_free(dt);
+            s->has_browser_ctx = 0;
+            s->browser_ctx_id[0] = '\0';
+        } else {
+            // Default ephemeral mode: off-the-record in-memory BrowserContext (matching Playwright newContext()!):
+            // Avoids Chromium's ~220ms on-disk SQLite/cache fsync init on first HTTP navigation!
+            bw_cdp_batch_begin(&s->cdp);
+            int64_t id_bc   = bw_cdp_send_async(&s->cdp, NULL, "Target.createBrowserContext",
+                                                "{\"disposeOnDetach\":true}", err, err_cap);
+            int64_t id_disc = id_bc ? bw_cdp_send_async(&s->cdp, NULL, "Target.setDiscoverTargets",
+                                                        "{\"discover\":true}", err, err_cap) : 0;
+            if (!id_bc || !id_disc) {
+                bw_cdp_batch_abort(&s->cdp);
+                if (id_bc > 0) bw_cdp_forget_id(&s->cdp, id_bc);
+                if (id_disc > 0) bw_cdp_forget_id(&s->cdp, id_disc);
+                session_destroy(s);
+                return 0;
+            }
+            if (!bw_cdp_batch_flush(&s->cdp, err, err_cap)) {
+                bw_cdp_forget_id(&s->cdp, id_bc);
+                bw_cdp_forget_id(&s->cdp, id_disc);
+                session_destroy(s);
+                return 0;
+            }
+            double bc_until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
+            BwJson *bc = bw_cdp_wait_id(&s->cdp, id_bc, rem_timeout_ms(bc_until, timeout_ms), err, err_cap);
+            if (!bc) { bw_cdp_forget_id(&s->cdp, id_disc); session_destroy(s); return 0; }
+            BwJson *dt = bw_cdp_wait_id(&s->cdp, id_disc, rem_timeout_ms(bc_until, timeout_ms), err, err_cap);
+            if (dt) bw_json_free(dt);
+            else { bw_json_free(bc); session_destroy(s); return 0; }
+            const char *bcid = bw_json_str(bw_json_get(bc, "browserContextId"), "");
+            snprintf(s->browser_ctx_id, sizeof(s->browser_ctx_id), "%s", bcid);
+            s->has_browser_ctx = (bcid[0] != '\0');
+            bw_json_free(bc);
         }
-        if (!bw_cdp_batch_flush(&s->cdp, err, err_cap)) {
-            bw_cdp_forget_id(&s->cdp, id_bc);
-            bw_cdp_forget_id(&s->cdp, id_disc);
-            session_destroy(s);
-            return 0;
-        }
-        double bc_until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
-        BwJson *bc = bw_cdp_wait_id(&s->cdp, id_bc, rem_timeout_ms(bc_until, timeout_ms), err, err_cap);
-        if (!bc) { bw_cdp_forget_id(&s->cdp, id_disc); session_destroy(s); return 0; }
-        BwJson *dt = bw_cdp_wait_id(&s->cdp, id_disc, rem_timeout_ms(bc_until, timeout_ms), err, err_cap);
-        if (dt) bw_json_free(dt);
-        else { bw_json_free(bc); session_destroy(s); return 0; }
-        const char *bcid = bw_json_str(bw_json_get(bc, "browserContextId"), "");
-        snprintf(s->browser_ctx_id, sizeof(s->browser_ctx_id), "%s", bcid);
-        s->has_browser_ctx = (bcid[0] != '\0');
-        bw_json_free(bc);
 
         if (e->count == e->cap) {
             size_t nc = e->cap ? e->cap * 2 : 8;
@@ -1812,22 +2772,66 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     return ok;
 }
 
+static int do_frames(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
+    BwTab *t = NULL;
+    BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
+    if (!s) return 0;
+    int timeout_ms = opt_timeout_eng(e, params);
+    BwFrameInfo *frames = NULL;
+    size_t fcount = 0;
+    if (!collect_tab_frames(s, t, timeout_ms, &frames, &fcount, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
+    bw_buf_puts(out, "{\"session\":");
+    bw_buf_put_json_cstr(out, s->name);
+    bw_buf_puts(out, ",\"frames\":[");
+    for (size_t i = 0; i < fcount; i++) {
+        if (i > 0) bw_buf_putc(out, ',');
+        bw_buf_puts(out, "{\"index\":");
+        bw_buf_put_i64(out, frames[i].index);
+        bw_buf_puts(out, ",\"id\":");
+        bw_buf_put_json_cstr(out, frames[i].id);
+        bw_buf_puts(out, ",\"url\":");
+        bw_buf_put_json_cstr(out, frames[i].url);
+        bw_buf_puts(out, ",\"name\":");
+        bw_buf_put_json_cstr(out, frames[i].name);
+        bw_buf_puts(out, ",\"main\":");
+        bw_buf_puts(out, frames[i].is_main ? "true" : "false");
+        bw_buf_puts(out, ",\"crossOrigin\":");
+        bw_buf_puts(out, frames[i].is_cross_origin ? "true}" : "false}");
+    }
+    bw_buf_puts(out, "]}");
+    free(frames);
+    tab_unref(t);
+    return 1;
+}
+
 static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
     if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
+    while (bw_cdp_poll(&s->cdp, 0) > 0) {}
 
     int diff = bw_json_bool(bw_json_get(params, "diff"), 0);
     int interactive = bw_json_bool(bw_json_get(params, "interactive"), 0);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
+
+    BwFrameTarget ft;
+    if (!resolve_frame_target(s, t, frame_spec, -1, &ft, timeout_ms, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
 
     // Ultra-fast in-page ARIA snapshot (15x faster than Accessibility.getFullAXTree & Playwright!)
-    // Skips hidden subtrees in O(1), pierces open Shadow DOM & same-origin iframes in 1 RTT!
+    // Skips hidden subtrees in O(1), pierces open Shadow DOM & same-origin iframes in 1 RTT,
+    // and stitches visible cross-origin iframes/OOPIFs atomically with unified @eN refs!
     const char *snap_expr = interactive
-        ? "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(true):{__needRt:true}"
-        : "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(false):{__needRt:true}";
-    BwJson *sr = tab_rt_eval_ensure(s, t, snap_expr, 0, timeout_ms, err, err_cap);
+        ? "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(true,0,0):{__needRt:true}"
+        : "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(false,0,0):{__needRt:true}";
+    BwJson *sr = frame_rt_eval_ensure(s, t, &ft, snap_expr, 0, timeout_ms, err, err_cap);
     if (!sr) { tab_unref(t); return 0; }
 
     const BwJson *val = bw_json_get(bw_json_get(sr, "result"), "value");
@@ -1835,55 +2839,155 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
     const char *snap_text = (jtext && jtext->type == BW_J_STR) ? jtext->u.str.s : "";
     size_t snap_text_len = (jtext && jtext->type == BW_J_STR) ? jtext->u.str.len : 0;
     const char *snap_title = bw_json_str(bw_json_get(val, "title"), "");
-    int64_t refs_cnt = bw_json_i64(bw_json_get(val, "refsCount"), 0);
+    int64_t total_refs = bw_json_i64(bw_json_get(val, "refsCount"), 0);
+    int64_t xorigin_iframes = bw_json_i64(bw_json_get(val, "xoriginIframes"), 0);
+
+    BwBuf combined;
+    bw_buf_init(&combined, snap_text_len + 256);
+    if (snap_text_len > 0) bw_buf_append(&combined, snap_text, snap_text_len);
+    char root_title_copy[2048];
+    snprintf(root_title_copy, sizeof(root_title_copy), "%s", snap_title);
+    bw_json_free(sr);
+
+    // Accumulate ref ranges locally so concurrent CDP events pumping tab_clear_snap(t)
+    // can NEVER wipe in-progress ranges or break diff:true!
+    BwRefRange *local_ranges = NULL;
+    size_t local_range_count = 0, local_range_cap = 0;
+
+    if (frame_spec && frame_spec[0]) {
+        int still_ok = !ft.is_oopif || (tab_find_oopif_by_tid(t, ft.frame_id) >= 0);
+        if (total_refs > 0 && still_ok) {
+            push_local_ref_range(&local_ranges, &local_range_count, &local_range_cap,
+                                 1, (int)total_refs, ft.is_oopif, ft.is_cross_origin, ft.frame_id);
+        }
+    } else if (xorigin_iframes > 0) {
+        // Zero extra RTTs on pages without visible cross-origin iframes (skips hidden 0x0 ad/analytics OOPIFs)!
+        if (total_refs > 0) {
+            push_local_ref_range(&local_ranges, &local_range_count, &local_range_cap,
+                                 1, (int)total_refs, 0, 0, t->frame_id);
+        }
+        BwFrameInfo *frames = NULL;
+        size_t fcount = 0;
+        char ferr[256] = {0};
+        if (collect_tab_frames(s, t, timeout_ms, &frames, &fcount, ferr, sizeof(ferr))) {
+            for (size_t i = 1; i < fcount; i++) {
+                if (!frames[i].is_cross_origin) continue;
+                BwFrameTarget cft;
+                memset(&cft, 0, sizeof(cft));
+                char oerr[256] = {0};
+                if (frames[i].is_oopif) {
+                    int oi = tab_find_oopif_by_tid(t, frames[i].id);
+                    if (oi < 0 || !oopif_ensure_ready(s, t, oi, timeout_ms, oerr, sizeof(oerr))) continue;
+                    oi = tab_find_oopif_by_tid(t, frames[i].id);
+                    if (oi < 0) continue;
+                    snprintf(cft.session_id, sizeof(cft.session_id), "%s", t->oopifs[oi].session_id);
+                    snprintf(cft.frame_id, sizeof(cft.frame_id), "%s", t->oopifs[oi].target_id);
+                    cft.is_oopif = 1;
+                } else {
+                    snprintf(cft.session_id, sizeof(cft.session_id), "%s", t->session_id);
+                    snprintf(cft.frame_id, sizeof(cft.frame_id), "%s", frames[i].id);
+                    cft.is_oopif = 0;
+                }
+                cft.is_main = 0;
+                cft.is_cross_origin = 1;
+
+                // Skip hidden / 0x0 cross-origin iframes (without scrolling the page!)
+                double dummy_ox = 0.0, dummy_oy = 0.0;
+                if (!frame_offset_to_top(s, t, &cft, 0, timeout_ms, &dummy_ox, &dummy_oy, NULL, oerr, sizeof(oerr))) {
+                    continue;
+                }
+
+                char oexpr[160];
+                snprintf(oexpr, sizeof(oexpr),
+                         "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(%s,%lld,%d):{__needRt:true}",
+                         interactive ? "true" : "false", (long long)total_refs, interactive ? 0 : 2);
+                BwJson *osr = frame_rt_eval_ensure(s, t, &cft, oexpr, 0, timeout_ms, oerr, sizeof(oerr));
+                if (!osr) continue;
+                // If an OOPIF detached mid-snap, drop its stale output cleanly!
+                if (cft.is_oopif && tab_find_oopif_by_tid(t, frames[i].id) < 0) {
+                    bw_json_free(osr);
+                    continue;
+                }
+                const BwJson *oval = bw_json_get(bw_json_get(osr, "result"), "value");
+                const BwJson *ojt = bw_json_get(oval, "text");
+                const char *otext = (ojt && ojt->type == BW_J_STR) ? ojt->u.str.s : "";
+                size_t olen = (ojt && ojt->type == BW_J_STR) ? ojt->u.str.len : 0;
+                int64_t new_refs = bw_json_i64(bw_json_get(oval, "refsCount"), total_refs);
+                const char *olabel = frames[i].name[0] ? frames[i].name
+                                   : (frames[i].url[0] ? frames[i].url : frames[i].id);
+                if (olen > 0) {
+                    if (combined.len > 0) bw_buf_putc(&combined, '\n');
+                    bw_buf_puts(&combined, interactive ? "- iframe " : "  - iframe ");
+                    bw_buf_put_json_cstr(&combined, olabel);
+                    bw_buf_puts(&combined, " [cross-origin frame=");
+                    bw_buf_put_i64(&combined, frames[i].index);
+                    bw_buf_puts(&combined, "]\n");
+                    bw_buf_append(&combined, otext, olen);
+                }
+                if (new_refs > total_refs) {
+                    push_local_ref_range(&local_ranges, &local_range_count, &local_range_cap,
+                                         (int)(total_refs + 1), (int)new_refs, cft.is_oopif, 1, frames[i].id);
+                    total_refs = new_refs;
+                }
+                bw_json_free(osr);
+            }
+            free(frames);
+        }
+    }
 
     BwAriaSnapshot curr;
     memset(&curr, 0, sizeof(curr));
-    if (snap_text_len > 0) {
+    if (combined.len > 0) {
         size_t nlines = 1;
-        for (size_t i = 0; i < snap_text_len; i++) if (snap_text[i] == '\n') nlines++;
-        curr.text_slab = (char *)malloc(snap_text_len + 1);
+        for (size_t i = 0; i < combined.len; i++) if (combined.data[i] == '\n') nlines++;
+        curr.text_slab = (char *)malloc(combined.len + 1);
         curr.lines = (char **)malloc(nlines * sizeof(char *));
         if (!curr.text_slab || !curr.lines) {
             bw_aria_free(&curr);
-            bw_json_free(sr);
+            bw_buf_free(&combined);
+            free(local_ranges);
             tab_unref(t);
             snprintf(err, err_cap, "Out of memory");
             return 0;
         }
-        memcpy(curr.text_slab, snap_text, snap_text_len);
-        curr.text_slab[snap_text_len] = '\0';
+        memcpy(curr.text_slab, combined.data, combined.len);
+        curr.text_slab[combined.len] = '\0';
         char *line_start = curr.text_slab;
-        for (size_t i = 0; i <= snap_text_len; i++) {
-            if (i == snap_text_len || curr.text_slab[i] == '\n') {
+        for (size_t i = 0; i <= combined.len; i++) {
+            if (i == combined.len || curr.text_slab[i] == '\n') {
                 curr.text_slab[i] = '\0';
                 curr.lines[curr.line_count++] = line_start;
                 line_start = curr.text_slab + i + 1;
             }
         }
     }
-    curr.ref_count = refs_cnt > 0 ? (size_t)refs_cnt : 0;
-    if (snap_title && snap_title[0]) curr.root_title = _strdup(snap_title);
+    curr.ref_count = total_refs > 0 ? (size_t)total_refs : 0;
+    if (root_title_copy[0]) curr.root_title = _strdup(root_title_copy);
 
     BwBuf text;
-    bw_buf_init(&text, snap_text_len + 64);
+    bw_buf_init(&text, combined.len + 64);
     int is_diff = (diff && t->has_snap);
     int changed = 1;
     if (is_diff) {
         changed = bw_aria_diff(t->last_snap.lines, t->last_snap.line_count,
                                curr.lines, curr.line_count, &text);
-    } else if (snap_text_len > 0) {
-        bw_buf_append(&text, snap_text, snap_text_len);
+    } else if (combined.len > 0) {
+        bw_buf_append(&text, combined.data, combined.len);
     }
-    bw_json_free(sr);
+    bw_buf_free(&combined);
 
     char title[2048];
     if (curr.root_title) snprintf(title, sizeof(title), "%s", curr.root_title);
     else tab_get_title(s, t, title, sizeof(title), timeout_ms);
 
+    // Atomically commit snapshot + ref ranges together
     if (t->has_snap) bw_aria_free(&t->last_snap);
     t->last_snap = curr;
     t->has_snap = 1;
+    free(t->ref_ranges);
+    t->ref_ranges = local_ranges;
+    t->ref_range_count = local_range_count;
+    t->ref_range_cap = local_range_cap;
 
     bw_buf_puts(out, "{\"session\":");
     bw_buf_put_json_cstr(out, s->name);
@@ -1905,57 +3009,285 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
     return 1;
 }
 
-static int do_click(BwEngine *e, const BwJson *params, char *err, size_t err_cap) {
-    BwTab *t = NULL;
-    BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
-    if (!s) return 0;
-    const char *target = bw_json_str(bw_json_get(params, "target"), NULL);
-    if (!target || !target[0]) { tab_unref(t); snprintf(err, err_cap, "Missing target"); return 0; }
-    int timeout_ms = opt_timeout(params, 30000);
+static int verify_top_oopif_hit(BwSession *s, BwTab *t, double x, double y,
+                                int64_t expected_bnid, const char *expected_fid,
+                                const char *verb, int timeout_ms, char *err, size_t err_cap) {
+    // 1. Check top-level viewport hit & scroll offset in 1 RTT via __bw_rt_v3.hitAt(x, y):
+    //    - Rejects points outside the viewport cleanly.
+    //    - Immediately catches non-iframe host overlays (e.g. <div#oo-shield>) without extra CDP calls.
+    //    - Provides scrollX/scrollY so DOM.getNodeForLocation receives DOCUMENT (page) coordinates!
+    BwFrameTarget mft;
+    memset(&mft, 0, sizeof(mft));
+    snprintf(mft.session_id, sizeof(mft.session_id), "%s", t->session_id);
+    snprintf(mft.frame_id, sizeof(mft.frame_id), "%s", t->frame_id);
+    mft.is_main = 1;
+    BwBuf hexpr;
+    bw_buf_init(&hexpr, 160);
+    bw_buf_puts(&hexpr, "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.hitAt(");
+    bw_buf_put_f64(&hexpr, x);
+    bw_buf_putc(&hexpr, ',');
+    bw_buf_put_f64(&hexpr, y);
+    bw_buf_puts(&hexpr, "):{__needRt:true}");
+    BwJson *hr = frame_rt_eval_ensure(s, t, &mft, hexpr.data, 0, timeout_ms, err, err_cap);
+    bw_buf_free(&hexpr);
+    if (!hr) return 0;
+    const BwJson *val = bw_json_get(bw_json_get(hr, "result"), "value");
+    const char *tag = bw_json_str(bw_json_get(val, "tag"), "");
+    const char *desc = bw_json_str(bw_json_get(val, "desc"), "unknown element");
+    double sx = bw_json_f64(bw_json_get(val, "sx"), 0.0);
+    double sy = bw_json_f64(bw_json_get(val, "sy"), 0.0);
+    double vw = bw_json_f64(bw_json_get(val, "vw"), 0.0);
+    double vh = bw_json_f64(bw_json_get(val, "vh"), 0.0);
 
-    BwJson *r = tab_rt_wait(s, t, target, "clickPrep", "false", 1, "enabled", timeout_ms, err, err_cap);
-    if (!r) { tab_unref(t); return 0; }
-    const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
-    double x = bw_json_f64(bw_json_get(val, "x"), 0.0);
-    double y = bw_json_f64(bw_json_get(val, "y"), 0.0);
-    bw_json_free(r);
+    if (vw > 0.0 && vh > 0.0 && (x < 0.0 || y < 0.0 || x >= vw || y >= vh)) {
+        snprintf(err, err_cap, "Cannot %s element in cross-origin frame: point (%d, %d) is outside viewport",
+                 verb, (int)llround(x), (int)llround(y));
+        bw_json_free(hr);
+        return 0;
+    }
+    if (strcmp(tag, "IFRAME") != 0) {
+        snprintf(err, err_cap, "Cannot %s element in cross-origin frame: intercepted by %s at (%d, %d)",
+                 verb, desc, (int)llround(x), (int)llround(y));
+        bw_json_free(hr);
+        return 0;
+    }
+    char desc_copy[256];
+    snprintf(desc_copy, sizeof(desc_copy), "%s", desc);
+    bw_json_free(hr);
 
-    // Batch mouseMoved + mousePressed + mouseReleased into ONE single send()/write() syscall!
-    char p1[160], p2[200], p3[200];
-    snprintf(p1, sizeof(p1), "{\"x\":%.2f,\"y\":%.2f,\"type\":\"mouseMoved\"}", x, y);
-    snprintf(p2, sizeof(p2), "{\"x\":%.2f,\"y\":%.2f,\"type\":\"mousePressed\",\"button\":\"left\",\"clickCount\":1}", x, y);
-    snprintf(p3, sizeof(p3), "{\"x\":%.2f,\"y\":%.2f,\"type\":\"mouseReleased\",\"button\":\"left\",\"clickCount\":1}", x, y);
+    // 2. Verify the hit <iframe> is THIS exact target iframe (not a different overlapping <iframe>)!
+    //    Chromium's DOM.getNodeForLocation expects DOCUMENT (page) coordinates (viewport + scroll).
+    //    - For OOPIFs, it returns the owner <iframe>'s backendNodeId (== expected_bnid).
+    //    - For in-process cross-origin iframes, it pierces in and returns frameId == expected_fid.
+    if (expected_bnid > 0 || (expected_fid && expected_fid[0])) {
+        char lp[160];
+        snprintf(lp, sizeof(lp), "{\"x\":%lld,\"y\":%lld,\"includeUserAgentShadowDOM\":false,\"ignorePointerEventsNone\":true}",
+                 (long long)llround(x + sx), (long long)llround(y + sy));
+        char lerr[128] = {0};
+        BwJson *lr = bw_cdp_call(&s->cdp, t->session_id, "DOM.getNodeForLocation", lp, timeout_ms, lerr, sizeof(lerr));
+        if (lr) {
+            int64_t got_bnid = bw_json_i64(bw_json_get(lr, "backendNodeId"), 0);
+            const char *got_fid = bw_json_str(bw_json_get(lr, "frameId"), "");
+            int matched = (expected_bnid > 0 && got_bnid == expected_bnid) ||
+                          (expected_fid && expected_fid[0] && got_fid[0] && strcmp(got_fid, expected_fid) == 0);
+            bw_json_free(lr);
+            if (matched) return 1;
+            snprintf(err, err_cap, "Cannot %s element in cross-origin frame: intercepted by %s at (%d, %d)",
+                     verb, desc_copy, (int)llround(x), (int)llround(y));
+            return 0;
+        }
+        snprintf(err, err_cap, "%s", lerr[0] ? lerr : "DOM.getNodeForLocation failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int valid_coord_pair(double x, double y, char *err, size_t err_cap) {
+    if (!isfinite(x) || !isfinite(y) || fabs(x) > 100000.0 || fabs(y) > 100000.0) {
+        snprintf(err, err_cap, "Coordinates out of range (must be finite numbers within [-100000, 100000])");
+        return 0;
+    }
+    return 1;
+}
+
+static void build_mouse_ev_json(BwBuf *b, double x, double y, const char *type, int with_btn) {
+    bw_buf_puts(b, "{\"x\":");
+    bw_buf_put_f64(b, x);
+    bw_buf_puts(b, ",\"y\":");
+    bw_buf_put_f64(b, y);
+    bw_buf_puts(b, ",\"type\":");
+    bw_buf_put_json_cstr(b, type);
+    if (with_btn) bw_buf_puts(b, ",\"button\":\"left\",\"clickCount\":1");
+    bw_buf_putc(b, '}');
+}
+
+static int dispatch_mouse_click_xy(BwSession *s, BwTab *t, double x, double y,
+                                   int timeout_ms, char *err, size_t err_cap) {
+    if (!valid_coord_pair(x, y, err, err_cap)) return 0;
+    BwBuf p1, p2, p3;
+    bw_buf_init(&p1, 96); bw_buf_init(&p2, 128); bw_buf_init(&p3, 128);
+    build_mouse_ev_json(&p1, x, y, "mouseMoved", 0);
+    build_mouse_ev_json(&p2, x, y, "mousePressed", 1);
+    build_mouse_ev_json(&p3, x, y, "mouseReleased", 1);
     bw_cdp_batch_begin(&s->cdp);
-    int64_t id1 = bw_cdp_send_async(&s->cdp, t->session_id, "Input.dispatchMouseEvent", p1, err, err_cap);
-    int64_t id2 = id1 ? bw_cdp_send_async(&s->cdp, t->session_id, "Input.dispatchMouseEvent", p2, err, err_cap) : 0;
-    int64_t id3 = id2 ? bw_cdp_send_async(&s->cdp, t->session_id, "Input.dispatchMouseEvent", p3, err, err_cap) : 0;
+    int64_t id1 = bw_cdp_send_async(&s->cdp, t->session_id, "Input.dispatchMouseEvent", p1.data, err, err_cap);
+    int64_t id2 = id1 ? bw_cdp_send_async(&s->cdp, t->session_id, "Input.dispatchMouseEvent", p2.data, err, err_cap) : 0;
+    int64_t id3 = id2 ? bw_cdp_send_async(&s->cdp, t->session_id, "Input.dispatchMouseEvent", p3.data, err, err_cap) : 0;
+    bw_buf_free(&p1); bw_buf_free(&p2); bw_buf_free(&p3);
     if (!id1 || !id2 || !id3) {
         bw_cdp_batch_abort(&s->cdp);
         if (id1 > 0) bw_cdp_forget_id(&s->cdp, id1);
         if (id2 > 0) bw_cdp_forget_id(&s->cdp, id2);
         if (id3 > 0) bw_cdp_forget_id(&s->cdp, id3);
-        tab_unref(t);
         return 0;
     }
     if (!bw_cdp_batch_flush(&s->cdp, err, err_cap)) {
         bw_cdp_forget_id(&s->cdp, id1);
         bw_cdp_forget_id(&s->cdp, id2);
         bw_cdp_forget_id(&s->cdp, id3);
-        tab_unref(t);
         return 0;
     }
     double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
     int64_t mids[3] = { id1, id2, id3 };
-    int ok = 1;
     for (int k = 0; k < 3; k++) {
         BwJson *mk = bw_cdp_wait_id(&s->cdp, mids[k], rem_timeout_ms(until, timeout_ms), err, err_cap);
         if (!mk) {
             for (int j = k + 1; j < 3; j++) bw_cdp_forget_id(&s->cdp, mids[j]);
-            ok = 0;
-            break;
+            return 0;
         }
         bw_json_free(mk);
     }
+    return 1;
+}
+
+static int resolve_pointer_coords(BwSession *s, BwTab *t, const BwJson *params,
+                                  int is_hover, int timeout_ms,
+                                  double *out_x, double *out_y,
+                                  char *err, size_t err_cap) {
+    const char *target = bw_json_str(bw_json_get(params, "target"), NULL);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
+    int force = bw_json_bool(bw_json_get(params, "force"), 0);
+    int has_t = (target && target[0]);
+    int has_x = bw_json_has(params, "x");
+    int has_y = bw_json_has(params, "y");
+    if (has_x != has_y) {
+        snprintf(err, err_cap, "x and y coordinates must both be provided together");
+        return 0;
+    }
+    if (has_t && has_x) {
+        snprintf(err, err_cap, "Provide either target or x/y coordinates, not both");
+        return 0;
+    }
+    if (!has_t && !has_x) {
+        snprintf(err, err_cap, "Missing target (or x/y coordinates)");
+        return 0;
+    }
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
+
+    if (has_x) {
+        const BwJson *jx = bw_json_get(params, "x");
+        const BwJson *jy = bw_json_get(params, "y");
+        if (!jx || jx->type != BW_J_NUM || !jy || jy->type != BW_J_NUM) {
+            snprintf(err, err_cap, "x and y must be numbers");
+            return 0;
+        }
+        double cx = jx->u.n, cy = jy->u.n;
+        if (!valid_coord_pair(cx, cy, err, err_cap)) return 0;
+        if (!tab_ensure_attached(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) return 0;
+        if (frame_spec && frame_spec[0]) {
+            BwFrameTarget ft;
+            if (!resolve_frame_target(s, t, frame_spec, -1, &ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) return 0;
+            if (!ft.is_main) {
+                double ox = 0.0, oy = 0.0;
+                if (!frame_offset_to_top(s, t, &ft, 1, rem_timeout_ms(until, timeout_ms), &ox, &oy, NULL, err, err_cap)) return 0;
+                cx += ox; cy += oy;
+                if (!valid_coord_pair(cx, cy, err, err_cap)) return 0;
+            }
+        }
+        *out_x = cx;
+        *out_y = cy;
+        return 1;
+    }
+
+    BwFrameTarget ft;
+    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) {
+        return 0;
+    }
+
+    const char *prep_args = is_hover ? (force ? "true,true" : "true,false")
+                                     : (force ? "false,true" : "false,false");
+    const char *state_lbl = force ? "attached" : (is_hover ? "visible" : "enabled");
+    const char *verb = is_hover ? "hover" : "click";
+
+    int wait_ms = 12;
+    char last_hit_err[512] = {0};
+    for (;;) {
+        int rem = rem_timeout_ms(until, timeout_ms);
+        if (timeout_ms > 0 && bw_now_ms() >= until) {
+            if (last_hit_err[0]) snprintf(err, err_cap, "Timed out waiting for target to be %s: %s", state_lbl, last_hit_err);
+            else snprintf(err, err_cap, "Timed out waiting for target to be %s", state_lbl);
+            return 0;
+        }
+        BwJson *r = frame_rt_wait(s, t, &ft, target, "clickPrep", prep_args, 1,
+                                  state_lbl, rem, err, err_cap);
+        if (!r) {
+            if (last_hit_err[0] && timeout_ms > 0 && bw_now_ms() >= until &&
+                !s->cdp.disconnected && !(s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud))) {
+                snprintf(err, err_cap, "Timed out waiting for target to be %s: %s", state_lbl, last_hit_err);
+            }
+            return 0;
+        }
+        const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
+        double x = bw_json_f64(bw_json_get(val, "x"), 0.0);
+        double y = bw_json_f64(bw_json_get(val, "y"), 0.0);
+        bw_json_free(r);
+
+        if (!ft.is_cross_origin) {
+            if (!valid_coord_pair(x, y, err, err_cap)) return 0;
+            *out_x = x; *out_y = y;
+            return 1;
+        }
+
+        double ox = 0.0, oy = 0.0;
+        int64_t top_bnid = 0;
+        if (!frame_offset_to_top(s, t, &ft, 1, rem_timeout_ms(until, timeout_ms), &ox, &oy, &top_bnid, err, err_cap)) {
+            if (last_hit_err[0] && timeout_ms > 0 && bw_now_ms() >= until &&
+                !s->cdp.disconnected && !(s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud))) {
+                snprintf(err, err_cap, "Timed out waiting for target to be %s: %s", state_lbl, last_hit_err);
+            }
+            return 0;
+        }
+        x += ox;
+        y += oy;
+        if (!valid_coord_pair(x, y, err, err_cap)) return 0;
+        if (force) {
+            *out_x = x; *out_y = y;
+            return 1;
+        }
+        char hit_err[512] = {0};
+        if (verify_top_oopif_hit(s, t, x, y, top_bnid, ft.frame_id, verb, rem_timeout_ms(until, timeout_ms), hit_err, sizeof(hit_err))) {
+            *out_x = x; *out_y = y;
+            return 1;
+        }
+        if (hit_err[0] && (!last_hit_err[0] || strstr(hit_err, "intercepted by") != NULL)) {
+            snprintf(last_hit_err, sizeof(last_hit_err), "%s", hit_err);
+        }
+        if (s->cdp.disconnected || (s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud))) {
+            snprintf(err, err_cap, "%s", hit_err[0] ? hit_err : "Operation cancelled");
+            return 0;
+        }
+        if (timeout_ms > 0 && bw_now_ms() >= until) {
+            snprintf(err, err_cap, "Timed out waiting for target to be %s: %s", state_lbl,
+                     last_hit_err[0] ? last_hit_err : hit_err);
+            return 0;
+        }
+        int slp = wait_ms;
+        if (timeout_ms > 0) {
+            int rem_slp = (int)(until - bw_now_ms());
+            if (rem_slp <= 0) {
+                snprintf(err, err_cap, "Timed out waiting for target to be %s: %s", state_lbl,
+                         last_hit_err[0] ? last_hit_err : hit_err);
+                return 0;
+            }
+            if (slp > rem_slp) slp = rem_slp;
+        }
+        bw_sleep_ms(slp);
+        if (wait_ms < 25) wait_ms *= 2;
+    }
+}
+
+static int do_click(BwEngine *e, const BwJson *params, char *err, size_t err_cap) {
+    BwTab *t = NULL;
+    BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
+    if (!s) return 0;
+    int timeout_ms = opt_timeout_eng(e, params);
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
+    double x = 0.0, y = 0.0;
+    if (!resolve_pointer_coords(s, t, params, 0, timeout_ms, &x, &y, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
+    int ok = dispatch_mouse_click_xy(s, t, x, y, rem_timeout_ms(until, timeout_ms), err, err_cap);
     tab_unref(t);
     return ok;
 }
@@ -1964,20 +3296,19 @@ static int do_hover(BwEngine *e, const BwJson *params, char *err, size_t err_cap
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
-    const char *target = bw_json_str(bw_json_get(params, "target"), NULL);
-    if (!target || !target[0]) { tab_unref(t); snprintf(err, err_cap, "Missing target"); return 0; }
-    int timeout_ms = opt_timeout(params, 30000);
-
-    BwJson *r = tab_rt_wait(s, t, target, "clickPrep", "true", 1, "visible", timeout_ms, err, err_cap);
-    if (!r) { tab_unref(t); return 0; }
-    const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
-    double x = bw_json_f64(bw_json_get(val, "x"), 0.0);
-    double y = bw_json_f64(bw_json_get(val, "y"), 0.0);
-    bw_json_free(r);
-
-    char p1[160];
-    snprintf(p1, sizeof(p1), "{\"x\":%.2f,\"y\":%.2f,\"type\":\"mouseMoved\"}", x, y);
-    BwJson *m1 = bw_cdp_call(&s->cdp, t->session_id, "Input.dispatchMouseEvent", p1, timeout_ms, err, err_cap);
+    int timeout_ms = opt_timeout_eng(e, params);
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
+    double x = 0.0, y = 0.0;
+    if (!resolve_pointer_coords(s, t, params, 1, timeout_ms, &x, &y, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
+    BwBuf p1;
+    bw_buf_init(&p1, 96);
+    build_mouse_ev_json(&p1, x, y, "mouseMoved", 0);
+    BwJson *m1 = bw_cdp_call(&s->cdp, t->session_id, "Input.dispatchMouseEvent", p1.data,
+                             rem_timeout_ms(until, timeout_ms), err, err_cap);
+    bw_buf_free(&p1);
     tab_unref(t);
     if (!m1) return 0;
     bw_json_free(m1);
@@ -1990,13 +3321,20 @@ static int do_fill(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
     if (!s) return 0;
     const char *target = bw_json_str(bw_json_get(params, "target"), NULL);
     const char *value = bw_json_str(bw_json_get(params, "value"), NULL);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!target || !value) { tab_unref(t); snprintf(err, err_cap, "Missing target or value"); return 0; }
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
+
+    BwFrameTarget ft;
+    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, timeout_ms, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
 
     BwBuf vj;
     bw_buf_init(&vj, strlen(value) + 16);
     bw_buf_put_json_cstr(&vj, value);
-    BwJson *r = tab_rt_wait(s, t, target, "fillPrep", vj.data, 0, "enabled", timeout_ms, err, err_cap);
+    BwJson *r = frame_rt_wait(s, t, &ft, target, "fillPrep", vj.data, 0, "enabled", timeout_ms, err, err_cap);
     bw_buf_free(&vj);
     if (!r) { tab_unref(t); return 0; }
     int direct_set = bw_json_bool(bw_json_get(bw_json_get(bw_json_get(r, "result"), "value"), "directSet"), 0);
@@ -2010,11 +3348,11 @@ static int do_fill(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
         bw_buf_puts(&p, "{\"text\":");
         bw_buf_put_json_cstr(&p, value);
         bw_buf_putc(&p, '}');
-        BwJson *ir = bw_cdp_call(&s->cdp, t->session_id, "Input.insertText", p.data, timeout_ms, err, err_cap);
+        BwJson *ir = bw_cdp_call(&s->cdp, ft.session_id, "Input.insertText", p.data, timeout_ms, err, err_cap);
         bw_buf_free(&p);
         if (ir) { bw_json_free(ir); ok = 1; }
     } else {
-        ok = tab_press_chord(s, t, "Delete", timeout_ms, err, err_cap);
+        ok = tab_press_chord_sid(s, t, ft.session_id, "Delete", timeout_ms, err, err_cap);
     }
     tab_unref(t);
     return ok;
@@ -2026,13 +3364,20 @@ static int do_type(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
     if (!s) return 0;
     const char *target = bw_json_str(bw_json_get(params, "target"), NULL);
     const char *text = bw_json_str(bw_json_get(params, "text"), NULL);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!target || !text) { tab_unref(t); snprintf(err, err_cap, "Missing target or text"); return 0; }
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
 
-    BwJson *r = tab_rt_wait(s, t, target, "focusPrep", NULL, 0, "enabled", timeout_ms, err, err_cap);
+    BwFrameTarget ft;
+    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, timeout_ms, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
+
+    BwJson *r = frame_rt_wait(s, t, &ft, target, "focusPrep", NULL, 0, "enabled", timeout_ms, err, err_cap);
     if (!r) { tab_unref(t); return 0; }
     bw_json_free(r);
-    int ok = tab_type_text_pipelined(s, t, text, timeout_ms, err, err_cap);
+    int ok = tab_type_text_pipelined_sid(s, t, ft.session_id, text, timeout_ms, err, err_cap);
     tab_unref(t);
     return ok;
 }
@@ -2043,15 +3388,22 @@ static int do_press(BwEngine *e, const BwJson *params, char *err, size_t err_cap
     if (!s) return 0;
     const char *key = bw_json_str(bw_json_get(params, "key"), NULL);
     const char *target = bw_json_str(bw_json_get(params, "target"), NULL);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!key || !key[0]) { tab_unref(t); snprintf(err, err_cap, "Missing key"); return 0; }
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
+
+    BwFrameTarget ft;
+    if (!resolve_frame_target(s, t, frame_spec, target ? parse_ref_num(target) : -1, &ft, timeout_ms, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
 
     if (target && target[0]) {
-        BwJson *r = tab_rt_wait(s, t, target, "focusPrep", NULL, 0, "enabled", timeout_ms, err, err_cap);
+        BwJson *r = frame_rt_wait(s, t, &ft, target, "focusPrep", NULL, 0, "enabled", timeout_ms, err, err_cap);
         if (!r) { tab_unref(t); return 0; }
         bw_json_free(r);
     }
-    int ok = tab_press_chord(s, t, key, timeout_ms, err, err_cap);
+    int ok = tab_press_chord_sid(s, t, ft.session_id, key, timeout_ms, err, err_cap);
     tab_unref(t);
     return ok;
 }
@@ -2062,13 +3414,20 @@ static int do_select(BwEngine *e, const BwJson *params, BwBuf *out, char *err, s
     if (!s) return 0;
     const char *target = bw_json_str(bw_json_get(params, "target"), NULL);
     const char *value = bw_json_str(bw_json_get(params, "value"), NULL);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!target || !value) { tab_unref(t); snprintf(err, err_cap, "Missing target or value"); return 0; }
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
+
+    BwFrameTarget ft;
+    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, timeout_ms, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
 
     BwBuf vj;
     bw_buf_init(&vj, strlen(value) + 16);
     bw_buf_put_json_cstr(&vj, value);
-    BwJson *r = tab_rt_wait(s, t, target, "selectPrep", vj.data, 0, "enabled", timeout_ms, err, err_cap);
+    BwJson *r = frame_rt_wait(s, t, &ft, target, "selectPrep", vj.data, 0, "enabled", timeout_ms, err, err_cap);
     bw_buf_free(&vj);
     if (!r) { tab_unref(t); return 0; }
     const BwJson *sel = bw_json_get(bw_json_get(bw_json_get(r, "result"), "value"), "selected");
@@ -2083,10 +3442,17 @@ static int do_text(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
     const char *target = bw_json_str(bw_json_get(params, "target"), NULL);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!target || !target[0]) target = "body";
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
 
-    BwJson *r = tab_rt_wait(s, t, target, "textPrep", NULL, 0, "attached", timeout_ms, err, err_cap);
+    BwFrameTarget ft;
+    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(target), &ft, timeout_ms, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
+
+    BwJson *r = frame_rt_wait(s, t, &ft, target, "textPrep", NULL, 0, "attached", timeout_ms, err, err_cap);
     if (!r) { tab_unref(t); return 0; }
     const BwJson *tv = bw_json_get(bw_json_get(bw_json_get(r, "result"), "value"), "text");
     bw_buf_puts(out, "{\"text\":");
@@ -2103,12 +3469,37 @@ static int do_eval(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
     const char *expr = bw_json_str(bw_json_get(params, "expression"), NULL);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!expr) { tab_unref(t); snprintf(err, err_cap, "Missing expression"); return 0; }
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
+
+    BwFrameTarget ft;
+    if (!resolve_frame_target(s, t, frame_spec, -1, &ft, timeout_ms, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
+    int64_t eval_cid = 0;
+    if (!ft.is_main && !ft.is_oopif) {
+        BwFrameCtx *fc = tab_find_frame_ctx(t, ft.frame_id);
+        if (fc && fc->main_context_id > 0) eval_cid = fc->main_context_id;
+        else {
+            // Drain pending Runtime.executionContextCreated events briefly
+            for (int tries = 0; tries < 5 && eval_cid == 0; tries++) {
+                bw_cdp_poll(&s->cdp, 10);
+                fc = tab_find_frame_ctx(t, ft.frame_id);
+                if (fc && fc->main_context_id > 0) eval_cid = fc->main_context_id;
+            }
+            if (eval_cid == 0) {
+                tab_unref(t);
+                snprintf(err, err_cap, "Frame execution context not ready for frame %s", ft.frame_id);
+                return 0;
+            }
+        }
+    }
 
     // Evaluate STRICTLY ONCE (never re-execute side-effecting expressions!).
     // Primitives return directly in 1 RTT without objectId; objects serialize safely via callFunctionOn.
-    BwJson *r = tab_eval_raw(s, t, expr, 1, 0, timeout_ms, err, err_cap);
+    BwJson *r = sid_eval_ctx(s, ft.session_id, expr, eval_cid, 1, 0, timeout_ms, err, err_cap);
     if (!r) { tab_unref(t); return 0; }
     const BwJson *res = bw_json_get(r, "result");
     const char *oid = bw_json_str(bw_json_get(res, "objectId"), NULL);
@@ -2167,7 +3558,7 @@ static int do_eval(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     bw_buf_puts(&cp, ",\"returnByValue\":true,\"functionDeclaration\":");
     bw_buf_put_json_cstr(&cp, SER_FN);
     bw_buf_putc(&cp, '}');
-    BwJson *r3 = bw_cdp_call(&s->cdp, t->session_id, "Runtime.callFunctionOn", cp.data, timeout_ms, err, err_cap);
+    BwJson *r3 = bw_cdp_call(&s->cdp, ft.session_id, "Runtime.callFunctionOn", cp.data, timeout_ms, err, err_cap);
     bw_buf_free(&cp);
 
     // Fire-and-forget releaseObject
@@ -2177,7 +3568,7 @@ static int do_eval(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     bw_buf_put_json_cstr(&rel, oid_copy);
     bw_buf_putc(&rel, '}');
     char dummy[64];
-    int64_t rid = bw_cdp_send_async(&s->cdp, t->session_id, "Runtime.releaseObject", rel.data, dummy, sizeof(dummy));
+    int64_t rid = bw_cdp_send_async(&s->cdp, ft.session_id, "Runtime.releaseObject", rel.data, dummy, sizeof(dummy));
     if (rid > 0) bw_cdp_forget_id(&s->cdp, rid);
     bw_buf_free(&rel);
 
@@ -2200,7 +3591,7 @@ static int do_screenshot(BwEngine *e, const BwJson *params, BwBuf *out, char *er
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
     if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
 
     const char *path = bw_json_str(bw_json_get(params, "path"), NULL);
@@ -2279,7 +3670,7 @@ static int do_history_nav(BwEngine *e, const BwJson *params, int offset, BwBuf *
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
     if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
 
     BwJson *h = bw_cdp_call(&s->cdp, t->session_id, "Page.getNavigationHistory", "{}", timeout_ms, err, err_cap);
@@ -2312,7 +3703,7 @@ static int do_reload(BwEngine *e, const BwJson *params, BwBuf *out, char *err, s
     BwTab *t = NULL;
     BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
     if (!s) return 0;
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
     const char *wait_u = bw_json_str(bw_json_get(params, "waitUntil"), "load");
     if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
 
@@ -2398,7 +3789,7 @@ static int do_tabs(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
 static int do_new_tab(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
     BwSession *s = engine_find(e, opt_session(params));
     if (!s || s->cdp.disconnected) { snprintf(err, err_cap, "No open session: %s", opt_session(params)); return 0; }
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
     const char *url = bw_json_str(bw_json_get(params, "url"), NULL);
 
     BwTab *t = session_create_tab(s, "about:blank", timeout_ms, err, err_cap);
@@ -2424,7 +3815,7 @@ static int do_switch_tab(BwEngine *e, const BwJson *params, BwBuf *out, char *er
     }
     BwTab *t = s->tabs[idx];
     tab_ref(t);
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
     if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap) || t->closed) {
         if (!err[0]) snprintf(err, err_cap, "Tab was closed");
         tab_unref(t);
@@ -2485,7 +3876,7 @@ static int do_wait(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
     const BwJson *tv = bw_json_get(params, "target");
     if (!tv) { tab_unref(t); snprintf(err, err_cap, "Missing target"); return 0; }
     int has_explicit_to = bw_json_has(params, "timeout");
-    int timeout_ms = opt_timeout(params, 30000);
+    int timeout_ms = opt_timeout_eng(e, params);
 
     int is_ms = 0;
     int64_t ms = 0;
@@ -2528,8 +3919,14 @@ static int do_wait(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
     }
 
     const char *sel = bw_json_str(tv, NULL);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
     if (!sel || !sel[0]) { tab_unref(t); snprintf(err, err_cap, "Invalid wait target"); return 0; }
-    BwJson *r = tab_rt_wait(s, t, sel, "waitPrep", NULL, 0, "visible", timeout_ms, err, err_cap);
+    BwFrameTarget ft;
+    if (!resolve_frame_target(s, t, frame_spec, parse_ref_num(sel), &ft, timeout_ms, err, err_cap)) {
+        tab_unref(t);
+        return 0;
+    }
+    BwJson *r = frame_rt_wait(s, t, &ft, sel, "waitPrep", NULL, 0, "visible", timeout_ms, err, err_cap);
     tab_unref(t);
     if (!r) return 0;
     bw_json_free(r);
@@ -2724,7 +4121,7 @@ static int do_batch(BwEngine *e, const BwJson *params, BwBuf *out, char *err, si
     }
     const char *def_sess = bw_json_str(bw_json_get(params, "session"), NULL);
     int has_def_to = bw_json_has(params, "timeout");
-    int def_to = opt_timeout(params, 30000);
+    int def_to = opt_timeout_eng(e, params);
     int stop_on_err = bw_json_bool(bw_json_get(params, "stopOnError"), 1);
 
     // Pre-validate every step BEFORE executing step 0 so malformed steps never leave partial side effects
@@ -2908,6 +4305,7 @@ int bw_engine_dispatch(BwEngine *e,
     if (strcmp(method, "forward") == 0)      return do_history_nav(e, params, 1, out_json, err_buf, err_cap);
     if (strcmp(method, "reload") == 0)       return do_reload(e, params, out_json, err_buf, err_cap);
     if (strcmp(method, "tabs") == 0)         return do_tabs(e, params, out_json, err_buf, err_cap);
+    if (strcmp(method, "frames") == 0)       return do_frames(e, params, out_json, err_buf, err_cap);
     if (strcmp(method, "newTab") == 0)       return do_new_tab(e, params, out_json, err_buf, err_cap);
     if (strcmp(method, "switchTab") == 0)    return do_switch_tab(e, params, out_json, err_buf, err_cap);
     if (strcmp(method, "closeTab") == 0)     return do_close_tab(e, params, out_json, err_buf, err_cap);

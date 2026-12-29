@@ -23,6 +23,7 @@ pub shareable extern service BwIpc {
         has_timeout: i32,
         continue_on_err: i32,
     ) -> i64 = "bw_prepare_batch_params"
+    fn read_text_source(path: [u8]) -> i64 = "bw_read_text_source"
     fn write_stdout(buf: [u8]) -> i32 = "bw_write_stdout"
     fn write_stderr(buf: [u8]) -> i32 = "bw_write_stderr"
     fn default_daemon_dir(mut out_buf: [u8]) -> i32 = "bw_default_daemon_dir"
@@ -32,6 +33,7 @@ pub shareable extern service BwIpc {
         session: [u8],
         engine: [u8],
         cdp_url: [u8],
+        profile: [u8],
         headed: i32,
         timeout_ms: i32,
         warm: i32,
@@ -39,7 +41,7 @@ pub shareable extern service BwIpc {
     fn run_daemon(daemon_dir: [u8], idle_timeout_ms: i32, warm: i32) -> i32 = "bw_run_daemon"
 }
 
-const APP_VERSION: str = "0.4.0"
+const APP_VERSION: str = "0.4.1"
 
 @derive(std.Json)
 priv struct Version {
@@ -124,6 +126,25 @@ priv struct TabsVal {
 @derive(std.Json)
 priv struct TabsEnv {
     priv result: TabsVal
+}
+
+@derive(std.Json)
+priv struct FrameItem {
+    priv index: i64
+    priv url: str
+    priv name: str
+    priv main: bool
+    priv crossOrigin: bool
+}
+
+@derive(std.Json)
+priv struct FramesVal {
+    priv frames: Vec<FrameItem>
+}
+
+@derive(std.Json)
+priv struct FramesEnv {
+    priv result: FramesVal
 }
 
 @derive(std.Json)
@@ -433,6 +454,67 @@ priv fn is_nonneg_int_str(s: str) -> bool {
     v <= 2147483647u64
 }
 
+priv fn is_coord_num_str(s: str) -> bool {
+    if s.is_empty() || s.len > 24u64 { return false }
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    if b[0u64] == 45u8 {
+        if b.len() == 1u64 { return false }
+        i = 1u64
+    }
+    // Strict RFC 8259 JSON number (integer part required, no leading zero like 01, no trailing dot)
+    if b[i] < 48u8 || b[i] > 57u8 { return false }
+    let int_val: u64 = 0u64
+    if b[i] == 48u8 {
+        i += 1u64
+        if i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { return false }
+    } else {
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+            int_val = int_val * 10u64 + (b[i] - 48u8).to_u64()
+            if int_val > 100000u64 { return false }
+            i += 1u64
+        }
+    }
+    if i < b.len() {
+        if b[i] != 46u8 { return false }
+        i += 1u64
+        if i >= b.len() { return false }
+        let frac_nonzero: bool = false
+        while i < b.len() {
+            let c = b[i]
+            if c < 48u8 || c > 57u8 { return false }
+            if c != 48u8 { frac_nonzero = true }
+            i += 1u64
+        }
+        if int_val == 100000u64 && frac_nonzero { return false }
+    }
+    true
+}
+
+priv fn resolve_profile_arg(p: str) -> str needs { BwIpc } {
+    if p.is_empty() || p == "." || p == ".." { return p.clone() }
+    let b = std.bytes.of_str(p)
+    let is_path: bool = b[0u64] == 46u8
+    if !is_path && b.len() >= 2u64 && b[1u64] == 58u8 {
+        let c0 = b[0u64]
+        if (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) {
+            is_path = true
+        }
+    }
+    if !is_path {
+        let i: u64 = 0u64
+        while i < b.len() {
+            let c = b[i]
+            if c == 47u8 || c == 92u8 {
+                is_path = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    if is_path { resolve_abs(p) } else { p.clone() }
+}
+
 priv fn build_params(
     method: str,
     pos: [str],
@@ -441,6 +523,11 @@ priv fn build_params(
     wait_until: str,
     headed: bool,
     cdp_url: str,
+    profile: str,
+    frame_spec: str,
+    force_click: bool,
+    coord_x: str,
+    coord_y: str,
     diff: bool,
     interactive: bool,
     full_page: bool,
@@ -457,12 +544,19 @@ priv fn build_params(
     if cmd_timeout >= 0 {
         fields.push("\"timeout\":${cmd_timeout}")
     }
+    if !frame_spec.is_empty() {
+        fields.push("\"frame\":${json_quote(frame_spec)}")
+    }
     if method == "open" {
         if pos.len() >= 1u64 { fields.push("\"url\":${json_quote(pos[0u64])}") }
         if !engine.is_empty() { fields.push("\"engine\":${json_quote(engine)}") }
         if !wait_until.is_empty() { fields.push("\"waitUntil\":${json_quote(wait_until)}") }
         if headed { fields.push("\"headless\":false") }
         if !cdp_url.is_empty() { fields.push("\"cdpUrl\":${json_quote(cdp_url)}") }
+        if !profile.is_empty() {
+            let rp = resolve_profile_arg(profile)
+            fields.push("\"profile\":${json_quote(rp)}")
+        }
     } else if method == "reload" {
         if !wait_until.is_empty() { fields.push("\"waitUntil\":${json_quote(wait_until)}") }
     } else if method == "snapshot" {
@@ -493,7 +587,12 @@ priv fn build_params(
             fields.push("\"target\":${json_quote(pos[0u64])}")
             fields.push("\"key\":${json_quote(pos[1u64])}")
         }
-    } else if method == "click" || method == "hover" || method == "text" || method == "wait" {
+    } else if method == "click" || method == "hover" {
+        if pos.len() >= 1u64 { fields.push("\"target\":${json_quote(pos[0u64])}") }
+        if force_click { fields.push("\"force\":true") }
+        if !coord_x.is_empty() { fields.push("\"x\":${coord_x}") }
+        if !coord_y.is_empty() { fields.push("\"y\":${coord_y}") }
+    } else if method == "text" || method == "wait" {
         if pos.len() >= 1u64 { fields.push("\"target\":${json_quote(pos[0u64])}") }
     } else if method == "eval" {
         if pos.len() >= 1u64 { fields.push("\"expression\":${json_quote(pos[0u64])}") }
@@ -538,6 +637,21 @@ priv fn format_human(method: str, resp: str) -> str {
                 let t = v.result.tabs[i]
                 let mark = if t.active { "*" } else { " " }
                 let line = "${mark} ${t.tabIndex} ${t.url}"
+                out = if i == 0u64 { line } else { "${out}\n${line}" }
+                i += 1u64
+            }
+            return out
+        }
+    } else if method == "frames" {
+        if (try std.json.decode<FramesEnv>(resp)) is .Ok(v) {
+            let out: str = ""
+            let i: u64 = 0u64
+            while i < v.result.frames.len() {
+                let f = v.result.frames[i]
+                let mark = if f.main { "*" } else { " " }
+                let tag = if f.crossOrigin { " [cross-origin]" } else { "" }
+                let nm = if !f.name.is_empty() { " (${f.name})" } else { "" }
+                let line = "${mark} ${f.index}${tag} ${f.url}${nm}"
                 out = if i == 0u64 { line } else { "${out}\n${line}" }
                 i += 1u64
             }
@@ -677,10 +791,16 @@ pub fn main() -> u8
         let engine: str = ""
         let wait_until: str = ""
         let cdp_url: str = ""
+        let profile: str = ""
+        let frame_spec: str = ""
+        let eval_file: str = ""
+        let coord_x: str = ""
+        let coord_y: str = ""
         let level: str = ""
         let net_filter: str = ""
         let json_out: bool = false
         let headed: bool = false
+        let force_click: bool = false
         let diff: bool = false
         let interactive: bool = false
         let full_page: bool = false
@@ -701,6 +821,7 @@ pub fn main() -> u8
             else if a == "--version" || a == "-v" { want_ver = true }
             else if a == "--json" { json_out = true }
             else if a == "--headed" { headed = true }
+            else if a == "--force" { force_click = true }
             else if a == "--diff" || a == "-d" { diff = true }
             else if a == "--interactive" || a == "-i" { interactive = true }
             else if a == "--full-page" { full_page = true }
@@ -709,7 +830,26 @@ pub fn main() -> u8
             else if a == "--clear" { clear_ring = true }
             else if a == "--errors" { net_filter = "errors" }
             else if a == "--continue-on-error" { continue_on_err = true }
-            else if a == "--level" {
+            else if a == "--profile" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --profile\n"); return 1u8 }
+                i += 1u64; profile = raw_args[i].clone()
+            } else if a == "--frame" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --frame\n"); return 1u8 }
+                i += 1u64; frame_spec = raw_args[i].clone()
+            } else if a == "--file" || a == "-f" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --file\n"); return 1u8 }
+                i += 1u64; eval_file = raw_args[i].clone()
+            } else if a == "--x" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --x\n"); return 1u8 }
+                i += 1u64
+                if !is_coord_num_str(raw_args[i]) { write_err("bloodwright: Invalid --x coordinate: ${raw_args[i]}\n"); return 1u8 }
+                coord_x = raw_args[i].clone()
+            } else if a == "--y" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --y\n"); return 1u8 }
+                i += 1u64
+                if !is_coord_num_str(raw_args[i]) { write_err("bloodwright: Invalid --y coordinate: ${raw_args[i]}\n"); return 1u8 }
+                coord_y = raw_args[i].clone()
+            } else if a == "--level" {
                 if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --level\n"); return 1u8 }
                 i += 1u64; level = raw_args[i].clone()
                 if level != "all" && level != "error" && level != "warning" && level != "info" && level != "log" && level != "debug" {
@@ -784,7 +924,7 @@ pub fn main() -> u8
                     i += 1u64
                 }
                 break
-            } else if a.starts_with("--") {
+            } else if a.starts_with("--") && !(pos.len() >= 1u64 && pos[0u64] == "eval") {
                 write_err("bloodwright: Unknown option: ${a}\n")
                 return 1u8
             } else if a.starts_with("-") && a.len > 1u64 && !(pos.len() >= 1u64 && pos[0u64] == "eval") && !(a.byte(1u64) >= 48u8 && a.byte(1u64) <= 57u8) {
@@ -797,7 +937,7 @@ pub fn main() -> u8
         }
 
         if want_help || (pos.is_empty() && !want_ver) {
-            write_out("Usage: bloodwright [options] <command>\n  open | snapshot | click | fill | type | press | hover | select | text | eval | screenshot\n  console | network | run <steps.json|-> | back | forward | reload | tabs | tab new|switch|close\n  wait | status | sessions | close | daemon start [--warm]|stop|status | probe [--no-sandbox] | mcp [--warm] | test\n")
+            write_out("Usage: bloodwright [options] <command>\n  open [--profile <name|dir>] [--headed] | snapshot [--frame <f>] | frames\n  click [--force] [--x N --y N] [--frame <f>] | hover | fill | type | press | select | text\n  eval <expr|-|--file path> [--frame <f>] | screenshot | console | network | run <steps.json|->\n  back | forward | reload | tabs | tab new|switch|close | wait | status | sessions | close\n  daemon start [--warm]|stop|status | probe [--no-sandbox] | mcp [--warm] [--profile <name|dir>] | test\n")
             return 0u8
         }
         if want_ver {
@@ -818,16 +958,19 @@ pub fn main() -> u8
                 write_err("bloodwright: mcp does not accept positional arguments\n")
                 return 1u8
             }
-            if diff || interactive || full_page || no_sandbox || !wait_until.is_empty() || !daemon_dir.is_empty() || json_out || !level.is_empty() || !net_filter.is_empty() || clear_ring || ring_limit > 0 || continue_on_err {
+            if diff || interactive || full_page || no_sandbox || force_click || !frame_spec.is_empty() || !eval_file.is_empty() || !coord_x.is_empty() || !coord_y.is_empty() || !wait_until.is_empty() || !daemon_dir.is_empty() || json_out || !level.is_empty() || !net_filter.is_empty() || clear_ring || ring_limit > 0 || continue_on_err {
                 write_err("bloodwright: Invalid option for mcp\n")
                 return 1u8
             }
             let sb = std.bytes.of_str(session)
             let eb = std.bytes.of_str(engine)
             let cb = std.bytes.of_str(cdp_url)
+            let rprof = resolve_profile_arg(profile)
+            let pb = std.bytes.of_str(rprof)
             let hflag: i32 = if headed { 1 } else { 0 }
             let wflag: i32 = if warm_mode { 1 } else { 0 }
-            let rc: i32 = BwIpc.run_mcp(sb.view_of(), eb.view_of(), cb.view_of(), hflag, timeout_ms, wflag)
+            let mcp_to: i32 = if has_timeout { timeout_ms } else { -1 }
+            let rc: i32 = BwIpc.run_mcp(sb.view_of(), eb.view_of(), cb.view_of(), pb.view_of(), hflag, mcp_to, wflag)
             return if rc == 0 { 0u8 } else { 1u8 }
         }
 
@@ -856,7 +999,7 @@ pub fn main() -> u8
             method = "listSessions"
         } else if verb == "run" {
             method = "batch"
-        } else if verb != "open" && verb != "snapshot" && verb != "click" && verb != "fill" && verb != "type" && verb != "press" && verb != "hover" && verb != "select" && verb != "text" && verb != "eval" && verb != "screenshot" && verb != "back" && verb != "forward" && verb != "reload" && verb != "tabs" && verb != "wait" && verb != "status" && verb != "close" && verb != "console" && verb != "network" {
+        } else if verb != "open" && verb != "snapshot" && verb != "frames" && verb != "click" && verb != "fill" && verb != "type" && verb != "press" && verb != "hover" && verb != "select" && verb != "text" && verb != "eval" && verb != "screenshot" && verb != "back" && verb != "forward" && verb != "reload" && verb != "tabs" && verb != "wait" && verb != "status" && verb != "close" && verb != "console" && verb != "network" {
             write_err("bloodwright: Unknown command: ${verb}\n")
             return 1u8
         }
@@ -872,6 +1015,26 @@ pub fn main() -> u8
         }
         if warm_mode && method != "daemonStart" {
             write_err("bloodwright: --warm is only valid for mcp or daemon start\n")
+            return 1u8
+        }
+        if !profile.is_empty() && method != "open" {
+            write_err("bloodwright: --profile is only valid for open or mcp\n")
+            return 1u8
+        }
+        if !eval_file.is_empty() && method != "eval" {
+            write_err("bloodwright: --file is only valid for eval\n")
+            return 1u8
+        }
+        if (force_click || !coord_x.is_empty() || !coord_y.is_empty()) && method != "click" && method != "hover" {
+            write_err("bloodwright: --force, --x, and --y are only valid for click or hover\n")
+            return 1u8
+        }
+        if coord_x.is_empty() != coord_y.is_empty() {
+            write_err("bloodwright: --x and --y must both be provided together\n")
+            return 1u8
+        }
+        if !frame_spec.is_empty() && method != "snapshot" && method != "click" && method != "hover" && method != "fill" && method != "type" && method != "press" && method != "select" && method != "text" && method != "eval" && method != "wait" {
+            write_err("bloodwright: --frame is not valid for ${method}\n")
             return 1u8
         }
         if !level.is_empty() && method != "console" {
@@ -906,7 +1069,44 @@ pub fn main() -> u8
             write_err("bloodwright: --wait-until is only valid for open or reload\n")
             return 1u8
         }
-        if method == "switchTab" {
+        if method == "eval" {
+            if !eval_file.is_empty() {
+                if !cmd_args.is_empty() {
+                    write_err("bloodwright: eval cannot take both --file and an inline expression\n")
+                    return 1u8
+                }
+                let fpb = std.bytes.of_str(eval_file)
+                let slen: i64 = BwIpc.read_text_source(fpb.view_of())
+                if slen < 0i64 {
+                    let em = read_last_resp(2048i64)
+                    write_err("bloodwright: ${em}\n")
+                    return 1u8
+                }
+                cmd_args.push(read_last_resp(slen))
+            } else if cmd_args.len() == 1u64 && cmd_args[0u64] == "-" {
+                let dash = std.bytes.of_str("-")
+                let slen: i64 = BwIpc.read_text_source(dash.view_of())
+                if slen < 0i64 {
+                    let em = read_last_resp(2048i64)
+                    write_err("bloodwright: ${em}\n")
+                    return 1u8
+                }
+                cmd_args[0u64] = read_last_resp(slen)
+            } else if cmd_args.len() != 1u64 {
+                write_err("bloodwright: eval requires an expression, '-', or --file <path>\n")
+                return 1u8
+            }
+        } else if method == "click" || method == "hover" {
+            let has_xy: bool = !coord_x.is_empty() && !coord_y.is_empty()
+            if has_xy && !cmd_args.is_empty() {
+                write_err("bloodwright: ${verb} cannot specify both a target selector and --x/--y coordinates\n")
+                return 1u8
+            }
+            if !has_xy && cmd_args.len() != 1u64 {
+                write_err("bloodwright: ${verb} requires a target (or --x N --y N)\n")
+                return 1u8
+            }
+        } else if method == "switchTab" {
             if cmd_args.len() != 1u64 || !is_nonneg_int_str(cmd_args[0u64]) {
                 write_err("bloodwright: Tab index must be a non-negative integer\n")
                 return 1u8
@@ -916,7 +1116,7 @@ pub fn main() -> u8
                 write_err("bloodwright: Tab index must be a non-negative integer\n")
                 return 1u8
             }
-        } else if (method == "open" || method == "click" || method == "hover" || method == "eval" || method == "wait" || method == "batch") && cmd_args.len() != 1u64 {
+        } else if (method == "open" || method == "wait" || method == "batch") && cmd_args.len() != 1u64 {
             write_err("bloodwright: ${verb} requires exactly 1 argument\n")
             return 1u8
         } else if (method == "fill" || method == "type" || method == "select") && cmd_args.len() != 2u64 {
@@ -928,7 +1128,7 @@ pub fn main() -> u8
         } else if (method == "text" || method == "screenshot" || method == "newTab") && cmd_args.len() > 1u64 {
             write_err("bloodwright: ${method} accepts at most 1 argument\n")
             return 1u8
-        } else if (method == "snapshot" || method == "tabs" || method == "back" || method == "forward" || method == "reload" || method == "status" || method == "listSessions" || method == "close" || method == "console" || method == "network" || method == "daemonStart" || method == "daemonStop" || method == "daemonStatus") && !cmd_args.is_empty() {
+        } else if (method == "snapshot" || method == "tabs" || method == "frames" || method == "back" || method == "forward" || method == "reload" || method == "status" || method == "listSessions" || method == "close" || method == "console" || method == "network" || method == "daemonStart" || method == "daemonStop" || method == "daemonStatus") && !cmd_args.is_empty() {
             write_err("bloodwright: ${method} does not accept positional arguments\n")
             return 1u8
         }
@@ -952,7 +1152,7 @@ pub fn main() -> u8
         let is_numeric_wait: bool = method == "wait" && cmd_args.len() == 1u64 && is_nonneg_int_str(cmd_args[0u64])
         let req_timeout: i32 = if method == "daemonStatus" {
             1000
-        } else if (is_numeric_wait || method == "batch") && !has_timeout {
+        } else if !has_timeout || is_numeric_wait || method == "batch" {
             0
         } else if timeout_ms > 2147482647 {
             2147483647
@@ -960,6 +1160,13 @@ pub fn main() -> u8
             timeout_ms + 1000
         } else {
             0
+        }
+        let eff_to: i32 = if is_numeric_wait && !has_timeout {
+            0
+        } else if has_timeout {
+            timeout_ms
+        } else {
+            -1
         }
         let params: str = if method == "daemonStart" || method == "daemonStop" || method == "daemonStatus" {
             "{}"
@@ -976,7 +1183,7 @@ pub fn main() -> u8
             }
             read_last_resp(flen)
         } else {
-            build_params(rpc_method, cmd_args.view_of(), session, engine, wait_until, headed, cdp_url, diff, interactive, full_page, level, net_filter, clear_ring, ring_limit, if is_numeric_wait && !has_timeout { 0 } else { timeout_ms })
+            build_params(rpc_method, cmd_args.view_of(), session, engine, wait_until, headed, cdp_url, profile, frame_spec, force_click, coord_x, coord_y, diff, interactive, full_page, level, net_filter, clear_ring, ring_limit, eff_to)
         }
 
         let db = std.bytes.of_str(ddir)

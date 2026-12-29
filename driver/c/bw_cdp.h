@@ -58,6 +58,9 @@ typedef struct {
     HANDLE         proc_handle;
     HANDLE         job_handle;
     HANDLE         iocp_handle;
+    int            job_assigned;
+    FILETIME       proc_create_time;
+    int            has_create_time;
     DWORD          pid;
 #else
     int            pid;
@@ -83,8 +86,23 @@ void   bw_random_hex(char *out, size_t n_bytes);
 void   bw_mkdir_p(const char *path);
 void   bw_rmdir_rf(const char *path);
 
-// Browser binary discovery (matches launcher.js + prefers Chromium in auto mode)
-int bw_discover_browser(const char *engine, const char *exec_override,
+// User config loaded from %APPDATA%\bloodwright\config.json or ~/.config/bloodwright/config.json
+typedef struct {
+    char browser_path[4096];
+    char profile[1024];
+    char engine[32];
+    int  has_headed;
+    int  headed;
+    int  has_timeout;
+    int  timeout_ms;
+} BwUserConfig;
+
+void bw_load_user_config(BwUserConfig *out);
+int  bw_resolve_persistent_profile(const char *spec, char *out_dir, size_t out_cap,
+                                   char *err_buf, size_t err_cap);
+
+// Browser binary discovery (matches launcher.js + skips chrome-headless-shell when headed!)
+int bw_discover_browser(const char *engine, const char *exec_override, int headless,
                         char *out_path, size_t out_cap, int *out_is_blood);
 
 // Launch local browser OR attach to cdp_url (ws:// or http://).
@@ -97,6 +115,7 @@ int bw_cdp_launch(BwCdp *c,
                   int headless,
                   int low_memory,
                   const char *profile_root,
+                  const char *persistent_profile,
                   const char *initial_url,
                   int timeout_ms,
                   char *err_buf, size_t err_cap);

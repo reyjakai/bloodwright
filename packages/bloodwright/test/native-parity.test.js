@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -155,7 +155,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.equal(init.result.serverInfo.name, 'bloodwright');
 
       const listed = await mcp.rpc('tools/list', {});
-      assert.equal(listed.result.tools.length, 23);
+      assert.equal(listed.result.tools.length, 24);
       const openTool = listed.result.tools.find(t => t.name === 'browser_open');
       assert.deepEqual(openTool.inputSchema.properties.waitUntil.enum, ['load', 'domcontentloaded', 'commit']);
       assert.equal(openTool.inputSchema.additionalProperties, false);
@@ -276,10 +276,10 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.equal((await mcp.callTool('browser_hover', { target: 'text="Hover Me"' })).content[0].text, 'OK');
       assert.equal((await mcp.callTool('browser_text', { target: '#out' })).content[0].text, 'hovered');
 
-      // Occluded button rejected & strict multi-match rejected
+      // Occluded button rejected & names the intercepting element, and strict multi-match rejected
       const occ = await mcp.callTool('browser_click', { target: '#obscured-btn' });
       assert.equal(occ.isError, true);
-      assert.match(occ.content[0].text, /obscures/i);
+      assert.match(occ.content[0].text, /intercepted by <div#cover>/i);
 
       const dup = await mcp.callTool('browser_text', { target: '.dup' });
       assert.equal(dup.isError, true);
@@ -601,7 +601,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
       const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
       assert.equal(i1.result.protocolVersion, '2025-11-25');
-      assert.equal(i1.result.serverInfo.version, '0.4.0');
+      assert.equal(i1.result.serverInfo.version, '0.4.1');
       const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
       assert.equal(i2.result.protocolVersion, '2025-06-18');
       const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
@@ -658,7 +658,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.equal((await mcp.callTool('browser_click', { target: '#transient-btn' })).content[0].text, 'OK');
       const permOcc = await mcp.callTool('browser_click', { target: '#perm-btn' });
       assert.equal(permOcc.isError, true);
-      assert.match(permOcc.content[0].text, /obscures/i);
+      assert.match(permOcc.content[0].text, /intercepted by <div#perm-cover>/i);
 
       // 8. Fill: readonly auto-wait, date/color/range/number, number rejection, empty clear
       await mcp.callTool('browser_eval', {
@@ -821,7 +821,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir, BLOODWRIGHT_WARM: '1' });
       try {
         const init = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
-        assert.equal(init.result.serverInfo.version, '0.4.0');
+        assert.equal(init.result.serverInfo.version, '0.4.1');
         // Allow standby Chromium to finish pre-warming
         await new Promise(r => setTimeout(r, 600));
 
@@ -992,6 +992,417 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
     } finally {
       await new Promise(r => srv.close(r));
       await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it('exercises v0.4.1 cross-origin OOPIFs, persistent profiles, force/xy click, actionable errors, eval stdin/file, config & peer resolution', async () => {
+    const outDir = await mkdtemp(join(tmpdir(), 'bw-v041-out-'));
+    const profDir = await mkdtemp(join(tmpdir(), 'bw-v041-prof-'));
+    const cfgDir = await mkdtemp(join(tmpdir(), 'bw-v041-cfg-'));
+
+    // Cross-origin OOPIF server (bound on localhost, embedded by 127.0.0.1 -> genuine cross-origin OOPIF!)
+    const oopifSrv = createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>Word Online Editor</title></head><body style="margin:0;padding:12px">
+        <h2 id="oo-heading">Document Editor</h2>
+        <input id="oo-input" aria-label="Doc Title" value="Untitled" />
+        <select id="oo-font" aria-label="Font"><option value="calibri">Calibri</option><option value="aptos">Aptos</option></select>
+        <button id="oo-save" onclick="document.getElementById('oo-status').textContent='saved:' + document.getElementById('oo-input').value + ':' + document.getElementById('oo-font').value">Save Doc</button>
+        <div id="oo-status">idle</div>
+        <script>window.editorMarker = 'cross-origin-ok';</script>
+      </body></html>`);
+    });
+    await new Promise(r => oopifSrv.listen(0, '127.0.0.1', r));
+    const oopifPort = oopifSrv.address().port;
+
+    // Main host server (127.0.0.1 embedding http://localhost:<oopifPort> + same-origin iframe + overlays + auth persistence)
+    const hostSrv = createServer((req, res) => {
+      if (req.url === '/same-child') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body><div id="so-text">same-origin-frame</div><script>window.soMarker = 777;</script></body></html>`);
+        return;
+      }
+      if (req.url === '/scrolled-oo') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>Scrolled OOPIF</title></head><body style="margin:0;padding:16px">
+          <div style="height:2000px">Long M365 Document Header Spacer</div>
+          <iframe id="scrolled-frame" name="ScrolledOO" src="http://localhost:${oopifPort}/editor" style="width:520px;height:220px;border:2px solid #333;display:block"></iframe>
+        </body></html>`);
+        return;
+      }
+      if (req.url === '/auth') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>Auth Persistence</title></head><body><div id="auth-state">ready</div></body></html>`);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>M365 Host</title></head><body style="margin:0;padding:16px">
+        <h1>Host Shell</h1>
+        <div style="position:relative;width:520px;height:220px">
+          <iframe id="word-frame" name="WacFrame_Word_0" src="http://localhost:${oopifPort}/editor" style="width:520px;height:220px;border:4px solid #333;padding:6px;display:block"></iframe>
+          <div id="oo-shield" class="host-veil" style="display:none;position:absolute;inset:0;background:rgba(255,0,0,0.2);z-index:20"></div>
+        </div>
+        <iframe id="hidden-oo" name="HiddenOO" src="http://localhost:${oopifPort}/hidden-secret" style="display:none"></iframe>
+        <iframe id="vis-hidden-oo" name="VisHiddenOO" src="http://localhost:${oopifPort}/vis-hidden-secret" style="visibility:hidden;width:200px;height:80px;display:block"></iframe>
+        <iframe id="same-frame" name="SameChild" src="/same-child" style="width:200px;height:60px;display:block"></iframe>
+        <div style="position:relative;width:180px;height:44px;margin-top:8px">
+          <button id="covered-btn" style="position:absolute;inset:0" onclick="document.getElementById('host-out').textContent='forced-click'">Covered Action</button>
+          <div id="blocker" class="modal-shield top-layer" role="presentation" style="position:absolute;inset:0;background:rgba(0,0,0,0.2)"></div>
+        </div>
+        <button id="disabled-btn" disabled>Locked</button>
+        <div id="hidden-box" style="display:none">Secret</div>
+        <div id="canvas-zone" style="width:120px;height:40px;background:#eee;margin-top:8px" onclick="document.getElementById('host-out').textContent='xy-clicked'" onmouseenter="document.getElementById('hover-out').textContent='xy-hovered'">Canvas Zone</div>
+        <div id="host-out">none</div>
+        <div id="hover-out">none</div>
+      </body></html>`);
+    });
+    await new Promise(r => hostSrv.listen(0, '127.0.0.1', r));
+    const hostBase = `http://127.0.0.1:${hostSrv.address().port}`;
+
+    try {
+      // 1. Cross-origin OOPIF + Same-origin frame + Actionable errors + force/xy click via MCP
+      const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir }, ['--engine', 'chromium', '--timeout', '1500']);
+      try {
+        await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
+
+        // Security invariant: untrusted MCP browser_open & browser_batch MUST reject profile arg
+        const rejProf = await mcp.callTool('browser_open', { url: hostBase + '/', profile: profDir });
+        assert.equal(rejProf.isError, true);
+        assert.match(rejProf.content[0].text, /Invalid tool argument: profile/);
+        const rejBatchProf = await mcp.callTool('browser_batch', {
+          steps: [{ tool: 'browser_open', arguments: { url: hostBase + '/', profile: profDir } }],
+        });
+        assert.equal(rejBatchProf.isError, true);
+        assert.match(rejBatchProf.content[0].text, /Invalid tool argument: profile/);
+
+        // Coordinate validation: half-coords, out-of-range, target+coords conflict, missing target+coords rejected
+        const halfXy = await mcp.callTool('browser_click', { x: 10 });
+        assert.equal(halfXy.isError, true);
+        assert.match(halfXy.content[0].text, /x and y must both be provided/);
+        const oobXy = await mcp.callTool('browser_click', { x: 100001, y: 10 });
+        assert.equal(oobXy.isError, true);
+        assert.match(oobXy.content[0].text, /Invalid/);
+        const conflictXy = await mcp.callTool('browser_click', { target: '#canvas-zone', x: 10, y: 10 });
+        assert.equal(conflictXy.isError, true);
+        assert.match(conflictXy.content[0].text, /either target or x\/y coordinates, not both/i);
+        const emptyClick = await mcp.callTool('browser_click', {});
+        assert.equal(emptyClick.isError, true);
+        assert.match(emptyClick.content[0].text, /Missing required tool argument: target/);
+
+        const op = await mcp.callTool('browser_open', { url: hostBase + '/' });
+        assert.equal(op.isError, undefined, op.content[0].text);
+
+        // Give OOPIF a brief moment to finish attaching & loading
+        await mcp.callTool('browser_wait', { target: 150 });
+
+        // browser_frames lists main + cross-origin OOPIF + same-origin child
+        const frRes = await mcp.callTool('browser_frames', {});
+        assert.equal(frRes.isError, undefined, frRes.content[0].text);
+        const frData = JSON.parse(frRes.content[0].text);
+        assert.ok(frData.frames.length >= 3, `Expected >=3 frames, got ${JSON.stringify(frData.frames)}`);
+        const ooFrame = frData.frames.find(f => f.crossOrigin && f.url.includes('localhost'));
+        assert.ok(ooFrame, `Expected cross-origin localhost OOPIF in ${JSON.stringify(frData.frames)}`);
+        const soFrame = frData.frames.find(f => !f.main && !f.crossOrigin && f.url.includes('/same-child'));
+        assert.ok(soFrame, `Expected same-origin child frame in ${JSON.stringify(frData.frames)}`);
+
+        // Unified snapshot automatically includes visible cross-origin OOPIF with unified @eN refs,
+        // and MUST NOT leak hidden display:none cross-origin iframes!
+        const snap = await mcp.callTool('browser_snapshot', {});
+        assert.equal(snap.isError, undefined, snap.content[0].text);
+        const snapTxt = snap.content[0].text;
+        assert.match(snapTxt, /iframe .* \[cross-origin frame=/);
+        assert.match(snapTxt, /textbox "Doc Title" \[ref=(e\d+)\]/);
+        assert.match(snapTxt, /button "Save Doc" \[ref=(e\d+)\]/);
+        assert.ok(!snapTxt.includes('/hidden-secret'), 'Hidden display:none cross-origin iframe must not leak into unified snapshot');
+        assert.ok(!snapTxt.includes('/vis-hidden-secret'), 'Hidden visibility:hidden cross-origin iframe must not leak into unified snapshot');
+
+        // Explicit frame-scoped snapshot
+        const frameSnap = await mcp.callTool('browser_snapshot', { frame: 'WacFrame_Word_0' });
+        assert.equal(frameSnap.isError, undefined, frameSnap.content[0].text);
+        assert.match(frameSnap.content[0].text, /button "Save Doc" \[ref=(e\d+)\]/);
+
+        // Re-take unified snapshot so @ooInputRef/@ooSaveRef are fresh in current ref ranges
+        const snapFresh = await mcp.callTool('browser_snapshot', {});
+        const snapFreshTxt = snapFresh.content[0].text;
+        const ooInputRef = snapFreshTxt.match(/textbox "Doc Title"[^\n]*\[ref=(e\d+)\]/)?.[1];
+        const ooSaveRef = snapFreshTxt.match(/button "Save Doc"[^\n]*\[ref=(e\d+)\]/)?.[1];
+        assert.ok(ooInputRef && ooSaveRef, 'OOPIF refs must be present in unified snapshot');
+
+        assert.equal((await mcp.callTool('browser_fill', { target: '@' + ooInputRef, value: 'Quarterly Report' })).content[0].text, 'OK');
+        assert.deepEqual(JSON.parse((await mcp.callTool('browser_select', { target: '#oo-font', value: 'aptos', frame: 'WacFrame_Word_0' })).content[0].text), ['aptos']);
+
+        // Cross-origin iframe occlusion check: host overlay over iframe must report exact host blocker & support force:true!
+        await mcp.callTool('browser_eval', { expression: 'document.getElementById("oo-shield").style.display = "block"; 1' });
+        const ooBlocked = await mcp.callTool('browser_click', { target: '@' + ooSaveRef });
+        assert.equal(ooBlocked.isError, true);
+        assert.match(ooBlocked.content[0].text, /intercepted by <div#oo-shield\.host-veil/);
+        const ooForced = await mcp.callTool('browser_click', { target: '@' + ooSaveRef, force: true });
+        assert.equal(ooForced.isError, undefined, ooForced.content[0].text);
+
+        // Transient host overlay auto-wait: disappears after 150ms -> cross-origin click auto-waits and succeeds!
+        await mcp.callTool('browser_eval', { expression: 'setTimeout(() => { document.getElementById("oo-shield").style.display = "none"; }, 150); 1' });
+        assert.equal((await mcp.callTool('browser_click', { target: '@' + ooSaveRef })).content[0].text, 'OK');
+
+        // Verify OOPIF state via frame-targeted text + eval (by name, URL substring, and CSS selector!)
+        const ooText = await mcp.callTool('browser_text', { target: '#oo-status', frame: 'localhost' });
+        assert.equal(ooText.content[0].text, 'saved:Quarterly Report:aptos');
+
+        const ooEval = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.editorMarker + ":" + document.getElementById("oo-input").value', frame: 'iframe#word-frame' })).content[0].text);
+        assert.equal(ooEval.value, 'cross-origin-ok:Quarterly Report');
+
+        // Same-origin subframe eval in its own main world
+        const soEval = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.soMarker', frame: 'SameChild' })).content[0].text);
+        assert.equal(soEval.value, 777);
+
+        // Actionable error messages: missing selector, hidden element, disabled element, and named overlay interceptor!
+        const errMissing = await mcp.callTool('browser_click', { target: '#totally-missing-selector' });
+        assert.equal(errMissing.isError, true);
+        assert.match(errMissing.content[0].text, /No element matched selector "#totally-missing-selector"/);
+
+        const errDisabled = await mcp.callTool('browser_click', { target: '#disabled-btn' });
+        assert.equal(errDisabled.isError, true);
+        assert.match(errDisabled.content[0].text, /is disabled/);
+
+        const errHidden = await mcp.callTool('browser_click', { target: '#hidden-box' });
+        assert.equal(errHidden.isError, true);
+        assert.match(errHidden.content[0].text, /zero size|hidden/i);
+
+        const errOverlay = await mcp.callTool('browser_click', { target: '#covered-btn' });
+        assert.equal(errOverlay.isError, true);
+        assert.match(errOverlay.content[0].text, /intercepted by <div#blocker\.modal-shield\.top-layer/);
+
+        // Force click & force hover bypass overlay cleanly (Playwright force:true parity)!
+        const forced = await mcp.callTool('browser_click', { target: '#covered-btn', force: true });
+        assert.equal(forced.isError, undefined, forced.content[0].text);
+        const forcedHover = await mcp.callTool('browser_hover', { target: '#covered-btn', force: true });
+        assert.equal(forcedHover.isError, undefined, forcedHover.content[0].text);
+
+        // Verify coordinate hover & coordinate click directly on #canvas-zone!
+        const box = JSON.parse((await mcp.callTool('browser_eval', {
+          expression: '(() => { const r = document.getElementById("canvas-zone").getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()',
+        })).content[0].text).value;
+        const xyHover = await mcp.callTool('browser_hover', { x: box.x, y: box.y });
+        assert.equal(xyHover.isError, undefined, xyHover.content[0].text);
+        assert.equal((await mcp.callTool('browser_text', { target: '#hover-out' })).content[0].text, 'xy-hovered');
+        const xyClick = await mcp.callTool('browser_click', { x: box.x, y: box.y });
+        assert.equal(xyClick.isError, undefined, xyClick.content[0].text);
+        assert.equal((await mcp.callTool('browser_text', { target: '#host-out' })).content[0].text, 'xy-clicked');
+
+        // Scrolled cross-origin iframe (scrollY > 1400): non-forced click MUST work with page coords!
+        const opScroll = await mcp.callTool('browser_open', { url: hostBase + '/scrolled-oo' });
+        assert.equal(opScroll.isError, undefined, opScroll.content[0].text);
+        await mcp.callTool('browser_wait', { target: 150 });
+        const scClick = await mcp.callTool('browser_click', { target: '#oo-save', frame: 'ScrolledOO' });
+        assert.equal(scClick.isError, undefined, scClick.content[0].text);
+        const scTxt = await mcp.callTool('browser_text', { target: '#oo-status', frame: 'ScrolledOO' });
+        assert.equal(scTxt.content[0].text, 'saved:Untitled:calibri');
+
+        // data: iframe inside about:blank MUST be treated as cross-origin, snapshotted, and clicked cleanly!
+        const opBlank = await mcp.callTool('browser_open', { url: 'about:blank' });
+        assert.equal(opBlank.isError, undefined, opBlank.content[0].text);
+        await mcp.callTool('browser_eval', {
+          expression: '(() => { document.body.innerHTML = `<div style="height:200px">pad</div><iframe id="d" src="data:text/html,<button id=db onclick=window.k=42>DataBtn</button>" style="width:200px;height:80px;display:block"></iframe>`; return 1; })()',
+        });
+        await mcp.callTool('browser_wait', { target: 150 });
+        const dFrames = JSON.parse((await mcp.callTool('browser_frames', {})).content[0].text);
+        const df = dFrames.frames.find(f => f.url.startsWith('data:'));
+        assert.ok(df && df.crossOrigin === true, `Expected data: iframe to have crossOrigin:true, got ${JSON.stringify(dFrames.frames)}`);
+        const dSnap = (await mcp.callTool('browser_snapshot', {})).content[0].text;
+        assert.match(dSnap, /button "DataBtn" \[ref=(e\d+)\]/);
+        const dBtnRef = dSnap.match(/button "DataBtn"[^\n]*\[ref=(e\d+)\]/)?.[1];
+        assert.equal((await mcp.callTool('browser_click', { target: '@' + dBtnRef })).content[0].text, 'OK');
+        const dEval = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.k', frame: String(df.index) })).content[0].text);
+        assert.equal(dEval.value, 42);
+
+        await mcp.callTool('browser_close', {});
+      } finally {
+        await mcp.stop();
+      }
+
+      // 2. Persistent --profile via trusted MCP server flag: cookie & localStorage survive close + full restart!
+      const mcpP1 = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir }, ['--engine', 'chromium', '--profile', profDir]);
+      try {
+        await mcpP1.rpc('initialize', { protocolVersion: '2025-11-25' });
+        const o1 = await mcpP1.callTool('browser_open', { url: hostBase + '/auth' });
+        assert.equal(o1.isError, undefined, o1.content[0].text);
+        await mcpP1.callTool('browser_eval', {
+          expression: 'document.cookie = "m365_sess=persisted42; path=/; max-age=3600"; localStorage.setItem("work_tok", "jwt-abc-123"); "set"',
+        });
+        await mcpP1.callTool('browser_close', {});
+      } finally {
+        await mcpP1.stop();
+      }
+
+      const mcpP2 = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir }, ['--engine', 'chromium', '--profile', profDir]);
+      try {
+        await mcpP2.rpc('initialize', { protocolVersion: '2025-11-25' });
+        const o2 = await mcpP2.callTool('browser_open', { url: hostBase + '/auth' });
+        assert.equal(o2.isError, undefined, o2.content[0].text);
+        const persisted = JSON.parse((await mcpP2.callTool('browser_eval', {
+          expression: '({ cookie: document.cookie, tok: localStorage.getItem("work_tok") })',
+        })).content[0].text).value;
+        assert.match(persisted.cookie, /m365_sess=persisted42/);
+        assert.equal(persisted.tok, 'jwt-abc-123');
+        // Concurrent second MCP session on the same persistent profile MUST be rejected (prevents SingletonLock corruption)
+        const conflictSess = await mcpP2.callTool('browser_open', { url: hostBase + '/auth', session: 'second-sess' });
+        assert.equal(conflictSess.isError, true);
+        assert.match(conflictSess.content[0].text, /Persistent profile is already in use/);
+        await mcpP2.callTool('browser_close', {});
+      } finally {
+        await mcpP2.stop();
+      }
+
+      // 3. CLI: eval - (stdin), eval --file (with UTF-8 BOM), leading - and --, frames (--json), --frame, --force/--x/--y validation, config.json timeout, & persistent profile reuse!
+      const ddir = await mkdtemp(join(tmpdir(), 'bw-v041-cli-'));
+      const cfgPath = join(cfgDir, 'config.json');
+      const scriptPath = join(cfgDir, 'eval-script.js');
+      await writeFile(cfgPath, JSON.stringify({ engine: 'chromium', timeout: 450 }));
+      await writeFile(scriptPath, '\uFEFF(() => { const x = "bom-ok"; return x + ":" + (6 * 7); })()');
+      const runEnv = {
+        ...process.env,
+        BLOODWRIGHT_DAEMON_DIR: ddir,
+        BLOODWRIGHT_CONFIG: cfgPath,
+        ...(process.env.BLOODWRIGHT_TEST_CHROME ? { BLOODWRIGHT_BROWSER_PATH: process.env.BLOODWRIGHT_TEST_CHROME } : {}),
+      };
+      const cliRun = (args, stdinData, cwd) => new Promise((res, rej) => {
+        const c = spawn(nativeBin, args, { env: runEnv, cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+        const o = [], e = [];
+        c.stdout.on('data', d => o.push(d));
+        c.stderr.on('data', d => e.push(d));
+        c.on('error', rej);
+        c.on('exit', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
+        if (stdinData !== undefined) c.stdin.end(stdinData);
+        else c.stdin.end();
+      });
+      try {
+        // Invalid CLI coordinate formats & mutual exclusion (assert exact CLI validation errors, NOT daemon errors!)
+        const badDot = await cliRun(['click', '--x', '.5', '--y', '10']);
+        assert.equal(badDot.code, 1);
+        assert.match(badDot.err, /Invalid --x coordinate/);
+        const badLeadZero = await cliRun(['click', '--x', '01', '--y', '10']);
+        assert.equal(badLeadZero.code, 1);
+        assert.match(badLeadZero.err, /Invalid --x coordinate/);
+        const badHalf = await cliRun(['click', '--x', '10']);
+        assert.equal(badHalf.code, 1);
+        assert.match(badHalf.err, /--x and --y must both be provided/);
+        const badBoth = await cliRun(['click', '#canvas-zone', '--x', '10', '--y', '10']);
+        assert.equal(badBoth.code, 1);
+        assert.match(badBoth.err, /cannot specify both a target selector and --x\/--y/i);
+
+        // Invalid persistent profile names MUST be rejected
+        for (const badProf of ['.', '..', 'CON']) {
+          const rBad = await cliRun(['open', '--profile', badProf, hostBase + '/']);
+          assert.equal(rBad.code, 1, `Expected bad profile "${badProf}" to fail`);
+          assert.match(rBad.err, /Invalid persistent profile|Refusing to use|reserved/i);
+        }
+
+        // Open with relative --profile path, verify it resolved under cfgDir, then navigate again WITHOUT --profile
+        // and verify sessionStorage + back-history prove the persistent session was reused without relaunching!
+        const rOpenProf = await cliRun(['open', '--profile', './rel-prof', hostBase + '/auth'], undefined, cfgDir);
+        assert.equal(rOpenProf.code, 0, rOpenProf.err);
+        const relProfStat = await stat(join(cfgDir, 'rel-prof'));
+        assert.ok(relProfStat.isDirectory(), 'Relative --profile ./rel-prof must resolve against CLI cwd');
+        await cliRun(['eval', 'sessionStorage.setItem("reused_key", "alive-ok"); 1']);
+        // Daemon-mode concurrent second session sharing the SAME persistent profile MUST be rejected!
+        const rDupProf = await cliRun(['open', '-s', 'dup-sess', '--profile', './rel-prof', hostBase + '/auth'], undefined, cfgDir);
+        assert.equal(rDupProf.code, 1);
+        assert.match(rDupProf.err, /Persistent profile is already in use/);
+        const rNavSame = await cliRun(['open', hostBase + '/']);
+        assert.equal(rNavSame.code, 0, rNavSame.err);
+        const rReused = await cliRun(['eval', 'sessionStorage.getItem("reused_key")']);
+        assert.equal(rReused.code, 0, rReused.err);
+        assert.equal(rReused.out.trim(), 'alive-ok', 'Subsequent open without --profile must reuse persistent session');
+        const rBack = await cliRun(['back']);
+        assert.equal(rBack.code, 0, rBack.err);
+        const rBackUrl = await cliRun(['eval', 'location.pathname']);
+        assert.equal(rBackUrl.out.trim(), '/auth');
+        await cliRun(['forward']);
+        await cliRun(['wait', '150']);
+
+        // Verify config.json timeout (450ms) actually takes effect without explicit --timeout!
+        const t0 = Date.now();
+        const rCfgTo = await cliRun(['click', '#never-exists-cfg-timeout']);
+        const elapsed = Date.now() - t0;
+        assert.equal(rCfgTo.code, 1);
+        assert.match(rCfgTo.err, /No element matched selector/);
+        assert.ok(elapsed < 4000, `Expected config.json timeout (450ms) to trigger quickly, took ${elapsed}ms`);
+
+        const rFrames = await cliRun(['frames']);
+        assert.equal(rFrames.code, 0, rFrames.err);
+        assert.match(rFrames.out, /\[cross-origin\]/);
+
+        const rFramesJson = await cliRun(['--json', 'frames']);
+        assert.equal(rFramesJson.code, 0, rFramesJson.err);
+        const fj = JSON.parse(rFramesJson.out);
+        assert.ok(Array.isArray(fj.frames) && fj.frames.some(f => f.crossOrigin));
+
+        const rForceCli = await cliRun(['click', '--force', '#covered-btn']);
+        assert.equal(rForceCli.code, 0, rForceCli.err);
+
+        const rFrameEval = await cliRun(['eval', '--frame', 'WacFrame_Word_0', 'window.editorMarker']);
+        assert.equal(rFrameEval.code, 0, rFrameEval.err);
+        assert.equal(rFrameEval.out.trim(), 'cross-origin-ok');
+
+        // PowerShell-proof eval: stdin (`eval -`), file (`eval --file`), leading `-` and `--`!
+        const rStdin = await cliRun(['eval', '-'], '(() => {\n  const s = "quotes \\"and\\" $vars";\n  return s.length;\n})()');
+        assert.equal(rStdin.code, 0, rStdin.err);
+        assert.equal(rStdin.out.trim(), '18');
+
+        const rFile = await cliRun(['eval', '--file', scriptPath]);
+        assert.equal(rFile.code, 0, rFile.err);
+        assert.equal(rFile.out.trim(), 'bom-ok:42');
+
+        const rNeg = await cliRun(['eval', '-10 + 52']);
+        assert.equal(rNeg.code, 0, rNeg.err);
+        assert.equal(rNeg.out.trim(), '42');
+
+        const rDblDash = await cliRun(['eval', '(() => { let n = 5; return --n; })()']);
+        assert.equal(rDblDash.code, 0, rDblDash.err);
+        assert.equal(rDblDash.out.trim(), '4');
+
+        // Also test literal expression starting with `--` (e.g. unary decrement on a global)
+        const rStartDbl = await cliRun(['eval', 'window.__n = 10; 1']);
+        assert.equal(rStartDbl.code, 0, rStartDbl.err);
+        const rLeadDbl = await cliRun(['eval', '--window.__n']);
+        assert.equal(rLeadDbl.code, 0, rLeadDbl.err);
+        assert.equal(rLeadDbl.out.trim(), '9');
+
+        await cliRun(['close']);
+      } finally {
+        await cliRun(['daemon', 'stop']).catch(() => {});
+        await rm(ddir, { recursive: true, force: true }).catch(() => {});
+      }
+
+      // 4. playwright-peer.js resolves peer dependencies from process.cwd() first, falls back, supports optional, and NEVER swallows transitive MODULE_NOT_FOUND!
+      const fakeProj = await mkdtemp(join(tmpdir(), 'bw-peer-cwd-'));
+      try {
+        await mkdir(join(fakeProj, 'node_modules', 'bw-fake-peer'), { recursive: true });
+        await mkdir(join(fakeProj, 'node_modules', 'bw-broken-peer'), { recursive: true });
+        await writeFile(join(fakeProj, 'package.json'), '{"name":"fake-proj"}');
+        await writeFile(join(fakeProj, 'node_modules', 'bw-fake-peer', 'package.json'), '{"name":"bw-fake-peer","main":"index.js"}');
+        await writeFile(join(fakeProj, 'node_modules', 'bw-fake-peer', 'index.js'), 'module.exports = { resolvedFromCwd: true };');
+        await writeFile(join(fakeProj, 'node_modules', 'bw-broken-peer', 'package.json'), '{"name":"bw-broken-peer","main":"index.js"}');
+        await writeFile(join(fakeProj, 'node_modules', 'bw-broken-peer', 'index.js'), 'require("definitely-missing-transitive-dep-xyz");');
+        const { loadPeer } = await import('../playwright-peer.js');
+        const origCwd = process.cwd();
+        try {
+          process.chdir(fakeProj);
+          const loaded = loadPeer('bw-fake-peer');
+          assert.equal(loaded.resolvedFromCwd, true);
+          assert.equal(loadPeer('bw-nonexistent-optional-peer-xyz', { optional: true }), undefined);
+          assert.throws(() => loadPeer('bw-broken-peer', { optional: true }), /definitely-missing-transitive-dep-xyz/);
+        } finally {
+          process.chdir(origCwd);
+        }
+      } finally {
+        await rm(fakeProj, { recursive: true, force: true }).catch(() => {});
+      }
+    } finally {
+      await new Promise(r => hostSrv.close(r));
+      await new Promise(r => oopifSrv.close(r));
+      await rm(outDir, { recursive: true, force: true });
+      await rm(profDir, { recursive: true, force: true }).catch(() => {});
+      await rm(cfgDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 });

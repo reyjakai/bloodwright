@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,7 +61,7 @@ static void bw_cv_broadcast(bw_cond_t *c) { pthread_cond_broadcast(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { pthread_cond_wait(c, m); }
 #endif
 
-#define BW_APP_VERSION "0.4.0"
+#define BW_APP_VERSION "0.4.1"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16
@@ -80,8 +81,8 @@ static void on_term_signal(int sig) {
 }
 
 // ============================================================================
-// MCP Tool Definitions (23 native MCP tools: full 20-tool Playwright parity
-// plus v0.4.0 browser_console, browser_network, and browser_batch)
+// MCP Tool Definitions (24 native MCP tools: full 20-tool Playwright parity
+// plus browser_frames, browser_console, browser_network, and browser_batch)
 // ============================================================================
 
 static const char *MCP_TOOLS_LIST_JSON =
@@ -98,53 +99,68 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"url\"],\"additionalProperties\":false}},"
 
-"{\"name\":\"browser_snapshot\",\"description\":\"Read an ARIA snapshot. Use refs such as @e1 in later actions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+"{\"name\":\"browser_snapshot\",\"description\":\"Read an ARIA snapshot (including cross-origin iframes with unified @eN refs). Use refs such as @e1 in later actions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"diff\":{\"type\":\"boolean\",\"description\":\"Return only changes since the last snapshot of this tab.\"},"
   "\"interactive\":{\"type\":\"boolean\",\"description\":\"Show only interactive elements.\"},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
-"{\"name\":\"browser_click\",\"description\":\"Click an element.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
+"{\"name\":\"browser_click\",\"description\":\"Click an element (or viewport coordinates x, y). Supports force click for overlay/canvas surfaces and cross-origin frames.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector. Optional when x and y are provided.\"},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
+  "\"force\":{\"type\":\"boolean\",\"description\":\"Bypass actionability/overlay checks and click element center directly.\"},"
+  "\"x\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport X coordinate in CSS pixels (use together with y for coordinate click).\"},"
+  "\"y\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport Y coordinate in CSS pixels (use together with x for coordinate click).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
-"},\"required\":[\"target\"],\"additionalProperties\":false}},"
+"},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_fill\",\"description\":\"Replace the value of an input.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
   "\"value\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Value to set on the input, textarea, or editable element.\"},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"value\"],\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_type\",\"description\":\"Type text into an element one key at a time.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
   "\"text\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Text to type sequentially into the target element.\"},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"text\"],\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_press\",\"description\":\"Press a key in a target or in the active page.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"key\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Key name or chord (e.g. Enter, Tab, ArrowDown, Control+a).\"},"
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"key\"],\"additionalProperties\":false}},"
 
-"{\"name\":\"browser_hover\",\"description\":\"Hover over an element.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
+"{\"name\":\"browser_hover\",\"description\":\"Hover over an element (or viewport coordinates x, y).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector. Optional when x and y are provided.\"},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
+  "\"force\":{\"type\":\"boolean\",\"description\":\"Bypass visibility/overlay checks and hover element center directly.\"},"
+  "\"x\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport X coordinate in CSS pixels (use together with y).\"},"
+  "\"y\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport Y coordinate in CSS pixels (use together with x).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
-"},\"required\":[\"target\"],\"additionalProperties\":false}},"
+"},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_select\",\"description\":\"Select an option by value or label.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
   "\"value\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Option value attribute or visible label to select.\"},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"value\"],\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_text\",\"description\":\"Read visible text from an element or the page.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
-"{\"name\":\"browser_eval\",\"description\":\"Evaluate a JavaScript expression in the active page.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"expression\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"JavaScript expression to evaluate in the active page context.\"},"
+"{\"name\":\"browser_eval\",\"description\":\"Evaluate a JavaScript expression in the active page or a specific same-origin/cross-origin frame.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"expression\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"JavaScript expression to evaluate.\"},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"expression\"],\"additionalProperties\":false}},"
 
@@ -155,6 +171,10 @@ static const char *MCP_TOOLS_LIST_JSON =
 "},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_tabs\",\"description\":\"List tabs in a browser session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
+"},\"additionalProperties\":false}},"
+
+"{\"name\":\"browser_frames\",\"description\":\"List all frames (main, same-origin, and cross-origin OOPIF iframes) in the active tab.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -187,6 +207,7 @@ static const char *MCP_TOOLS_LIST_JSON =
 
 "{\"name\":\"browser_wait\",\"description\":\"Wait for a duration in milliseconds or until an element is visible.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"target\":{\"description\":\"Snapshot ref/Playwright selector to wait for, or duration in milliseconds.\",\"anyOf\":[{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647,\"description\":\"Duration to wait in milliseconds.\"}]},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"timeout\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647,\"description\":\"Milliseconds; 0 disables the timeout.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\"],\"additionalProperties\":false}},"
@@ -554,7 +575,7 @@ static int validate_screenshot_path(const char *raw_path, size_t raw_len, const 
     return 1;
 }
 
-typedef enum { T_STR, T_BOOL, T_INT, T_WAIT_TARGET } ArgKind;
+typedef enum { T_STR, T_BOOL, T_INT, T_NUM, T_WAIT_TARGET } ArgKind;
 typedef struct {
     const char *name;
     ArgKind     kind;
@@ -585,50 +606,65 @@ static const ToolSpec TOOL_SPECS[] = {
     {"browser_snapshot", "snapshot", {
         {"diff", T_BOOL, 0, 0, NULL},
         {"interactive", T_BOOL, 0, 0, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_click", "click", {
-        {"target", T_STR, 1, 8192, NULL},
+        {"target", T_STR, 0, 8192, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
+        {"force", T_BOOL, 0, 0, NULL},
+        {"x", T_NUM, 0, 0, NULL},
+        {"y", T_NUM, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_fill", "fill", {
         {"target", T_STR, 1, 8192, NULL},
         {"value", T_STR, 1, 65536, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_type", "type", {
         {"target", T_STR, 1, 8192, NULL},
         {"text", T_STR, 1, 65536, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_press", "press", {
         {"key", T_STR, 1, 65536, NULL},
         {"target", T_STR, 0, 8192, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_hover", "hover", {
-        {"target", T_STR, 1, 8192, NULL},
+        {"target", T_STR, 0, 8192, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
+        {"force", T_BOOL, 0, 0, NULL},
+        {"x", T_NUM, 0, 0, NULL},
+        {"y", T_NUM, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_select", "select", {
         {"target", T_STR, 1, 8192, NULL},
         {"value", T_STR, 1, 65536, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_text", "text", {
         {"target", T_STR, 0, 8192, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_eval", "eval", {
         {"expression", T_STR, 1, 65536, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -639,6 +675,10 @@ static const ToolSpec TOOL_SPECS[] = {
         {NULL, T_STR, 0, 0, NULL}
     }},
     {"browser_tabs", "tabs", {
+        {"session", T_STR, 0, 256, NULL},
+        {NULL, T_STR, 0, 0, NULL}
+    }},
+    {"browser_frames", "frames", {
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -671,6 +711,7 @@ static const ToolSpec TOOL_SPECS[] = {
     }},
     {"browser_wait", "wait", {
         {"target", T_WAIT_TARGET, 1, 8192, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
         {"timeout", T_INT, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
@@ -761,6 +802,8 @@ static int validate_tool_args(const ToolSpec *spec, const BwJson *args, char *er
             ok = (val && val->type == BW_J_BOOL);
         } else if (rule->kind == T_INT) {
             ok = is_valid_nonneg_int(val, 2147483647LL);
+        } else if (rule->kind == T_NUM) {
+            ok = (val && val->type == BW_J_NUM && isfinite(val->u.n) && val->u.n >= -100000.0 && val->u.n <= 100000.0);
         } else if (rule->kind == T_WAIT_TARGET) {
             ok = (val && val->type == BW_J_STR && val->u.str.len <= rule->max_len) ||
                  is_valid_nonneg_int(val, 2147483647LL);
@@ -777,6 +820,7 @@ typedef struct {
     char def_session[256];
     char def_engine[32];
     char def_cdp_url[8192];
+    char def_profile[1024];
     int  has_def_headless;
     int  def_headless;
     int  def_timeout;
@@ -808,6 +852,25 @@ static int build_validated_mcp_params(const ToolSpec *spec, const BwJson *raw_ar
                                       BwJson **out_eff, char *err, size_t err_cap) {
     *out_eff = NULL;
     if (!validate_tool_args(spec, raw_args, err, err_cap)) return 0;
+
+    // Enforce target-or-(x,y) requirement for click / hover (mutually exclusive!)
+    if (strcmp(spec->method, "click") == 0 || strcmp(spec->method, "hover") == 0) {
+        int has_t = bw_json_has(raw_args, "target");
+        int has_x = bw_json_has(raw_args, "x");
+        int has_y = bw_json_has(raw_args, "y");
+        if (has_x != has_y) {
+            snprintf(err, err_cap, "Invalid tool arguments: x and y must both be provided together");
+            return 0;
+        }
+        if (has_t && has_x) {
+            snprintf(err, err_cap, "Invalid tool arguments: provide either target or x/y coordinates, not both");
+            return 0;
+        }
+        if (!has_t && !(has_x && has_y)) {
+            snprintf(err, err_cap, "Missing required tool argument: target (or x and y)");
+            return 0;
+        }
+    }
 
     // Enforce extra bounds for console/network limit (1..256)
     if (strcmp(spec->method, "console") == 0 || strcmp(spec->method, "network") == 0) {
@@ -1348,6 +1411,9 @@ static McpSessionSlot *mcp_get_or_create_slot_locked(McpRuntime *rt, const char 
     snprintf(slot->name, sizeof(slot->name), "%s", sname);
     slot->rt = rt;
     bw_engine_init(&slot->eng, NULL);
+    if (rt->cfg.def_profile[0]) {
+        snprintf(slot->eng.default_profile, sizeof(slot->eng.default_profile), "%s", rt->cfg.def_profile);
+    }
     slot->eng.cancel_cb = mcp_slot_cancel_check;
     slot->eng.cancel_ud = slot;
     slot->eng.warm_pool = rt->warm_pool;
@@ -1502,6 +1568,31 @@ static void submit_single_mcp_req(McpRuntime *rt, const BwJson *req, McpBatch *b
         else mcp_write_line_sync(rt, eb.data, eb.len);
         bw_buf_free(&eb);
         return;
+    }
+
+    // Prevent two concurrent MCP sessions from colliding on Chrome's SingletonLock
+    // when a persistent profile is configured on the server (via --profile, env, or config.json).
+    if (strcmp(tname, "browser_open") == 0 || strcmp(tname, "browser_batch") == 0) {
+        const char *prof = rt->cfg.def_profile[0] ? rt->cfg.def_profile : getenv("BLOODWRIGHT_PROFILE");
+        if (prof && prof[0]) {
+            for (int i = 0; i < rt->session_count; i++) {
+                if (strcmp(rt->sessions[i]->name, sname) != 0 &&
+                    (rt->sessions[i]->busy || rt->sessions[i]->eng.count > 0 ||
+                     mcp_has_queued_for_session_locked(rt, rt->sessions[i]->name))) {
+                    bw_mu_unlock(&rt->mu);
+                    bw_json_free(cloned);
+                    free(w);
+                    BwBuf eb;
+                    bw_buf_init(&eb, 256);
+                    write_mcp_tool_err(&eb, bw_json_get(req, "id"),
+                        "Persistent profile is already in use by another active session; close it before opening a second session");
+                    if (batch) mcp_batch_complete_slot(rt, batch, batch_slot, eb.data, eb.len);
+                    else mcp_write_line_sync(rt, eb.data, eb.len);
+                    bw_buf_free(&eb);
+                    return;
+                }
+            }
+        }
     }
 
     McpSessionSlot *slot = mcp_get_or_create_slot_locked(rt, sname);
@@ -1660,6 +1751,7 @@ done:
 int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
                    const uint8_t *engine, size_t engine_len,
                    const uint8_t *cdp_url, size_t cdp_len,
+                   const uint8_t *profile, size_t profile_len,
                    int32_t headed, int32_t timeout_ms, int32_t warm) {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
@@ -1686,6 +1778,10 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
         size_t n = cdp_len < sizeof(rt->cfg.def_cdp_url) - 1 ? cdp_len : sizeof(rt->cfg.def_cdp_url) - 1;
         memcpy(rt->cfg.def_cdp_url, cdp_url, n);
     }
+    if (profile && profile_len) {
+        size_t n = profile_len < sizeof(rt->cfg.def_profile) - 1 ? profile_len : sizeof(rt->cfg.def_profile) - 1;
+        memcpy(rt->cfg.def_profile, profile, n);
+    }
     if (headed) { rt->cfg.has_def_headless = 1; rt->cfg.def_headless = 0; }
     rt->cfg.def_timeout = timeout_ms;
     const char *allow = getenv("BLOODWRIGHT_MCP_ALLOW_UNSAFE_URLS");
@@ -1705,8 +1801,18 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
     }
 
     const char *env_warm = getenv("BLOODWRIGHT_WARM");
+    const char *env_prof = getenv("BLOODWRIGHT_PROFILE");
+    BwUserConfig mcp_ucfg;
+    bw_load_user_config(&mcp_ucfg);
+    if (!rt->cfg.def_profile[0] && env_prof && env_prof[0]) {
+        snprintf(rt->cfg.def_profile, sizeof(rt->cfg.def_profile), "%s", env_prof);
+    } else if (!rt->cfg.def_profile[0] && mcp_ucfg.profile[0]) {
+        snprintf(rt->cfg.def_profile, sizeof(rt->cfg.def_profile), "%s", mcp_ucfg.profile);
+    }
+    int has_any_prof = (rt->cfg.def_profile[0] != '\0');
+    int cfg_headed = (mcp_ucfg.has_headed && mcp_ucfg.headed);
     int enable_warm = (warm != 0) || (env_warm && strcmp(env_warm, "1") == 0);
-    if (enable_warm && !headed && !rt->cfg.def_cdp_url[0]) {
+    if (enable_warm && !headed && !cfg_headed && !rt->cfg.def_cdp_url[0] && !has_any_prof) {
         rt->warm_pool = bw_warm_pool_create(NULL, rt->cfg.def_engine[0] ? rt->cfg.def_engine : "auto");
     }
 
@@ -2236,7 +2342,10 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     BwEngine eng;
     bw_engine_init(&eng, profile_dir);
     const char *env_warm = getenv("BLOODWRIGHT_WARM");
-    if (warm != 0 || (env_warm && strcmp(env_warm, "1") == 0)) {
+    const char *env_prof = getenv("BLOODWRIGHT_PROFILE");
+    int has_any_prof = (env_prof && env_prof[0]) || (eng.user_cfg.profile[0] != '\0');
+    int cfg_headed = (eng.user_cfg.has_headed && eng.user_cfg.headed);
+    if ((warm != 0 || (env_warm && strcmp(env_warm, "1") == 0)) && !has_any_prof && !cfg_headed) {
         eng.warm_pool = bw_warm_pool_create(profile_dir, "auto");
     }
 

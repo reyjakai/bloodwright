@@ -30,6 +30,11 @@ int64_t bw_prepare_batch_params(const uint8_t *path, size_t path_len,
                                 int32_t timeout_ms, int32_t has_timeout,
                                 int32_t continue_on_err);
 
+// Reads a raw UTF-8 text source from file path or stdin (when path == "-") for `eval --file` / `eval -`.
+// Stores bytes in internal response storage (capped with daemon envelope headroom).
+// Returns byte length >= 0 on success, or -1 on error (with error message stored in last response).
+int64_t bw_read_text_source(const uint8_t *path, size_t path_len);
+
 // Writes bytes directly to stdout/stderr without extra buffering overhead.
 int32_t bw_write_stdout(const uint8_t *buf, size_t len);
 int32_t bw_write_stderr(const uint8_t *buf, size_t len);
@@ -47,6 +52,7 @@ int32_t bw_exec_passthrough(const uint8_t *args_nul_sep, size_t args_len);
 int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
                    const uint8_t *engine, size_t engine_len,
                    const uint8_t *cdp_url, size_t cdp_len,
+                   const uint8_t *profile, size_t profile_len,
                    int32_t headed, int32_t timeout_ms, int32_t warm);
 
 // Runs the 100% native Bloodwright daemon server (zero Node.js).

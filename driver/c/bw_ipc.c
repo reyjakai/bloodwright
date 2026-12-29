@@ -190,6 +190,60 @@ int64_t bw_prepare_batch_params(const uint8_t *path, size_t path_len,
     return out_len;
 }
 
+int64_t bw_read_text_source(const uint8_t *path, size_t path_len) {
+    // Reserve headroom for JSON escaping + daemon RPC envelope
+    const size_t MAX_SRC = 524288;
+    if (!path || path_len == 0) { set_err("Missing input path"); return -1; }
+    FILE *f = NULL;
+    int close_f = 0;
+    if (path_len == 1 && path[0] == '-') {
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+#endif
+        f = stdin;
+    } else {
+        char pbuf[4096];
+        if (path_len >= sizeof(pbuf)) { set_err("Input path exceeds maximum length"); return -1; }
+        memcpy(pbuf, path, path_len);
+        pbuf[path_len] = '\0';
+        f = fopen(pbuf, "rb");
+        if (!f) { set_err("Failed to open input file"); return -1; }
+        close_f = 1;
+    }
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { if (close_f) fclose(f); set_err("Out of memory"); return -1; }
+    char chunk[8192];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (len + got > MAX_SRC) {
+            free(buf);
+            if (close_f) fclose(f);
+            set_err("Expression input exceeds 512 KiB limit");
+            return -1;
+        }
+        if (len + got + 1 > cap) {
+            while (len + got + 1 > cap) cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); if (close_f) fclose(f); set_err("Out of memory"); return -1; }
+            buf = nb;
+        }
+        memcpy(buf + len, chunk, got);
+        len += got;
+    }
+    int read_err = ferror(f);
+    if (close_f) fclose(f);
+    if (read_err) { free(buf); set_err("Error reading expression input"); return -1; }
+    // Strip UTF-8 BOM if present (common on Windows PowerShell Set-Content)
+    size_t start = 0;
+    if (len >= 3 && (unsigned char)buf[0] == 0xEF && (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF) {
+        start = 3;
+    }
+    set_resp(buf + start, len - start);
+    free(buf);
+    return (int64_t)(len - start);
+}
+
 int32_t bw_write_stdout(const uint8_t *buf, size_t len) {
     if (!buf || len == 0) return 1;
 #ifdef _WIN32
@@ -486,9 +540,18 @@ static int64_t try_single_rpc(const char *dir, const char *req_id, const char *m
     const char *token = NULL;
 #endif
 
-    // Build JSON-RPC line
+    // Build JSON-RPC line (enforce daemon 1 MiB line limit cleanly before sending!)
     size_t pl = strlen(params_json);
     size_t cap = pl + strlen(req_id) + strlen(method) + 256;
+    if (cap > 1048576) {
+#ifdef _WIN32
+        closesocket(s);
+#else
+        close(s);
+#endif
+        set_err("Request exceeds 1 MiB daemon limit");
+        return -2;
+    }
     char *payload = (char *)malloc(cap);
     if (!payload) {
 #ifdef _WIN32
@@ -617,6 +680,11 @@ int64_t bw_daemon_call(const uint8_t *daemon_dir, size_t dir_len,
     memcpy(dir, daemon_dir, dl); dir[dl] = '\0';
     memcpy(idb, req_id, il);     idb[il] = '\0';
     memcpy(meth, method, ml);    meth[ml] = '\0';
+
+    if (params_len + id_len + method_len + 256 > 1048576) {
+        set_err("Request exceeds 1 MiB daemon limit");
+        return -2;
+    }
 
     char *pjson = (char *)malloc(params_len + 1);
     if (!pjson) { set_err("Out of memory"); return -2; }

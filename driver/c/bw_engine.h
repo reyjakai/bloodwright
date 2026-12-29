@@ -29,6 +29,32 @@ typedef struct {
 } BwNetEntry;
 
 typedef struct {
+    char    target_id[128];
+    char    session_id[128];
+    char    parent_session_id[128];
+    char    url[2048];
+    char    title[512];
+    char    name[256];
+    int     attached_ready;
+    int64_t rt_context_id;
+    int64_t main_context_id;
+} BwOopif;
+
+typedef struct {
+    char    frame_id[128];
+    int64_t main_context_id;
+    int64_t rt_context_id;
+} BwFrameCtx;
+
+typedef struct {
+    int  start_ref;
+    int  end_ref;
+    int  is_oopif;        // 1 for out-of-process OOPIF, 0 for main / in-process frame
+    int  is_cross_origin; // 1 for either OOPIF or in-process cross-origin iframe
+    char frame_id[128];   // stable frameId / OOPIF targetId
+} BwRefRange;
+
+typedef struct {
     char            target_id[128];
     char            session_id[128];
     char            frame_id[128];
@@ -39,8 +65,21 @@ typedef struct {
     int             refcount;
     int             is_fresh_target;
     int64_t         rt_context_id;
+    int64_t         main_context_id;
     BwAriaSnapshot  last_snap;
     int             has_snap;
+    // Cross-origin iframes (OOPIFs) auto-attached via Target.setAutoAttach (0 bytes until first OOPIF)
+    BwOopif        *oopifs;
+    size_t          oopif_count;
+    size_t          oopif_cap;
+    // Same-origin subframe execution context cache (0 bytes until first subframe)
+    BwFrameCtx     *frame_ctxs;
+    size_t          frame_ctx_count;
+    size_t          frame_ctx_cap;
+    // Snapshot ref -> frame routing ranges (0 bytes when no OOPIF refs present)
+    BwRefRange     *ref_ranges;
+    size_t          ref_range_count;
+    size_t          ref_range_cap;
     // Lazily allocated per-tab console & network ring buffers (0 bytes until first event)
     BwConsoleEntry *console_ring;
     size_t          console_head;
@@ -64,6 +103,7 @@ typedef struct {
     char            opt_engine[32];
     char            opt_exec[4096];
     char            opt_cdp_url[8192];
+    char            opt_profile[1024];
     int             opt_headless;
 
     BwTab         **tabs;
@@ -100,6 +140,8 @@ struct BwEngine {
     size_t          count;
     size_t          cap;
     char            profile_dir[4096];
+    char            default_profile[1024]; // optional trusted persistent profile (e.g. from mcp --profile or config.json)
+    BwUserConfig    user_cfg;              // loaded once at engine init (zero per-open disk I/O)
     BwCancelCheckFn cancel_cb;
     void           *cancel_ud;
     BwWarmPool     *warm_pool;  // optional shared standby browser pool (--warm / BLOODWRIGHT_WARM=1)

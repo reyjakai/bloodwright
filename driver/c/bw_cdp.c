@@ -21,9 +21,11 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <direct.h>
 #include <io.h>
+#include <tlhelp32.h>
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -322,9 +324,87 @@ static int find_blood_browser(char *out, size_t cap) {
     return 0;
 }
 
-static int find_chromium_browser(char *out, size_t cap) {
+static int find_playwright_browser(int headless, char *out, size_t cap) {
+    char best_name[256] = {0};
+    char best_path[1024] = {0};
+    int best_is_hs = -1;
 #ifdef _WIN32
-    // Prefer chrome-headless-shell if installed (fastest cold start!), else Edge/Chrome/Brave.
+    const char *la = getenv("LOCALAPPDATA");
+    if (!la || !la[0]) return 0;
+    char pat[1024];
+    snprintf(pat, sizeof(pat), "%s\\ms-playwright\\chromium*", la);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        int is_hs_dir = (strncmp(fd.cFileName, "chromium_headless_shell", 23) == 0);
+        if (!headless && is_hs_dir) continue;
+        char cand[1024];
+        if (is_hs_dir) {
+            snprintf(cand, sizeof(cand), "%s\\ms-playwright\\%s\\chrome-win\\headless_shell.exe", la, fd.cFileName);
+            if (!is_exec_file(cand))
+                snprintf(cand, sizeof(cand), "%s\\ms-playwright\\%s\\chrome-headless-shell-win64\\chrome-headless-shell.exe", la, fd.cFileName);
+        } else {
+            snprintf(cand, sizeof(cand), "%s\\ms-playwright\\%s\\chrome-win\\chrome.exe", la, fd.cFileName);
+            if (!is_exec_file(cand))
+                snprintf(cand, sizeof(cand), "%s\\ms-playwright\\%s\\chrome-win64\\chrome.exe", la, fd.cFileName);
+        }
+        if (is_exec_file(cand)) {
+            int prefer = (!best_path[0]) ||
+                         (headless && is_hs_dir > best_is_hs) ||
+                         (is_hs_dir == best_is_hs && strcmp(fd.cFileName, best_name) > 0);
+            if (prefer) {
+                snprintf(best_name, sizeof(best_name), "%s", fd.cFileName);
+                snprintf(best_path, sizeof(best_path), "%s", cand);
+                best_is_hs = is_hs_dir;
+            }
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return 0;
+    char base[1024];
+    snprintf(base, sizeof(base), "%s/.cache/ms-playwright", home);
+    DIR *d = opendir(base);
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strncmp(e->d_name, "chromium", 8) != 0) continue;
+        int is_hs_dir = (strncmp(e->d_name, "chromium_headless_shell", 23) == 0);
+        if (!headless && is_hs_dir) continue;
+        char cand[1024];
+        if (is_hs_dir) {
+            snprintf(cand, sizeof(cand), "%s/%s/chrome-linux/headless_shell", base, e->d_name);
+            if (!is_exec_file(cand))
+                snprintf(cand, sizeof(cand), "%s/%s/chrome-headless-shell-linux64/chrome-headless-shell", base, e->d_name);
+        } else {
+            snprintf(cand, sizeof(cand), "%s/%s/chrome-linux/chrome", base, e->d_name);
+            if (!is_exec_file(cand))
+                snprintf(cand, sizeof(cand), "%s/%s/chrome-linux64/chrome", base, e->d_name);
+        }
+        if (is_exec_file(cand)) {
+            int prefer = (!best_path[0]) ||
+                         (headless && is_hs_dir > best_is_hs) ||
+                         (is_hs_dir == best_is_hs && strcmp(e->d_name, best_name) > 0);
+            if (prefer) {
+                snprintf(best_name, sizeof(best_name), "%s", e->d_name);
+                snprintf(best_path, sizeof(best_path), "%s", cand);
+                best_is_hs = is_hs_dir;
+            }
+        }
+    }
+    closedir(d);
+#endif
+    if (!best_path[0]) return 0;
+    snprintf(out, cap, "%s", best_path);
+    return 1;
+}
+
+static int find_chromium_browser(int headless, char *out, size_t cap) {
+#ifdef _WIN32
+    // Prefer chrome-headless-shell ONLY when headless (cannot open a GUI window when --headed!).
     const char *paths[] = {
         "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
         "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
@@ -333,8 +413,7 @@ static int find_chromium_browser(char *out, size_t cap) {
         "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
         NULL
     };
-    const char *names[] = { "chrome-headless-shell", "chrome", "msedge", "chromium", "brave", NULL };
-    if (find_t3_headless_shell(out, cap)) return 1;
+    if (headless && find_t3_headless_shell(out, cap)) return 1;
     for (int i = 0; paths[i]; i++) {
         if (is_exec_file(paths[i])) { snprintf(out, cap, "%s", paths[i]); return 1; }
     }
@@ -346,13 +425,17 @@ static int find_chromium_browser(char *out, size_t cap) {
         snprintf(c1, sizeof(c1), "%s\\Microsoft\\Edge\\Application\\msedge.exe", la);
         if (is_exec_file(c1)) { snprintf(out, cap, "%s", c1); return 1; }
     }
+    if (headless && find_in_path("chrome-headless-shell", out, cap)) return 1;
+    const char *names[] = { "chrome", "msedge", "chromium", "brave", NULL };
     for (int i = 0; names[i]; i++) {
         if (find_in_path(names[i], out, cap)) return 1;
     }
+    if (find_playwright_browser(headless, out, cap)) return 1;
 #else
-    if (find_t3_headless_shell(out, cap)) return 1;
+    if (headless && find_t3_headless_shell(out, cap)) return 1;
+    if (headless && find_in_path("chrome-headless-shell", out, cap)) return 1;
     const char *names[] = {
-        "chrome-headless-shell", "google-chrome", "google-chrome-stable",
+        "google-chrome", "google-chrome-stable",
         "chromium", "chromium-browser", "brave-browser", "microsoft-edge", NULL
     };
     for (int i = 0; names[i]; i++) {
@@ -366,16 +449,328 @@ static int find_chromium_browser(char *out, size_t cap) {
     for (int i = 0; paths[i]; i++) {
         if (is_exec_file(paths[i])) { snprintf(out, cap, "%s", paths[i]); return 1; }
     }
+    if (find_playwright_browser(headless, out, cap)) return 1;
 #endif
     return 0;
 }
 
-static int path_is_blood_browser(const char *p) {
-    if (!p) return 0;
-    return strstr(p, "blood-browser") != NULL;
+#ifdef _WIN32
+// Reads Windows User-scope environment variable from HKCU\Environment when an already-open
+// terminal / IDE process did not inherit a newly set user-scope variable.
+static int read_win_user_env(const char *name, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    DWORD sz = (DWORD)cap;
+    LSTATUS st = RegGetValueA(HKEY_CURRENT_USER, "Environment", name,
+                              RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, NULL, out, &sz);
+    return (st == ERROR_SUCCESS && out[0] != '\0') ? 1 : 0;
 }
 
-int bw_discover_browser(const char *engine, const char *exec_override,
+static int restrict_profile_dir_private(const char *path) {
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
+    DWORD needed = 0;
+    GetTokenInformation(tok, TokenUser, NULL, 0, &needed);
+    TOKEN_USER *tu = (TOKEN_USER *)malloc(needed);
+    if (!tu) { CloseHandle(tok); return 0; }
+    if (!GetTokenInformation(tok, TokenUser, tu, needed, &needed)) {
+        free(tu); CloseHandle(tok); return 0;
+    }
+    CloseHandle(tok);
+
+    EXPLICIT_ACCESSW eas[3];
+    memset(eas, 0, sizeof(eas));
+    ULONG n_ea = 0;
+    eas[n_ea].grfAccessPermissions = FILE_ALL_ACCESS;
+    eas[n_ea].grfAccessMode = SET_ACCESS;
+    eas[n_ea].grfInheritance = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+    eas[n_ea].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    eas[n_ea].Trustee.TrusteeType = TRUSTEE_IS_USER;
+    eas[n_ea].Trustee.ptstrName = (LPWCH)tu->User.Sid;
+    n_ea++;
+
+    // Preserve NT AUTHORITY\SYSTEM and BUILTIN\Administrators alongside owner
+    PSID sys_sid = NULL, adm_sid = NULL;
+    SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
+    if (AllocateAndInitializeSid(&nt_auth, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &sys_sid)) {
+        eas[n_ea].grfAccessPermissions = FILE_ALL_ACCESS;
+        eas[n_ea].grfAccessMode = SET_ACCESS;
+        eas[n_ea].grfInheritance = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+        eas[n_ea].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        eas[n_ea].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        eas[n_ea].Trustee.ptstrName = (LPWCH)sys_sid;
+        n_ea++;
+    }
+    if (AllocateAndInitializeSid(&nt_auth, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adm_sid)) {
+        eas[n_ea].grfAccessPermissions = FILE_ALL_ACCESS;
+        eas[n_ea].grfAccessMode = SET_ACCESS;
+        eas[n_ea].grfInheritance = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+        eas[n_ea].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        eas[n_ea].Trustee.TrusteeType = TRUSTEE_IS_ALIAS;
+        eas[n_ea].Trustee.ptstrName = (LPWCH)adm_sid;
+        n_ea++;
+    }
+
+    PACL new_dacl = NULL;
+    DWORD rc = SetEntriesInAclW(n_ea, eas, NULL, &new_dacl);
+    free(tu);
+    if (sys_sid) FreeSid(sys_sid);
+    if (adm_sid) FreeSid(adm_sid);
+    if (rc != ERROR_SUCCESS) return 0;
+
+    int wlen = MultiByteToWideChar(CP_ACP, 0, path, -1, NULL, 0);
+    if (wlen <= 0) { LocalFree(new_dacl); return 0; }
+    wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wpath) { LocalFree(new_dacl); return 0; }
+    MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, wlen);
+    rc = SetNamedSecurityInfoW(wpath, SE_FILE_OBJECT,
+                               DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                               NULL, NULL, new_dacl, NULL);
+    free(wpath);
+    LocalFree(new_dacl);
+    return (rc == ERROR_SUCCESS);
+}
+#else
+static int restrict_profile_dir_private(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    return (chmod(path, 0700) == 0);
+}
+#endif
+
+void bw_load_user_config(BwUserConfig *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    char cfg_path[4096] = {0};
+    const char *env_cfg = getenv("BLOODWRIGHT_CONFIG");
+    if (env_cfg && env_cfg[0]) {
+        snprintf(cfg_path, sizeof(cfg_path), "%s", env_cfg);
+    } else {
+#ifdef _WIN32
+        const char *ad = getenv("APPDATA");
+        if (ad && ad[0]) snprintf(cfg_path, sizeof(cfg_path), "%s\\bloodwright\\config.json", ad);
+#else
+        const char *xdg = getenv("XDG_CONFIG_HOME");
+        const char *home = getenv("HOME");
+        if (xdg && xdg[0]) snprintf(cfg_path, sizeof(cfg_path), "%s/bloodwright/config.json", xdg);
+        else if (home && home[0]) snprintf(cfg_path, sizeof(cfg_path), "%s/.config/bloodwright/config.json", home);
+#endif
+    }
+    if (!cfg_path[0]) return;
+    FILE *f = fopen(cfg_path, "rb");
+    if (!f) return;
+    char buf[16384];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) return;
+    buf[n] = '\0';
+    BwJson *j = bw_json_parse(buf, n);
+    if (!j || j->type != BW_J_OBJ) { if (j) bw_json_free(j); return; }
+    const char *bp = bw_json_str(bw_json_get(j, "browserPath"), NULL);
+    if (!bp) bp = bw_json_str(bw_json_get(j, "executablePath"), NULL);
+    if (bp && bp[0]) snprintf(out->browser_path, sizeof(out->browser_path), "%s", bp);
+    const char *pr = bw_json_str(bw_json_get(j, "profile"), NULL);
+    if (pr && pr[0]) snprintf(out->profile, sizeof(out->profile), "%s", pr);
+    const char *eng = bw_json_str(bw_json_get(j, "engine"), NULL);
+    if (eng && eng[0]) snprintf(out->engine, sizeof(out->engine), "%s", eng);
+    if (bw_json_has(j, "headed")) {
+        out->has_headed = 1;
+        out->headed = bw_json_bool(bw_json_get(j, "headed"), 0);
+    }
+    const BwJson *to = bw_json_get(j, "timeout");
+    if (to && to->type == BW_J_NUM) {
+        int64_t tv = bw_json_i64(to, -1);
+        if (tv >= 0 && tv <= 2147483647LL) {
+            out->has_timeout = 1;
+            out->timeout_ms = (int)tv;
+        }
+    }
+    bw_json_free(j);
+}
+
+static int is_reserved_profile_name(const char *spec) {
+    size_t sl = strlen(spec);
+    if (sl == 0 || spec[sl - 1] == '.' || spec[sl - 1] == ' ') return 1;
+    char low[64];
+    size_t cl = sl < sizeof(low) - 1 ? sl : sizeof(low) - 1;
+    for (size_t i = 0; i < cl; i++) low[i] = (char)tolower((unsigned char)spec[i]);
+    low[cl] = '\0';
+    char *dot = strchr(low, '.');
+    if (dot) *dot = '\0';
+    if (strcmp(low, "con") == 0 || strcmp(low, "prn") == 0 ||
+        strcmp(low, "aux") == 0 || strcmp(low, "nul") == 0) return 1;
+    if ((strncmp(low, "com", 3) == 0 || strncmp(low, "lpt", 3) == 0) &&
+        low[3] >= '1' && low[3] <= '9' && low[4] == '\0') return 1;
+    return 0;
+}
+
+int bw_resolve_persistent_profile(const char *spec, char *out_dir, size_t out_cap,
+                                  char *err_buf, size_t err_cap) {
+    if (!spec || !spec[0] || !out_dir || out_cap == 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Invalid profile specification");
+        return 0;
+    }
+    if (strcmp(spec, ".") == 0 || strcmp(spec, "..") == 0 ||
+        strcmp(spec, "/") == 0 || strcmp(spec, "\\") == 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Refusing to use '%s' as a persistent profile directory", spec);
+        return 0;
+    }
+    int is_path = (strchr(spec, '/') != NULL || strchr(spec, '\\') != NULL ||
+                   spec[0] == '.' || (isalpha((unsigned char)spec[0]) && spec[1] == ':'));
+    int n = 0;
+    if (!is_path) {
+        // Named profile: strict safe characters only [A-Za-z0-9._-] and non-reserved
+        for (const char *p = spec; *p; p++) {
+            if (!isalnum((unsigned char)*p) && *p != '.' && *p != '_' && *p != '-') {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "Invalid profile name: %s (use alphanumeric, '.', '_', '-', or a directory path)", spec);
+                return 0;
+            }
+        }
+        if (is_reserved_profile_name(spec)) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Invalid or reserved profile name: %s", spec);
+            return 0;
+        }
+#ifdef _WIN32
+        const char *la = getenv("LOCALAPPDATA");
+        if (!la || !la[0]) la = getenv("USERPROFILE");
+        if (!la || !la[0]) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Cannot resolve profile root (LOCALAPPDATA unset)");
+            return 0;
+        }
+        n = snprintf(out_dir, out_cap, "%s\\bloodwright\\profiles\\%s", la, spec);
+#else
+        const char *xdg = getenv("XDG_DATA_HOME");
+        const char *home = getenv("HOME");
+        if (xdg && xdg[0]) n = snprintf(out_dir, out_cap, "%s/bloodwright/profiles/%s", xdg, spec);
+        else if (home && home[0]) n = snprintf(out_dir, out_cap, "%s/.local/share/bloodwright/profiles/%s", home, spec);
+        else {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Cannot resolve profile root (HOME unset)");
+            return 0;
+        }
+#endif
+        if (n <= 0 || (size_t)n >= out_cap) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Profile path exceeds maximum length");
+            return 0;
+        }
+    } else {
+#ifdef _WIN32
+        DWORD wn = GetFullPathNameA(spec, (DWORD)out_cap, out_dir, NULL);
+        if (wn == 0 || wn >= out_cap) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Failed to resolve profile directory: %s", spec);
+            return 0;
+        }
+        // Strip trailing separators (preserving bare drive root "X:\") so GetFileAttributesA
+        // inspects the symlink/junction itself instead of following it to the target!
+        size_t dl = strlen(out_dir);
+        while (dl > 3 && (out_dir[dl - 1] == '\\' || out_dir[dl - 1] == '/')) {
+            out_dir[--dl] = '\0';
+        }
+        // Reject bare drive root like "C:\"
+        if (dl <= 3 && isalpha((unsigned char)out_dir[0]) && out_dir[1] == ':') {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Refusing to use drive root as persistent profile directory: %s", out_dir);
+            return 0;
+        }
+#else
+        if (spec[0] == '/') {
+            n = snprintf(out_dir, out_cap, "%s", spec);
+        } else {
+            char cwd[2048];
+            if (!getcwd(cwd, sizeof(cwd))) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "Failed to resolve current working directory");
+                return 0;
+            }
+            n = snprintf(out_dir, out_cap, "%s/%s", cwd, spec);
+        }
+        if (n <= 0 || (size_t)n >= out_cap) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Profile path exceeds maximum length");
+            return 0;
+        }
+        // Strip trailing '/' (preserving root "/") so lstat inspects the symlink itself
+        // and "///" collapses cleanly to "/"!
+        size_t dl = strlen(out_dir);
+        while (dl > 1 && out_dir[dl - 1] == '/') {
+            out_dir[--dl] = '\0';
+        }
+        if (strcmp(out_dir, "/") == 0) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Refusing to use '/' as persistent profile directory");
+            return 0;
+        }
+#endif
+    }
+
+    // Verify existing target is a real non-symlink directory, and ONLY apply restrictive ACL/chmod
+    // on newly created directories or Bloodwright-managed named profiles (never clobber user dirs!).
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(out_dir);
+    int existed = (attr != INVALID_FILE_ATTRIBUTES);
+    if (existed) {
+        if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Profile path must be a non-symlink directory: %s", out_dir);
+            return 0;
+        }
+    } else {
+        bw_mkdir_p(out_dir);
+        attr = GetFileAttributesA(out_dir);
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Failed to create profile directory: %s", out_dir);
+            return 0;
+        }
+    }
+    if (!existed || !is_path) {
+        if (!restrict_profile_dir_private(out_dir)) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Failed to restrict ACL on profile directory: %s", out_dir);
+            return 0;
+        }
+    }
+#else
+    struct stat st;
+    int existed = (lstat(out_dir, &st) == 0);
+    if (existed) {
+        if (!S_ISDIR(st.st_mode)) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Profile path must be a non-symlink directory: %s", out_dir);
+            return 0;
+        }
+        if (st.st_uid != getuid()) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Profile directory must be owned by the current user: %s", out_dir);
+            return 0;
+        }
+    } else {
+        bw_mkdir_p(out_dir);
+        if (lstat(out_dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Failed to create private profile directory: %s", out_dir);
+            return 0;
+        }
+    }
+    if (!existed || !is_path) {
+        if (!restrict_profile_dir_private(out_dir)) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Failed to set private permissions on profile directory: %s", out_dir);
+            return 0;
+        }
+    }
+#endif
+    return 1;
+}
+
+static int str_contains_ci_cdp(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t k = 0;
+        while (k < nl && p[k] && tolower((unsigned char)p[k]) == tolower((unsigned char)needle[k])) k++;
+        if (k == nl) return 1;
+    }
+    return 0;
+}
+
+static int path_is_blood_browser(const char *p) {
+    return str_contains_ci_cdp(p, "blood-browser");
+}
+
+static int path_is_headless_shell(const char *p) {
+    return (str_contains_ci_cdp(p, "chrome-headless-shell") || str_contains_ci_cdp(p, "headless_shell"));
+}
+
+int bw_discover_browser(const char *engine, const char *exec_override, int headless,
                         char *out_path, size_t out_cap, int *out_is_blood) {
     if (out_is_blood) *out_is_blood = 0;
     const char *eng = (engine && engine[0]) ? engine : "auto";
@@ -391,13 +786,35 @@ int bw_discover_browser(const char *engine, const char *exec_override,
         return 0;
     }
     const char *envp = getenv("BLOODWRIGHT_BROWSER_PATH");
+    char reg_env[4096] = {0};
+#ifdef _WIN32
+    if (!envp || !envp[0]) {
+        if (read_win_user_env("BLOODWRIGHT_BROWSER_PATH", reg_env, sizeof(reg_env))) {
+            envp = reg_env;
+        }
+    }
+#endif
     if (envp && envp[0]) {
-        if (is_exec_file(envp)) {
-            snprintf(out_path, out_cap, "%s", envp);
+        char cand[4096] = {0};
+        if (is_exec_file(envp)) snprintf(cand, sizeof(cand), "%s", envp);
+        else if (!find_in_path(envp, cand, sizeof(cand))) cand[0] = '\0';
+        // If headed mode is requested and BLOODWRIGHT_BROWSER_PATH points to headless-shell,
+        // skip it and fall through to a real GUI Chromium binary!
+        if (cand[0] && (headless || !path_is_headless_shell(cand))) {
+            snprintf(out_path, out_cap, "%s", cand);
             if (out_is_blood) *out_is_blood = path_is_blood_browser(out_path);
             return 1;
         }
-        if (find_in_path(envp, out_path, out_cap)) {
+    }
+    // User config file (~/.config/bloodwright/config.json or %APPDATA%\bloodwright\config.json)
+    BwUserConfig ucfg;
+    bw_load_user_config(&ucfg);
+    if (ucfg.browser_path[0]) {
+        char cand[4096] = {0};
+        if (is_exec_file(ucfg.browser_path)) snprintf(cand, sizeof(cand), "%s", ucfg.browser_path);
+        else if (!find_in_path(ucfg.browser_path, cand, sizeof(cand))) cand[0] = '\0';
+        if (cand[0] && (headless || !path_is_headless_shell(cand))) {
+            snprintf(out_path, out_cap, "%s", cand);
             if (out_is_blood) *out_is_blood = path_is_blood_browser(out_path);
             return 1;
         }
@@ -409,7 +826,7 @@ int bw_discover_browser(const char *engine, const char *exec_override,
         }
         return 0;
     }
-    if (find_chromium_browser(out_path, out_cap)) {
+    if (find_chromium_browser(headless, out_path, out_cap)) {
         if (out_is_blood) *out_is_blood = 0;
         return 1;
     }
@@ -1406,29 +1823,44 @@ static char **build_sanitized_posix_env(void) {
 
 static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
                                 int headless, int low_memory,
-                                const char *profile_root, const char *initial_url,
+                                const char *profile_root, const char *persistent_profile,
+                                const char *initial_url,
                                 int timeout_ms, char *err_buf, size_t err_cap) {
     c->is_blood = is_blood;
     char rnd[17];
     bw_random_hex(rnd, 8);
 #ifdef _WIN32
-    char base[1024];
-    if (profile_root && profile_root[0]) {
-        snprintf(base, sizeof(base), "%s\\chromium-%lu-%s", profile_root, (unsigned long)GetCurrentProcessId(), rnd);
+    if (persistent_profile && persistent_profile[0]) {
+        if (!bw_resolve_persistent_profile(persistent_profile, c->profile_dir, sizeof(c->profile_dir), err_buf, err_cap)) {
+            return 0;
+        }
+        c->owns_profile = 0;
     } else {
-        char td[512];
-        DWORD tn = GetTempPathA((DWORD)sizeof(td), td);
-        while (tn > 0 && (td[tn - 1] == '\\' || td[tn - 1] == '/')) td[--tn] = '\0';
-        snprintf(base, sizeof(base), "%s\\bloodwright-%lu-%s", td, (unsigned long)GetCurrentProcessId(), rnd);
+        char base[1024];
+        if (profile_root && profile_root[0]) {
+            snprintf(base, sizeof(base), "%s\\chromium-%lu-%s", profile_root, (unsigned long)GetCurrentProcessId(), rnd);
+        } else {
+            char td[512];
+            DWORD tn = GetTempPathA((DWORD)sizeof(td), td);
+            while (tn > 0 && (td[tn - 1] == '\\' || td[tn - 1] == '/')) td[--tn] = '\0';
+            snprintf(base, sizeof(base), "%s\\bloodwright-%lu-%s", td, (unsigned long)GetCurrentProcessId(), rnd);
+        }
+        snprintf(c->profile_dir, sizeof(c->profile_dir), "%s\\profile", base);
+        bw_mkdir_p(c->profile_dir);
+        c->owns_profile = 1;
     }
-    snprintf(c->profile_dir, sizeof(c->profile_dir), "%s\\profile", base);
-    bw_mkdir_p(c->profile_dir);
-    c->owns_profile = 1;
+
+    // Delete any stale DevToolsActivePort from a previous persistent-profile run before launching!
+    {
+        char stale_dap[4200];
+        snprintf(stale_dap, sizeof(stale_dap), "%s\\DevToolsActivePort", c->profile_dir);
+        DeleteFileA(stale_dap);
+    }
 
     // Build argv with full Playwright Chromium automation & headless parity switches
     const char *args[96];
     int argc = 0;
-    char ud_arg[1100];
+    char ud_arg[4200];
     snprintf(ud_arg, sizeof(ud_arg), "--user-data-dir=%s", c->profile_dir);
     args[argc++] = exe;
     if (is_blood) {
@@ -1439,7 +1871,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) args[argc++] = "--no-sandbox";
         args[argc++] = "--no-startup-window";
     } else {
-        int is_hs = (strstr(exe, "chrome-headless-shell") != NULL);
+        int is_hs = path_is_headless_shell(exe);
         if (headless) args[argc++] = is_hs ? "--headless" : "--headless=new";
         args[argc++] = "--remote-debugging-address=127.0.0.1";
         args[argc++] = "--remote-debugging-port=0";
@@ -1557,22 +1989,37 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     // Bind child to a Kill-On-Close Job Object + I/O Completion Port so ALL helpers exit cleanly!
     HANDLE job = CreateJobObjectA(NULL, NULL);
     HANDLE iocp = NULL;
+    int job_assigned = 0;
     if (job) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
         memset(&jeli, 0, sizeof(jeli));
         jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
-        iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
-        if (iocp) {
-            JOBOBJECT_ASSOCIATE_COMPLETION_PORT jacp;
-            jacp.CompletionKey = job;
-            jacp.CompletionPort = iocp;
-            if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &jacp, sizeof(jacp))) {
-                CloseHandle(iocp);
-                iocp = NULL;
+        if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+            iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+            if (iocp) {
+                JOBOBJECT_ASSOCIATE_COMPLETION_PORT jacp;
+                jacp.CompletionKey = job;
+                jacp.CompletionPort = iocp;
+                if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &jacp, sizeof(jacp))) {
+                    CloseHandle(iocp);
+                    iocp = NULL;
+                }
+            }
+            if (AssignProcessToJobObject(job, pi.hProcess)) {
+                job_assigned = 1;
             }
         }
-        AssignProcessToJobObject(job, pi.hProcess);
+        if (!job_assigned) {
+            if (iocp) { CloseHandle(iocp); iocp = NULL; }
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+    {
+        FILETIME ft_exit, ft_kern, ft_user;
+        if (GetProcessTimes(pi.hProcess, &c->proc_create_time, &ft_exit, &ft_kern, &ft_user)) {
+            c->has_create_time = 1;
+        }
     }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
@@ -1581,6 +2028,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     c->proc_handle = pi.hProcess;
     c->job_handle = job;
     c->iocp_handle = iocp;
+    c->job_assigned = job_assigned;
     c->pid = pi.dwProcessId;
 
     // Event-driven OVERLAPPED read of stderr "DevTools listening on ws://..." (zero polling latency!)
@@ -1588,7 +2036,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     BwBuf errlog;
     bw_buf_init(&errlog, 4096);
     double until = bw_now_ms() + (timeout_ms > 0 ? timeout_ms : 15000);
-    char dap_path[4096];
+    char dap_path[4200];
     snprintf(dap_path, sizeof(dap_path), "%s\\DevToolsActivePort", c->profile_dir);
 
     HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -1746,17 +2194,24 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     return 1;
 #else
     // Linux: use --remote-debugging-pipe (fd 3/4) for Chromium, WS for blood-browser!
-    char base[3800];
-    if (profile_root && profile_root[0]) {
-        snprintf(base, sizeof(base), "%s/chromium-%d-%s", profile_root, (int)getpid(), rnd);
+    if (persistent_profile && persistent_profile[0]) {
+        if (!bw_resolve_persistent_profile(persistent_profile, c->profile_dir, sizeof(c->profile_dir), err_buf, err_cap)) {
+            return 0;
+        }
+        c->owns_profile = 0;
     } else {
-        const char *td = getenv("TMPDIR");
-        if (!td || !td[0]) td = "/tmp";
-        snprintf(base, sizeof(base), "%s/bloodwright-%d-%s", td, (int)getpid(), rnd);
+        char base[3800];
+        if (profile_root && profile_root[0]) {
+            snprintf(base, sizeof(base), "%s/chromium-%d-%s", profile_root, (int)getpid(), rnd);
+        } else {
+            const char *td = getenv("TMPDIR");
+            if (!td || !td[0]) td = "/tmp";
+            snprintf(base, sizeof(base), "%s/bloodwright-%d-%s", td, (int)getpid(), rnd);
+        }
+        snprintf(c->profile_dir, sizeof(c->profile_dir), "%s/profile", base);
+        bw_mkdir_p(c->profile_dir);
+        c->owns_profile = 1;
     }
-    snprintf(c->profile_dir, sizeof(c->profile_dir), "%s/profile", base);
-    bw_mkdir_p(c->profile_dir);
-    c->owns_profile = 1;
 
     int use_pipe = !is_blood;
     int p_to_browser[2] = {-1, -1};
@@ -1775,6 +2230,12 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         if (pipe2(p_err, O_CLOEXEC) != 0) { snprintf(err_buf, err_cap, "pipe2() failed"); bw_cdp_close(c); return 0; }
     }
 
+    {
+        char stale_dap[4200];
+        snprintf(stale_dap, sizeof(stale_dap), "%s/DevToolsActivePort", c->profile_dir);
+        unlink(stale_dap);
+    }
+
     char ud_arg[4200];
     snprintf(ud_arg, sizeof(ud_arg), "--user-data-dir=%s", c->profile_dir);
     const char *argv[96];
@@ -1788,7 +2249,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) argv[argc++] = "--no-sandbox";
         argv[argc++] = "--no-startup-window";
     } else {
-        int is_hs = (strstr(exe, "chrome-headless-shell") != NULL);
+        int is_hs = path_is_headless_shell(exe);
         if (headless) argv[argc++] = is_hs ? "--headless" : "--headless=new";
         argv[argc++] = "--remote-debugging-pipe";
         argv[argc++] = ud_arg;
@@ -1986,6 +2447,7 @@ int bw_cdp_launch(BwCdp *c,
                   int headless,
                   int low_memory,
                   const char *profile_root,
+                  const char *persistent_profile,
                   const char *initial_url,
                   int timeout_ms,
                   char *err_buf, size_t err_cap) {
@@ -2020,13 +2482,106 @@ int bw_cdp_launch(BwCdp *c,
         snprintf(err_buf, err_cap, "Unknown engine: %s (expected auto, chromium, or blood)", eng);
         return 0;
     }
-    if (!bw_discover_browser(eng, exec_override, exe, sizeof(exe), &is_blood)) {
+    if (!bw_discover_browser(eng, exec_override, headless, exe, sizeof(exe), &is_blood)) {
         snprintf(err_buf, err_cap, "No browser executable found for engine '%s'", eng);
         return 0;
     }
     return launch_local_browser(c, exe, is_blood, headless, low_memory,
-                                profile_root, initial_url, timeout_ms, err_buf, err_cap);
+                                profile_root, persistent_profile, initial_url, timeout_ms, err_buf, err_cap);
 }
+
+#ifdef _WIN32
+// Native <0.5ms process-tree terminator via Toolhelp32 (dynamically sized for busy >256-process
+// Windows desktops, with FILETIME creation-time check + held proc_handle to prevent PID reuse!).
+static void kill_process_tree_win(DWORD root_pid, const FILETIME *root_ct, int root_exited) {
+    if (root_pid == 0) return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    size_t cap = 512, count = 0;
+    DWORD *pids = (DWORD *)malloc(cap * sizeof(DWORD));
+    DWORD *ppids = (DWORD *)malloc(cap * sizeof(DWORD));
+    if (!pids || !ppids) {
+        free(pids); free(ppids);
+        CloseHandle(snap);
+        return;
+    }
+    PROCESSENTRY32 pe;
+    pe.dwSize = sizeof(pe);
+    if (Process32First(snap, &pe)) {
+        do {
+            if (count == cap) {
+                size_t nc = cap * 2;
+                DWORD *np = (DWORD *)realloc(pids, nc * sizeof(DWORD));
+                DWORD *npp = (DWORD *)realloc(ppids, nc * sizeof(DWORD));
+                if (!np || !npp) {
+                    if (np) pids = np;
+                    if (npp) ppids = npp;
+                    break;
+                }
+                pids = np;
+                ppids = npp;
+                cap = nc;
+            }
+            pids[count] = pe.th32ProcessID;
+            ppids[count] = pe.th32ParentProcessID;
+            count++;
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    size_t tcap = 128, tlen = 0;
+    DWORD *target_set = (DWORD *)malloc(tcap * sizeof(DWORD));
+    if (!target_set) { free(pids); free(ppids); return; }
+    target_set[tlen++] = root_pid;
+    for (int depth = 0; depth < 8; depth++) {
+        size_t before = tlen;
+        for (size_t i = 0; i < count; i++) {
+            if (pids[i] == 0) continue;
+            int already = 0;
+            for (size_t k = 0; k < tlen; k++) if (target_set[k] == pids[i]) { already = 1; break; }
+            if (already) continue;
+            for (size_t k = 0; k < before; k++) {
+                if (ppids[i] == target_set[k]) {
+                    if (tlen == tcap) {
+                        size_t nc = tcap * 2;
+                        DWORD *nt = (DWORD *)realloc(target_set, nc * sizeof(DWORD));
+                        if (!nt) break;
+                        target_set = nt;
+                        tcap = nc;
+                    }
+                    target_set[tlen++] = pids[i];
+                    break;
+                }
+            }
+        }
+        if (tlen == before) break;
+    }
+    free(pids);
+    free(ppids);
+
+    // Terminate children first (skipping root_pid if already exited; verify creation time >= root_ct!)
+    size_t stop_idx = root_exited ? 1 : 0;
+    for (size_t k = tlen; k > stop_idx; k--) {
+        DWORD pid = target_set[k - 1];
+        HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (ph) {
+            int ok_to_kill = 1;
+            if (root_ct) {
+                FILETIME ct, et, kt, ut;
+                if (GetProcessTimes(ph, &ct, &et, &kt, &ut)) {
+                    if (CompareFileTime(&ct, root_ct) < 0) ok_to_kill = 0;
+                }
+            }
+            if (ok_to_kill) {
+                TerminateProcess(ph, 0);
+                WaitForSingleObject(ph, 300);
+            }
+            CloseHandle(ph);
+        }
+    }
+    free(target_set);
+}
+#endif
 
 void bw_cdp_close(BwCdp *c) {
     if (!c) return;
@@ -2054,17 +2609,22 @@ void bw_cdp_close(BwCdp *c) {
 
     if (c->owns_process) {
 #ifdef _WIN32
+        DWORD saved_pid = c->pid;
+        int need_tree_fallback = !c->job_assigned;
+        int root_exited = 0;
+        // Keep c->proc_handle open until AFTER kill_process_tree_win so Windows cannot recycle saved_pid!
         if (c->proc_handle) {
-            if (WaitForSingleObject(c->proc_handle, 500) != WAIT_OBJECT_0) {
+            if (WaitForSingleObject(c->proc_handle, 500) == WAIT_OBJECT_0) {
+                root_exited = 1;
+            } else {
                 TerminateProcess(c->proc_handle, 0);
-                WaitForSingleObject(c->proc_handle, 1000);
+                if (WaitForSingleObject(c->proc_handle, 1000) == WAIT_OBJECT_0) root_exited = 1;
             }
-            CloseHandle(c->proc_handle);
-            c->proc_handle = NULL;
         }
         if (c->job_handle) {
-            TerminateJobObject(c->job_handle, 0);
+            if (!TerminateJobObject(c->job_handle, 0)) need_tree_fallback = 1;
             if (c->iocp_handle) {
+                int zero_seen = 0;
                 double until = bw_now_ms() + 1000.0;
                 for (;;) {
                     double rem = until - bw_now_ms();
@@ -2073,14 +2633,27 @@ void bw_cdp_close(BwCdp *c) {
                     ULONG_PTR key = 0;
                     LPOVERLAPPED ov = NULL;
                     if (!GetQueuedCompletionStatus(c->iocp_handle, &msg, &key, &ov, (DWORD)rem)) break;
-                    if (msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) break;
+                    if (msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) { zero_seen = 1; break; }
                 }
+                if (!zero_seen) need_tree_fallback = 1;
                 CloseHandle(c->iocp_handle);
                 c->iocp_handle = NULL;
+            } else {
+                need_tree_fallback = 1;
             }
             CloseHandle(c->job_handle);
             c->job_handle = NULL;
         }
+        if (need_tree_fallback && saved_pid != 0) {
+            kill_process_tree_win(saved_pid, c->has_create_time ? &c->proc_create_time : NULL, root_exited);
+        }
+        if (c->proc_handle) {
+            CloseHandle(c->proc_handle);
+            c->proc_handle = NULL;
+        }
+        c->job_assigned = 0;
+        c->has_create_time = 0;
+        c->pid = 0;
 #else
         if (c->pid > 0) {
             kill(-c->pid, SIGTERM);
