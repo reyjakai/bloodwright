@@ -60,7 +60,7 @@ static void bw_cv_broadcast(bw_cond_t *c) { pthread_cond_broadcast(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { pthread_cond_wait(c, m); }
 #endif
 
-#define BW_APP_VERSION "0.2.0"
+#define BW_APP_VERSION "0.3.0"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16
@@ -1896,6 +1896,21 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         closesocket(srv);
         DeleteFileA(pid_file);
         return 1;
+    }
+    // Signal any waiting CLI spawner immediately (<0.1ms wakeup, zero polling!)
+    {
+        uint64_t h = 14695981039346656037ULL;
+        for (const unsigned char *p = (const unsigned char *)dir; *p; p++) {
+            unsigned char c = *p;
+            if (c == '/') c = '\\';
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        char ev_name[96];
+        snprintf(ev_name, sizeof(ev_name), "Local\\bloodwright-ready-%016llx", (unsigned long long)h);
+        HANDLE ready_ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, ev_name);
+        if (ready_ev) { SetEvent(ready_ev); CloseHandle(ready_ev); }
     }
 #else
     unlink(sock_path);

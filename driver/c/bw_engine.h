@@ -15,6 +15,8 @@ typedef struct {
     int             attached;
     int             closed;
     int             refcount;
+    int             is_fresh_target;
+    int64_t         rt_context_id;
     BwAriaSnapshot  last_snap;
     int             has_snap;
 } BwTab;

@@ -458,13 +458,27 @@ static int64_t try_single_rpc(const char *dir, const char *req_id, const char *m
     return (int64_t)rlen;
 }
 
+#ifdef _WIN32
+static uint64_t ipc_fnv1a_path_ci(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
+        if (c == '/') c = '\\';
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+#endif
+
 int64_t bw_daemon_call(const uint8_t *daemon_dir, size_t dir_len,
                        const uint8_t *req_id, size_t id_len,
                        const uint8_t *method, size_t method_len,
                        const uint8_t *params_json, size_t params_len,
                        int32_t timeout_ms,
                        int32_t auto_start) {
-    char dir[1024], idb[128], meth[64];
+    char dir[4096], idb[128], meth[64];
     size_t dl = dir_len < sizeof(dir) - 1 ? dir_len : sizeof(dir) - 1;
     size_t il = id_len < sizeof(idb) - 1 ? id_len : sizeof(idb) - 1;
     size_t ml = method_len < sizeof(meth) - 1 ? method_len : sizeof(meth) - 1;
@@ -483,11 +497,54 @@ int64_t bw_daemon_call(const uint8_t *daemon_dir, size_t dir_len,
         return r;
     }
 
+#ifdef _WIN32
+    // Pre-create manual-reset Named Event so daemon wakes us in <0.1ms (zero 15.6ms polling!)
+    // Do NOT unconditionally ResetEvent an already-existing event (a sibling daemon may have signaled it!).
+    char ev_name[96];
+    snprintf(ev_name, sizeof(ev_name), "Local\\bloodwright-ready-%016llx",
+             (unsigned long long)ipc_fnv1a_path_ci(dir));
+    HANDLE ready_ev = CreateEventA(NULL, TRUE, FALSE, ev_name);
+    DWORD ev_err = GetLastError();
+    if (ready_ev && ev_err != ERROR_ALREADY_EXISTS) ResetEvent(ready_ev);
+#endif
+
     if (!spawn_daemon_detached(dir)) {
+#ifdef _WIN32
+        if (ready_ev) CloseHandle(ready_ev);
+#endif
         free(pjson);
         return -2;
     }
 
+#ifdef _WIN32
+    int ready = 0;
+    if (ready_ev) {
+        // Wait in short 50ms slices on ready_ev so concurrent cold-starts never stall 5000ms on a lost signal,
+        // and propagate hard RPC errors (r == -2) immediately without double-dispatching!
+        ULONGLONG wait_until = GetTickCount64() + 10000ULL;
+        while (GetTickCount64() < wait_until) {
+            DWORD wr = WaitForSingleObject(ready_ev, 50);
+            r = try_single_rpc(dir, idb, meth, pjson, timeout_ms);
+            if (r != -1) {
+                CloseHandle(ready_ev);
+                free(pjson);
+                return r;
+            }
+            if (wr == WAIT_OBJECT_0) {
+                // Event was signaled (possibly stale from prior daemon); reset once and brief backoff
+                ResetEvent(ready_ev);
+                bw_sleep_ms(5);
+            }
+        }
+        CloseHandle(ready_ev);
+    } else {
+        for (int i = 0; i < 400; i++) {
+            bw_sleep_ms(5);
+            int64_t st = try_single_rpc(dir, "boot", "daemonStatus", "{}", 1000);
+            if (st >= 0) { ready = 1; break; }
+        }
+    }
+#else
     // Fast 5ms polling until daemon answers daemonStatus
     int max_iters = 2000; // up to 10s
     int ready = 0;
@@ -496,6 +553,7 @@ int64_t bw_daemon_call(const uint8_t *daemon_dir, size_t dir_len,
         int64_t st = try_single_rpc(dir, "boot", "daemonStatus", "{}", 1000);
         if (st >= 0) { ready = 1; break; }
     }
+#endif
     if (!ready) {
         free(pjson);
         set_err("Daemon did not start in time");

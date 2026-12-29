@@ -41,6 +41,8 @@ typedef struct {
     bw_sock_t      sock;
     BwBuf          rx_raw;
     BwBuf          ws_frag;
+    BwBuf          tx_batch;
+    int            batch_depth;
     int            ws_frag_op;
 
     // Pipe transport (Linux --remote-debugging-pipe: fd 3 write, fd 4 read)
@@ -50,6 +52,7 @@ typedef struct {
     // Spawned browser process (optional; NULL/0 when attached via cdpUrl)
     int            owns_process;
     int            owns_profile;
+    int            is_blood;
     char           profile_dir[4096];
 #ifdef _WIN32
     HANDLE         proc_handle;
@@ -97,6 +100,11 @@ int bw_cdp_launch(BwCdp *c,
                   char *err_buf, size_t err_cap);
 
 void bw_cdp_close(BwCdp *c);
+
+// Batch multiple bw_cdp_send_async calls into a single send()/write() syscall.
+void bw_cdp_batch_begin(BwCdp *c);
+int  bw_cdp_batch_flush(BwCdp *c, char *err_buf, size_t err_cap);
+void bw_cdp_batch_abort(BwCdp *c);
 
 // Pipelined async send: queues command and returns its id (>0), or 0 on error.
 int64_t bw_cdp_send_async(BwCdp *c, const char *session_id,

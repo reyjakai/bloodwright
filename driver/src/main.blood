@@ -31,7 +31,7 @@ pub shareable extern service BwIpc {
     fn run_daemon(daemon_dir: [u8], idle_timeout_ms: i32) -> i32 = "bw_run_daemon"
 }
 
-const APP_VERSION: str = "0.2.0"
+const APP_VERSION: str = "0.3.0"
 
 @derive(std.Json)
 priv struct Version {

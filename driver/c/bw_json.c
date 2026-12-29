@@ -76,28 +76,32 @@ int bw_buf_put_f64(BwBuf *b, double v) {
 
 int bw_buf_put_json_str(BwBuf *b, const char *s, size_t n) {
     if (!bw_buf_reserve(b, n + 16)) return 0;
-    bw_buf_putc(b, '"');
+    if (!bw_buf_putc(b, '"')) return 0;
+    size_t span_start = 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
+        if (c >= 0x20 && c != '"' && c != '\\') continue;
+        if (i > span_start && !bw_buf_append(b, s + span_start, i - span_start)) return 0;
+        int ok = 1;
         switch (c) {
-        case '"':  bw_buf_append(b, "\\\"", 2); break;
-        case '\\': bw_buf_append(b, "\\\\", 2); break;
-        case '\b': bw_buf_append(b, "\\b", 2); break;
-        case '\f': bw_buf_append(b, "\\f", 2); break;
-        case '\n': bw_buf_append(b, "\\n", 2); break;
-        case '\r': bw_buf_append(b, "\\r", 2); break;
-        case '\t': bw_buf_append(b, "\\t", 2); break;
-        default:
-            if (c < 0x20) {
-                char esc[8];
-                snprintf(esc, sizeof(esc), "\\u%04x", c);
-                bw_buf_append(b, esc, 6);
-            } else {
-                bw_buf_putc(b, (char)c);
-            }
+        case '"':  ok = bw_buf_append(b, "\\\"", 2); break;
+        case '\\': ok = bw_buf_append(b, "\\\\", 2); break;
+        case '\b': ok = bw_buf_append(b, "\\b", 2); break;
+        case '\f': ok = bw_buf_append(b, "\\f", 2); break;
+        case '\n': ok = bw_buf_append(b, "\\n", 2); break;
+        case '\r': ok = bw_buf_append(b, "\\r", 2); break;
+        case '\t': ok = bw_buf_append(b, "\\t", 2); break;
+        default: {
+            char esc[8];
+            snprintf(esc, sizeof(esc), "\\u%04x", c);
+            ok = bw_buf_append(b, esc, 6);
             break;
         }
+        }
+        if (!ok) return 0;
+        span_start = i + 1;
     }
+    if (n > span_start && !bw_buf_append(b, s + span_start, n - span_start)) return 0;
     return bw_buf_putc(b, '"');
 }
 
