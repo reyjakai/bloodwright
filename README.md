@@ -120,13 +120,23 @@ All arms execute the **exact same `chrome-headless-shell` binary**, verified DOM
 
 | Runner & Tested Version | Passed | Win 11 Time | Win 11 Peak RAM (Chromes) | Linux Time | Linux Peak RAM (Chromes) |
 | :--- | :---: | ---: | ---: | ---: | ---: |
-| **`reyjakai/bloodwright v0.4.1 --share-browser`** | **40/40** | 3.34 s | **750 MiB (7)** | 3.84 s | **1,084 MiB (9)** |
-| **`reyjakai/bloodwright v0.4.1`** (isolated) | **40/40** | 3.67 s | 1,135 MiB (16) | 3.78 s | 1,821 MiB (24) |
-| `raihankhan-rk/bloodwright v0.4.0` (`07fca3a`) | 40/40 | **3.02 s** | 1,157 MiB (16) | **3.47 s** | 1,834 MiB (24) |
-| Playwright Test `v1.66.1` (`@playwright/test`) | 40/40 | 4.04 s | 1,497 MiB (16) | 11.97 s&dagger; | 2,535 MiB (24) |
+| **`reyjakai/bloodwright v0.4.1 --share-browser`** | **40/40** | 2.99 s | **759 MiB (7)** | 3.84 s | **1,084 MiB (9)** |
+| **`reyjakai/bloodwright v0.4.1`** (isolated) | **40/40** | 3.08 s | 1,143 MiB (16) | 3.78 s | 1,821 MiB (24) |
+| `raihankhan-rk/bloodwright v0.4.0` (`07fca3a`) | 40/40 | **2.84 s** | 1,164 MiB (16) | **3.47 s** | 1,834 MiB (24) |
+| Playwright Test `v1.66.1` (`@playwright/test`) | 40/40 | 4.05 s | 1,538 MiB (16) | 11.97 s&dagger; | 2,535 MiB (24) |
 | `Thimorrow/bloodwright` `ec84778` (std & `--reuse-browser`) | 0/40 FAIL&ddagger; | — | — | — | — |
 
 &dagger; *Transient host CPU load occurred during the Linux Playwright Test run (uncontended baseline on the same host was ~5.9&ndash;7.2 s).* &ddagger; *Thimorrow's runner fails 0/40 in `probe.verifyChecked` (`Error: Element is not attached to the DOM`) when checkbox `onchange` re-renders the list.*
+
+### Suite 3: Official Microsoft Playwright TodoMVC Suite (`microsoft/playwright/examples/todomvc`, 24 TS Specs, `--workers 4`, Win 11)
+
+| Runner & Tested Version | Passed | Median Wall Time | vs Official Playwright |
+| :--- | :---: | ---: | ---: |
+| **`reyjakai/bloodwright v0.4.1 --share-browser`** | **24/24** | **2.26 s** | **1.44&times; faster (#1)** |
+| **`reyjakai/bloodwright v0.4.1`** (isolated) | **24/24** | **2.33 s** | **1.39&times; faster** |
+| `raihankhan-rk/bloodwright v0.4.0` (`07fca3a`) | 24/24 | 2.35 s | 1.38&times; faster |
+| `Thimorrow/bloodwright` `ec84778` (fair config) | 24/24 | 3.03 s | 1.07&times; faster |
+| Microsoft Playwright Test `v1.66.1` (video off) | 24/24 | 3.25 s | 1.00&times; |
 
 ### MCP Driver Memory (Linux `/proc` `VmRSS`, excluding Chrome)
 
