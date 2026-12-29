@@ -302,15 +302,17 @@ async function runBwStyleMcpTask(cmd, args, env, base, task, warmDelayMs = 0) {
     } else if (task === 'store') {
       await mcp.call('browser_open', { url: base + '/store', engine: 'chromium' });
       const s1 = await mcp.call('browser_snapshot', {});
-      assert.ok(s1.includes('Notebook'));
-      await mcp.call('browser_click', { target: '#add-notebook' });
-      await mcp.call('browser_click', { target: '#add-pen' });
-      await mcp.call('browser_click', { target: '#checkout' });
-      await mcp.call('browser_fill', { target: '#coupon', value: 'SAVE10' });
-      await mcp.call('browser_click', { target: '#apply-coupon' });
+      assert.ok(s1.includes('Lantern'));
+      await mcp.call('browser_click', { target: '#category-camping' });
+      await mcp.call('browser_click', { target: '#add-lantern' });
+      await mcp.call('browser_click', { target: '#add-mug' });
+      await mcp.call('browser_click', { target: '#open-cart' });
+      await mcp.call('browser_fill', { target: '#customer', value: 'Ada Example' });
+      await mcp.call('browser_fill', { target: '#email', value: 'ada@example.test' });
+      await mcp.call('browser_fill', { target: '#address', value: '10 Pine Street' });
       await mcp.call('browser_click', { target: '#place-order' });
-      const txt = await mcp.call('browser_text', { target: '#receipt' });
-      assert.ok(txt.includes('Order placed'));
+      const s2 = await mcp.call('browser_snapshot', { diff: true });
+      assert.ok(s2.includes('Order confirmed for Ada Example'));
       await mcp.call('browser_close', {});
     } else if (task === 'enterprise') {
       await mcp.call('browser_open', { url: base + '/enterprise', engine: 'chromium' });
@@ -332,10 +334,12 @@ async function runBwStyleMcpTask(cmd, args, env, base, task, warmDelayMs = 0) {
       await mcp.call('browser_click', { target: '#save-ticket' });
       await mcp.call('browser_open', { url: base + '/store', engine: 'chromium' });
       await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { target: '#add-notebook' });
-      await mcp.call('browser_click', { target: '#checkout' });
-      await mcp.call('browser_fill', { target: '#coupon', value: 'SAVE10' });
-      await mcp.call('browser_click', { target: '#apply-coupon' });
+      await mcp.call('browser_click', { target: '#category-camping' });
+      await mcp.call('browser_click', { target: '#add-lantern' });
+      await mcp.call('browser_click', { target: '#open-cart' });
+      await mcp.call('browser_fill', { target: '#customer', value: 'Ada Example' });
+      await mcp.call('browser_fill', { target: '#email', value: 'ada@example.test' });
+      await mcp.call('browser_fill', { target: '#address', value: '10 Pine Street' });
       await mcp.call('browser_click', { target: '#place-order' });
       await mcp.call('browser_open', { url: base + '/enterprise', engine: 'chromium' });
       await mcp.call('browser_fill', { target: '#ent-search', value: 'svc-0420' });
@@ -376,13 +380,15 @@ async function runOursBatchTask(env, base, task) {
       steps = [
         { tool: 'browser_open', arguments: { url: base + '/store', engine: 'chromium' } },
         { tool: 'browser_snapshot', arguments: {} },
-        { tool: 'browser_click', arguments: { target: '#add-notebook' } },
-        { tool: 'browser_click', arguments: { target: '#add-pen' } },
-        { tool: 'browser_click', arguments: { target: '#checkout' } },
-        { tool: 'browser_fill', arguments: { target: '#coupon', value: 'SAVE10' } },
-        { tool: 'browser_click', arguments: { target: '#apply-coupon' } },
+        { tool: 'browser_click', arguments: { target: '#category-camping' } },
+        { tool: 'browser_click', arguments: { target: '#add-lantern' } },
+        { tool: 'browser_click', arguments: { target: '#add-mug' } },
+        { tool: 'browser_click', arguments: { target: '#open-cart' } },
+        { tool: 'browser_fill', arguments: { target: '#customer', value: 'Ada Example' } },
+        { tool: 'browser_fill', arguments: { target: '#email', value: 'ada@example.test' } },
+        { tool: 'browser_fill', arguments: { target: '#address', value: '10 Pine Street' } },
         { tool: 'browser_click', arguments: { target: '#place-order' } },
-        { tool: 'browser_text', arguments: { target: '#receipt' } },
+        { tool: 'browser_snapshot', arguments: { diff: true } },
         { tool: 'browser_close', arguments: {} },
       ];
     } else if (task === 'enterprise') {
@@ -406,10 +412,12 @@ async function runOursBatchTask(env, base, task) {
         { tool: 'browser_click', arguments: { target: '#save-ticket' } },
         { tool: 'browser_open', arguments: { url: base + '/store', engine: 'chromium' } },
         { tool: 'browser_snapshot', arguments: {} },
-        { tool: 'browser_click', arguments: { target: '#add-notebook' } },
-        { tool: 'browser_click', arguments: { target: '#checkout' } },
-        { tool: 'browser_fill', arguments: { target: '#coupon', value: 'SAVE10' } },
-        { tool: 'browser_click', arguments: { target: '#apply-coupon' } },
+        { tool: 'browser_click', arguments: { target: '#category-camping' } },
+        { tool: 'browser_click', arguments: { target: '#add-lantern' } },
+        { tool: 'browser_click', arguments: { target: '#open-cart' } },
+        { tool: 'browser_fill', arguments: { target: '#customer', value: 'Ada Example' } },
+        { tool: 'browser_fill', arguments: { target: '#email', value: 'ada@example.test' } },
+        { tool: 'browser_fill', arguments: { target: '#address', value: '10 Pine Street' } },
         { tool: 'browser_click', arguments: { target: '#place-order' } },
         { tool: 'browser_open', arguments: { url: base + '/enterprise', engine: 'chromium' } },
         { tool: 'browser_fill', arguments: { target: '#ent-search', value: 'svc-0420' } },
@@ -446,18 +454,20 @@ async function runThimorrowStepTask(base, task) {
         { op: 'click', selector: '#edit-northstar' },
         { op: 'click', selector: '#resolve' },
         { op: 'click', selector: '#save-ticket' },
-        { op: 'expectText', selector: '#ticket-status-northstar', value: 'Resolved' },
+        { op: 'expectText', selector: '#status', value: 'Resolved' },
       ];
     } else if (task === 'store') {
       actions = [
         { op: 'goto', url: base + '/store' },
-        { op: 'click', selector: '#add-notebook' },
-        { op: 'click', selector: '#add-pen' },
-        { op: 'click', selector: '#checkout' },
-        { op: 'fill', selector: '#coupon', value: 'SAVE10' },
-        { op: 'click', selector: '#apply-coupon' },
+        { op: 'click', selector: '#category-camping' },
+        { op: 'click', selector: '#add-lantern' },
+        { op: 'click', selector: '#add-mug' },
+        { op: 'click', selector: '#open-cart' },
+        { op: 'fill', selector: '#customer', value: 'Ada Example' },
+        { op: 'fill', selector: '#email', value: 'ada@example.test' },
+        { op: 'fill', selector: '#address', value: '10 Pine Street' },
         { op: 'click', selector: '#place-order' },
-        { op: 'expectText', selector: '#receipt', value: 'Order placed' },
+        { op: 'expectText', selector: '#result', value: 'Order confirmed for Ada Example' },
       ];
     } else if (task === 'enterprise') {
       actions = [
@@ -476,10 +486,12 @@ async function runThimorrowStepTask(base, task) {
         { op: 'click', selector: '#resolve' },
         { op: 'click', selector: '#save-ticket' },
         { op: 'goto', url: base + '/store' },
-        { op: 'click', selector: '#add-notebook' },
-        { op: 'click', selector: '#checkout' },
-        { op: 'fill', selector: '#coupon', value: 'SAVE10' },
-        { op: 'click', selector: '#apply-coupon' },
+        { op: 'click', selector: '#category-camping' },
+        { op: 'click', selector: '#add-lantern' },
+        { op: 'click', selector: '#open-cart' },
+        { op: 'fill', selector: '#customer', value: 'Ada Example' },
+        { op: 'fill', selector: '#email', value: 'ada@example.test' },
+        { op: 'fill', selector: '#address', value: '10 Pine Street' },
         { op: 'click', selector: '#place-order' },
         { op: 'goto', url: base + '/enterprise' },
         { op: 'fill', selector: '#ent-search', value: 'svc-0420' },
@@ -518,13 +530,15 @@ async function runThimorrowNamedTask(base, task) {
     } else if (task === 'store') {
       await mcp.call('browser_navigate', { url: base + '/store' });
       await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { target: '#add-notebook' });
-      await mcp.call('browser_click', { target: '#add-pen' });
-      await mcp.call('browser_click', { target: '#checkout' });
-      await mcp.call('browser_type', { target: '#coupon', text: 'SAVE10' });
-      await mcp.call('browser_click', { target: '#apply-coupon' });
+      await mcp.call('browser_click', { target: '#category-camping' });
+      await mcp.call('browser_click', { target: '#add-lantern' });
+      await mcp.call('browser_click', { target: '#add-mug' });
+      await mcp.call('browser_click', { target: '#open-cart' });
+      await mcp.call('browser_type', { target: '#customer', text: 'Ada Example' });
+      await mcp.call('browser_type', { target: '#email', text: 'ada@example.test' });
+      await mcp.call('browser_type', { target: '#address', text: '10 Pine Street' });
       await mcp.call('browser_click', { target: '#place-order' });
-      await mcp.call('browser_verify_text_visible', { text: 'Order placed' });
+      await mcp.call('browser_verify_text_visible', { text: 'Order confirmed for Ada Example' });
     } else if (task === 'enterprise') {
       await mcp.call('browser_navigate', { url: base + '/enterprise' });
       await mcp.call('browser_snapshot', {});
@@ -542,10 +556,12 @@ async function runThimorrowNamedTask(base, task) {
       await mcp.call('browser_click', { target: '#save-ticket' });
       await mcp.call('browser_navigate', { url: base + '/store' });
       await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { target: '#add-notebook' });
-      await mcp.call('browser_click', { target: '#checkout' });
-      await mcp.call('browser_type', { target: '#coupon', text: 'SAVE10' });
-      await mcp.call('browser_click', { target: '#apply-coupon' });
+      await mcp.call('browser_click', { target: '#category-camping' });
+      await mcp.call('browser_click', { target: '#add-lantern' });
+      await mcp.call('browser_click', { target: '#open-cart' });
+      await mcp.call('browser_type', { target: '#customer', text: 'Ada Example' });
+      await mcp.call('browser_type', { target: '#email', text: 'ada@example.test' });
+      await mcp.call('browser_type', { target: '#address', text: '10 Pine Street' });
       await mcp.call('browser_click', { target: '#place-order' });
       await mcp.call('browser_navigate', { url: base + '/enterprise' });
       await mcp.call('browser_type', { target: '#ent-search', text: 'svc-0420' });
@@ -577,13 +593,15 @@ async function runPlaywrightApiTask(base, task) {
     } else if (task === 'store') {
       await page.goto(base + '/store');
       await page.locator('body').ariaSnapshot();
-      await page.click('#add-notebook');
-      await page.click('#add-pen');
-      await page.click('#checkout');
-      await page.fill('#coupon', 'SAVE10');
-      await page.click('#apply-coupon');
+      await page.click('#category-camping');
+      await page.click('#add-lantern');
+      await page.click('#add-mug');
+      await page.click('#open-cart');
+      await page.fill('#customer', 'Ada Example');
+      await page.fill('#email', 'ada@example.test');
+      await page.fill('#address', '10 Pine Street');
       await page.click('#place-order');
-      assert.ok((await page.textContent('#receipt')).includes('Order placed'));
+      assert.ok((await page.locator('body').textContent()).includes('Order confirmed for Ada Example'));
     } else if (task === 'enterprise') {
       await page.goto(base + '/enterprise');
       await page.locator('body').ariaSnapshot();
@@ -601,10 +619,12 @@ async function runPlaywrightApiTask(base, task) {
       await page.click('#save-ticket');
       await page.goto(base + '/store');
       await page.locator('body').ariaSnapshot();
-      await page.click('#add-notebook');
-      await page.click('#checkout');
-      await page.fill('#coupon', 'SAVE10');
-      await page.click('#apply-coupon');
+      await page.click('#category-camping');
+      await page.click('#add-lantern');
+      await page.click('#open-cart');
+      await page.fill('#customer', 'Ada Example');
+      await page.fill('#email', 'ada@example.test');
+      await page.fill('#address', '10 Pine Street');
       await page.click('#place-order');
       await page.goto(base + '/enterprise');
       await page.fill('#ent-search', 'svc-0420');
@@ -629,62 +649,64 @@ async function runPlaywrightMcpTask(base, task) {
     const t0 = performance.now();
     if (task === 'dashboard') {
       let s = await mcp.call('browser_navigate', { url: base + '/dashboard' });
-      const rSearch = extractRef(s, 'searchbox') || extractRef(s, 'Filter');
-      await mcp.call('browser_type', { element: 'search', ref: rSearch, text: 'Northstar' });
+      await mcp.call('browser_type', { element: 'Search tickets', ref: extractRef(s, 'Search tickets'), text: 'Northstar' });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'edit', ref: extractRef(s, 'Northstar') && extractRef(s, 'Edit') });
+      await mcp.call('browser_click', { element: 'Edit Northstar ticket', ref: extractRef(s, 'Edit Northstar ticket') });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'resolve', ref: extractRef(s, 'Resolve') });
-      await mcp.call('browser_click', { element: 'save', ref: extractRef(s, 'Save') });
-      await mcp.call('browser_snapshot', {});
+      await mcp.call('browser_click', { element: 'Mark as Resolved', ref: extractRef(s, 'Mark as Resolved') });
+      await mcp.call('browser_click', { element: 'Save ticket', ref: extractRef(s, 'Save ticket') });
+      s = await mcp.call('browser_snapshot', {});
+      assert.ok(s.includes('Saved Northstar as Resolved'));
       await mcp.call('browser_close', {});
     } else if (task === 'store') {
       let s = await mcp.call('browser_navigate', { url: base + '/store' });
-      await mcp.call('browser_click', { element: 'add notebook', ref: extractRef(s, 'Add Notebook') || extractRef(s, 'Add to cart') });
+      await mcp.call('browser_click', { element: 'Camping', ref: extractRef(s, '"Camping"') });
       s = await mcp.call('browser_snapshot', {});
-      const penLine = s.split('\n').find(l => l.includes('Pen') || l.includes('add-pen')) || '';
-      const addBtns = [...s.matchAll(/button "Add[^"]*" \[ref=(e\d+)\]/g)].map(m => m[1]);
-      await mcp.call('browser_click', { element: 'add pen', ref: addBtns[1] || addBtns[0] });
+      await mcp.call('browser_click', { element: 'Add lantern to cart', ref: extractRef(s, 'Add lantern to cart') });
+      await mcp.call('browser_click', { element: 'Add mug to cart', ref: extractRef(s, 'Add mug to cart') });
+      await mcp.call('browser_click', { element: 'Open cart', ref: extractRef(s, 'Open cart') });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'checkout', ref: extractRef(s, 'Checkout') });
+      await mcp.call('browser_type', { element: 'Full name', ref: extractRef(s, 'Full name'), text: 'Ada Example' });
+      await mcp.call('browser_type', { element: 'Email address', ref: extractRef(s, 'Email address'), text: 'ada@example.test' });
+      await mcp.call('browser_type', { element: 'Shipping address', ref: extractRef(s, 'Shipping address'), text: '10 Pine Street' });
+      await mcp.call('browser_click', { element: 'Place order', ref: extractRef(s, 'Place order') });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_type', { element: 'coupon', ref: extractRef(s, 'Coupon') || extractRef(s, 'textbox'), text: 'SAVE10' });
-      await mcp.call('browser_click', { element: 'apply', ref: extractRef(s, 'Apply') });
-      await mcp.call('browser_click', { element: 'place order', ref: extractRef(s, 'Place order') });
+      assert.ok(s.includes('Order confirmed for Ada Example'));
       await mcp.call('browser_close', {});
     } else if (task === 'enterprise') {
       let s = await mcp.call('browser_navigate', { url: base + '/enterprise' });
-      await mcp.call('browser_type', { element: 'search', ref: extractRef(s, 'Search fleet') || extractRef(s, 'searchbox'), text: 'svc-0420' });
+      await mcp.call('browser_type', { element: 'Search fleet', ref: extractRef(s, 'Search fleet'), text: 'svc-0420' });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'edit 420', ref: extractRef(s, 'Edit svc-0420') });
+      await mcp.call('browser_click', { element: 'Edit svc-0420', ref: extractRef(s, 'Edit svc-0420') });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_type', { element: 'note', ref: extractRef(s, 'Change ticket') || extractRef(s, 'textbox'), text: NOTE_60, slowly: true });
-      await mcp.call('browser_click', { element: 'commit', ref: extractRef(s, 'Commit change') });
+      await mcp.call('browser_type', { element: 'Change ticket', ref: extractRef(s, 'Change ticket'), text: NOTE_60, slowly: true });
+      await mcp.call('browser_click', { element: 'Commit change', ref: extractRef(s, 'Commit change') });
       await mcp.call('browser_close', {});
     } else {
       let s = await mcp.call('browser_navigate', { url: base + '/dashboard' });
-      await mcp.call('browser_type', { element: 'search', ref: extractRef(s, 'searchbox') || extractRef(s, 'Filter'), text: 'Northstar' });
+      await mcp.call('browser_type', { element: 'Search tickets', ref: extractRef(s, 'Search tickets'), text: 'Northstar' });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'edit', ref: extractRef(s, 'Edit') });
+      await mcp.call('browser_click', { element: 'Edit Northstar ticket', ref: extractRef(s, 'Edit Northstar ticket') });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'resolve', ref: extractRef(s, 'Resolve') });
-      await mcp.call('browser_click', { element: 'save', ref: extractRef(s, 'Save') });
+      await mcp.call('browser_click', { element: 'Mark as Resolved', ref: extractRef(s, 'Mark as Resolved') });
+      await mcp.call('browser_click', { element: 'Save ticket', ref: extractRef(s, 'Save ticket') });
       s = await mcp.call('browser_navigate', { url: base + '/store' });
-      const addBtns = [...s.matchAll(/button "Add[^"]*" \[ref=(e\d+)\]/g)].map(m => m[1]);
-      await mcp.call('browser_click', { element: 'add', ref: addBtns[0] });
+      await mcp.call('browser_click', { element: 'Camping', ref: extractRef(s, '"Camping"') });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'checkout', ref: extractRef(s, 'Checkout') });
+      await mcp.call('browser_click', { element: 'Add lantern to cart', ref: extractRef(s, 'Add lantern to cart') });
+      await mcp.call('browser_click', { element: 'Open cart', ref: extractRef(s, 'Open cart') });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_type', { element: 'coupon', ref: extractRef(s, 'Coupon') || extractRef(s, 'textbox'), text: 'SAVE10' });
-      await mcp.call('browser_click', { element: 'apply', ref: extractRef(s, 'Apply') });
-      await mcp.call('browser_click', { element: 'place order', ref: extractRef(s, 'Place order') });
+      await mcp.call('browser_type', { element: 'Full name', ref: extractRef(s, 'Full name'), text: 'Ada Example' });
+      await mcp.call('browser_type', { element: 'Email address', ref: extractRef(s, 'Email address'), text: 'ada@example.test' });
+      await mcp.call('browser_type', { element: 'Shipping address', ref: extractRef(s, 'Shipping address'), text: '10 Pine Street' });
+      await mcp.call('browser_click', { element: 'Place order', ref: extractRef(s, 'Place order') });
       s = await mcp.call('browser_navigate', { url: base + '/enterprise' });
-      await mcp.call('browser_type', { element: 'search', ref: extractRef(s, 'Search fleet') || extractRef(s, 'searchbox'), text: 'svc-0420' });
+      await mcp.call('browser_type', { element: 'Search fleet', ref: extractRef(s, 'Search fleet'), text: 'svc-0420' });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_click', { element: 'edit', ref: extractRef(s, 'Edit svc-0420') });
+      await mcp.call('browser_click', { element: 'Edit svc-0420', ref: extractRef(s, 'Edit svc-0420') });
       s = await mcp.call('browser_snapshot', {});
-      await mcp.call('browser_type', { element: 'note', ref: extractRef(s, 'Change ticket') || extractRef(s, 'textbox'), text: NOTE_60 });
-      await mcp.call('browser_click', { element: 'commit', ref: extractRef(s, 'Commit change') });
+      await mcp.call('browser_type', { element: 'Change ticket', ref: extractRef(s, 'Change ticket'), text: NOTE_60 });
+      await mcp.call('browser_click', { element: 'Commit change', ref: extractRef(s, 'Commit change') });
       await mcp.call('browser_close', {});
     }
     return performance.now() - t0;
