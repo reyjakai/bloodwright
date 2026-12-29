@@ -15,6 +15,7 @@ interface Finders {
 
 export class Page implements Finders {
   private constructor();
+  keyboard: { press(key: string): Promise<void> };
   locator: Finders['locator'];
   getByRole: Finders['getByRole'];
   getByLabel: Finders['getByLabel'];
@@ -23,6 +24,8 @@ export class Page implements Finders {
   getByTestId: Finders['getByTestId'];
   setContent(html: string, options?: Timed): Promise<void>;
   goto(url: string, options?: Timed): Promise<void>;
+  reload(options?: Timed): Promise<void>;
+  send<Result = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<Result>;
   title(): Promise<string>;
   url(): string;
   content(): Promise<string>;

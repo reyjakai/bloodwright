@@ -248,6 +248,7 @@ function signalProcess(child, signal, group = false) {
     if (group && !windows) process.kill(-child.pid, signal);
     else if (child.exitCode === null && child.signalCode === null) child.kill(signal);
   } catch (error) {
+    if (error.code === 'EPERM' && group && process.platform === 'darwin') return error;
     if (error.code !== 'ESRCH') throw error;
   }
 }
@@ -302,22 +303,25 @@ async function exitsWithin(exited, ms) {
   }
 }
 
-export function launchBrowser(options = {}) {
-  return launchLocal(options, false);
+export function launchBrowser(options = {}, signal) {
+  return launchLocal(options, false, signal);
 }
 
-export async function launchBrowserPipe(options = {}) {
+export async function launchBrowserPipe(options = {}, signal) {
   if (windows) throw new Error('CDP pipe transport requires POSIX');
-  return launchLocal(options, true);
+  return launchLocal(options, true, signal);
 }
 
-async function launchLocal(options, pipeTransport) {
+async function launchLocal(options, pipeTransport, signal) {
   const timeout = operationTimeout(options.timeout);
+  signal?.throwIfAborted();
   const browser = await discoverBrowser(options);
+  signal?.throwIfAborted();
   const profile = await mkdtemp(join(tmpdir(), 'bloodwright-'));
   let child;
   let startupPage;
   try {
+    signal?.throwIfAborted();
     // Chromium exits when this pipe closes, so it cannot outlive a killed or crashed parent.
     const lifecyclePipe = browser.engine === 'chromium' && !pipeTransport;
     const flags = launchArgs(browser.engine, profile, options, pipeTransport);
@@ -333,13 +337,18 @@ async function launchLocal(options, pipeTransport) {
     await rm(profile, { recursive: true, force: true });
     throw error;
   }
-  let exited = false;
-  const closed = new Promise((resolve) => child.once('close', () => {
-    exited = true;
-    resolve();
-  }));
   let spawnError;
-  child.on('error', (error) => { spawnError = error; });
+  const exited = new Promise(resolve => {
+    function finish() {
+      for (const stream of child.stdio) stream?.destroy();
+      resolve();
+    }
+    child.once('exit', finish);
+    child.on('error', error => {
+      spawnError = error;
+      if (!child.pid) finish();
+    });
+  });
   let stderr = '';
   let advertised;
   let announce;
@@ -363,16 +372,18 @@ async function launchLocal(options, pipeTransport) {
       try {
         if (pipeTransport) for (const stream of pipes) stream.destroy();
         if (child.pid && !windows) {
-          signalProcess(child, 'SIGTERM', true);
+          const termError = signalProcess(child, 'SIGTERM', true);
           if (!await groupExitsWithin(child.pid, 4000)) {
-            signalProcess(child, 'SIGKILL', true);
-            if (!await groupExitsWithin(child.pid, 4000)) throw new Error('Browser process group did not exit');
+            const killError = signalProcess(child, 'SIGKILL', true);
+            if (!await groupExitsWithin(child.pid, 4000)) {
+              throw killError ?? termError ?? new Error('Browser process group did not exit');
+            }
           }
         } else {
           signalProcess(child, 'SIGTERM');
-          if (!await exitsWithin(closed, 4000)) signalProcess(child, 'SIGKILL');
+          if (!await exitsWithin(exited, 4000)) signalProcess(child, 'SIGKILL');
         }
-        if (!await exitsWithin(closed, 4000)) throw new Error('Browser did not exit');
+        if (!await exitsWithin(exited, 4000)) throw new Error('Browser did not exit');
       } finally {
         await rm(profile, { recursive: true, force: true, maxRetries: 3 });
       }
@@ -382,12 +393,14 @@ async function launchLocal(options, pipeTransport) {
   try {
     if (pipeTransport) {
       await once(child, 'spawn');
+      signal?.throwIfAborted();
       const [pipeIn, pipeOut] = pipes;
       return { pid: child.pid, pipeIn, pipeOut, close, startupPage };
     }
     while (performance.now() < deadline) {
+      signal?.throwIfAborted();
       if (spawnError) throw spawnError;
-      if (exited || child.exitCode !== null || child.signalCode !== null) {
+      if (child.exitCode !== null || child.signalCode !== null) {
         throw new Error('Browser exited before its DevTools endpoint was ready');
       }
       const activePort = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(error => {

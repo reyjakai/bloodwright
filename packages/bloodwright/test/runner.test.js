@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expect } from 'bloodwright-core/runner';
@@ -35,6 +38,177 @@ test('runner synchronous matchers and negation', () => {
   expect('abc').toBeTruthy();
   expect(1).not.toBe(2);
   assert.throws(() => expect(1).not.not.toBe(2), /toBe/);
+});
+
+test('runner click waits for the button to settle and rechecks the hit after moving the mouse', live, async (t) => {
+  const { path } = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { test } from '@playwright/test';
+    test('moving button', async ({ page }) => {
+      await page.setContent('<button id="moving" style="position:absolute;top:0"><span>Click</span></button>');
+      await page.evaluate(() => {
+        const button = document.querySelector('#moving');
+        window.clicks = [];
+        let frames = 0;
+        button.onclick = () => window.clicks.push(frames);
+        function move() {
+          button.style.top = frames++ % 2 ? '0px' : '200px';
+          if (frames < 12) requestAnimationFrame(move);
+        }
+        requestAnimationFrame(move);
+      });
+      await page.locator('#moving').click();
+      assert.deepEqual(await page.evaluate('window.clicks'), [12]);
+
+      await page.setContent('<button id="covered">Click</button>');
+      await page.evaluate(() => {
+        const button = document.querySelector('#covered');
+        window.hits = [];
+        button.onclick = () => window.hits.push('button');
+        button.addEventListener('mousemove', () => {
+          const cover = document.createElement('aside');
+          cover.style.cssText = 'position:fixed;inset:0';
+          cover.onclick = () => window.hits.push('cover');
+          document.body.append(cover);
+          setTimeout(() => cover.remove(), 100);
+        }, { once: true });
+      });
+      await page.locator('#covered').click();
+      assert.deepEqual(await page.evaluate('window.hits'), ['button']);
+    });
+  `);
+  const { stdout } = await run(path, '--executable-path', executablePath);
+  assert.match(stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('runner click preserves scroll for a visible target and sends a mouse move before pressing', live, async (t) => {
+  const { path } = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { test } from '@playwright/test';
+    test('visible and offscreen buttons', async ({ page }) => {
+      await page.setContent('<div style="height:3000px"></div><button id="visible">Click</button>'
+        + '<div style="height:3000px"></div><button id="below">Below</button>');
+      await page.evaluate(() => {
+        window.seen = [];
+        for (const type of ['mousemove', 'mousedown', 'click']) {
+          addEventListener(type, event => window.seen.push(type + ':' + event.target.id));
+        }
+        scrollTo(0, 2900);
+      });
+      await page.locator('#visible').click();
+      assert.deepEqual(await page.evaluate('[scrollY, ...window.seen]'),
+        [2900, 'mousemove:visible', 'mousedown:visible', 'click:visible']);
+      await page.locator('#below').click();
+      const [scroll, last] = await page.evaluate('[scrollY, window.seen.at(-1)]');
+      assert.ok(scroll > 2900);
+      assert.equal(last, 'click:below');
+
+      await page.setContent('<div id="scroller" style="height:50px;overflow:auto">'
+        + '<div style="height:200px"></div><button id="nested">Nested</button></div>');
+      await page.evaluate(() => {
+        document.querySelector('#nested').onclick = () => { window.nestedClicked = true; };
+      });
+      await page.locator('#nested').click();
+      assert.ok(await page.evaluate('document.querySelector("#scroller").scrollTop > 0 && window.nestedClicked'));
+    });
+  `);
+  const { stdout } = await run(path, '--executable-path', executablePath);
+  assert.match(stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('runner click can scroll a target out from under a fixed header', live, async (t) => {
+  const { path } = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { test } from '@playwright/test';
+    test('fixed header', async ({ page }) => {
+      await page.setContent('<header style="position:fixed;top:0;left:0;right:0;height:100px;z-index:1"></header>'
+        + '<div style="height:1500px"></div><button id="target">Click</button>'
+        + '<div style="height:1500px"></div>');
+      await page.evaluate(() => {
+        document.querySelector('#target').onclick = () => { window.clicked = true; };
+        scrollTo(0, 1500);
+      });
+      assert.equal(await page.evaluate('document.elementFromPoint(20, 20).localName'), 'header');
+      await page.locator('#target').click({ timeout: 1000 });
+      assert.equal(await page.evaluate('window.clicked'), true);
+      assert.ok(await page.evaluate('document.querySelector("#target").getBoundingClientRect().top > 100'));
+    });
+  `);
+  const { stdout } = await run(path, '--executable-path', executablePath);
+  assert.match(stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('runner type and press can focus a zero-size textarea but do not type into an unfocusable element', live, async (t) => {
+  const { path } = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { test } from '@playwright/test';
+    test('focus', async ({ page }) => {
+      await page.setContent('<textarea id="editor" style="position:absolute;width:0;height:0;padding:0;border:0;opacity:0"></textarea>'
+        + '<button id="reset">Reset focus</button><div id="other">Unfocusable</div>');
+      const editor = page.locator('#editor');
+      await editor.press('a', { timeout: 1000 });
+      await page.evaluate(() => document.querySelector('#reset').focus());
+      await editor.type('bc', { timeout: 1000 });
+      assert.equal(await editor.inputValue(), 'abc');
+      await assert.rejects(page.locator('#other').press('z', { timeout: 100 }), /element not focusable/);
+      assert.equal(await editor.inputValue(), 'abc');
+    });
+  `);
+  const { stdout } = await run(path, '--executable-path', executablePath);
+  assert.match(stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('runner locator timeouts distinguish missing, invisible, disabled, and covered elements', live, async (t) => {
+  const { path } = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { test } from '@playwright/test';
+    test('click timeout reasons', async ({ page }) => {
+      const button = page.locator('#button');
+      const cases = [
+        ['', /element not found/],
+        ['<button id="button" style="visibility:hidden">Click</button>', /element not visible/],
+        ['<button id="button" disabled>Click</button>', /element disabled/],
+        ['<button id="button">Click</button><aside style="position:fixed;inset:0"></aside>',
+          /element covered by <aside> at \\(.*?, .*?\\)/],
+      ];
+      for (const [html, reason] of cases) {
+        await page.setContent(html);
+        await assert.rejects(button.click({ timeout: 100 }), reason);
+      }
+      await page.setContent('<button id="button" style="position:absolute">Click</button>');
+      await page.evaluate(() => {
+        const target = document.querySelector('#button');
+        const move = () => {
+          target.style.top = target.style.top === '50px' ? '100px' : '50px';
+          requestAnimationFrame(move);
+        };
+        requestAnimationFrame(move);
+      });
+      await assert.rejects(button.click({ timeout: 150 }), /element position not stable/);
+    });
+  `);
+  const { stdout } = await run(path, '--executable-path', executablePath);
+  assert.match(stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('runner test deadline reports a pending locator action but not a completed action', live, async (t) => {
+  const { path } = await spec(t, `
+    import { test } from '@playwright/test';
+    test('pending action', async ({ page }) => {
+      await page.locator('#missing').click({ timeout: 10_000 });
+    });
+    test('completed action', async ({ page }) => {
+      await page.locator('#missing').waitFor({ state: 'detached' });
+      await new Promise(() => {});
+    });
+  `);
+  await assert.rejects(run(path, '--executable-path', executablePath, '--timeout', '300'), error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stdout, /0 passed, 2 failed, 0 skipped/);
+    assert.match(error.stderr, /Timed out after 300 ms: .*pending action while waiting for locator\("#missing"\)\.click\(\): element not found/);
+    assert.match(error.stderr, /Timed out after 300 ms: .*completed action\n/);
+    return true;
+  });
 });
 
 test('runner rejects invalid workers and reports empty discovery without starting a browser', async (t) => {
@@ -83,8 +257,12 @@ test('runner rejects repeat in-process runs instead of dropping setup registrati
     import assert from 'node:assert/strict';
     import { runTests } from 'bloodwright-core/runner';
     const paths = [${JSON.stringify(path)}];
+    const listeners = () => ['SIGINT', 'SIGTERM'].map(signal => process.listeners(signal));
+    const original = listeners();
     assert.deepEqual(await runTests(paths), { passed: 0, failed: 0, skipped: 1 });
+    assert.deepEqual(listeners(), original);
     await assert.rejects(runTests(paths), /one run per process/);
+    assert.deepEqual(listeners(), original);
   `], { cwd: fileURLToPath(new URL('../', import.meta.url)), timeout: 10_000 });
 });
 
@@ -491,5 +669,164 @@ test('timed-out in-process tests and workers release live timers and stop pollin
       assert.match(error.stdout, /1 passed, 1 failed, 0 skipped/);
       return true;
     });
+  }
+});
+
+test('reports collected results even when browser teardown fails', live, async (t) => {
+  const { path } = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { test } from '@playwright/test';
+    import { CDPClient } from ${JSON.stringify(new URL('../direct.js', import.meta.url).href)};
+    const close = CDPClient.prototype.close;
+    CDPClient.prototype.close = async function () {
+      await close.call(this);
+      throw new Error('fixture close failed');
+    };
+    test('uses Chrome', async ({ page }) => assert.equal(page.url(), 'about:blank'));
+    test('fails separately', () => { throw new Error('fixture test failed'); });
+    test.skip('skipped', () => {});
+  `);
+  for (const workers of ['1', '2']) {
+    await assert.rejects(run(path, '--workers', workers, '--executable-path', executablePath), error => {
+      assert.equal(error.code, 1);
+      assert.match(error.stdout, /1 passed, 1 failed, 1 skipped/);
+      assert.match(error.stderr, /FAIL .*fails separately[\s\S]*fixture test failed/);
+      assert.match(error.stderr, /bloodwright: Browser teardown failed: fixture close failed/);
+      return true;
+    });
+  }
+});
+
+test('runner signals clean up active browsers, profiles, and forked workers', {
+  ...live, skip: live.skip || (process.platform === 'win32' && 'Requires POSIX signals'),
+}, async (t) => {
+  const { path, root } = await spec(t, `
+    import { test } from '@playwright/test';
+    for (const title of ['first', 'second']) {
+      test(title, async ({ page }) => {
+        if (process.send) {
+          process.removeAllListeners('SIGINT');
+          process.removeAllListeners('SIGTERM');
+        }
+        console.log('ready ' + process.pid + ' ' + page.client.pid);
+        setInterval(() => {}, 1000);
+        await new Promise(() => {});
+      });
+    }
+  `);
+  for (const workers of [1, 2]) {
+    for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+      const profiles = await mkdtemp(join(root, 'profiles-'));
+      const child = spawn(process.execPath, [cli, 'test', path, '--workers', String(workers),
+        '--executable-path', executablePath], { env: { ...process.env, TMPDIR: profiles } });
+      t.after(() => child.kill('SIGKILL'));
+      const timeout = AbortSignal.timeout(8_000);
+      const exited = once(child, 'exit', { signal: timeout });
+      void exited.catch(() => {});
+      const lines = createInterface({ input: child.stdout, signal: timeout });
+      const processes = new Set();
+      let ready = 0;
+      for await (const line of lines) {
+        const match = /^ready (\d+) (\d+)$/.exec(line);
+        if (!match) continue;
+        processes.add(Number(match[1]));
+        processes.add(Number(match[2]));
+        if (++ready === workers) break;
+      }
+      try {
+        assert.equal(ready, workers);
+        assert.equal((await readdir(profiles)).filter(name => name.startsWith('bloodwright-')).length, workers);
+        child.kill(signal);
+        assert.deepEqual(await exited, [code, null]);
+        for (const pid of processes) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+        assert.deepEqual((await readdir(profiles)).filter(name => name.startsWith('bloodwright-')), []);
+      } finally {
+        for (const pid of processes) {
+          try { process.kill(pid, 'SIGKILL'); }
+          catch (error) { if (error.code !== 'ESRCH') throw error; }
+        }
+      }
+    }
+  }
+});
+
+test('runner force-kills a blocked worker after the IPC shutdown grace period', {
+  skip: process.platform === 'win32' && 'Requires POSIX signals',
+  timeout: 10_000,
+}, async (t) => {
+  const { path } = await spec(t, `
+    import { test } from '@playwright/test';
+    test('blocked worker', () => {
+      console.log('ready ' + process.pid);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    });
+  `);
+  const child = spawn(process.execPath, [cli, 'test', path, '--workers', '2']);
+  t.after(() => child.kill('SIGKILL'));
+  const timeout = AbortSignal.timeout(7_000);
+  const exited = once(child, 'exit', { signal: timeout });
+  void exited.catch(() => {});
+  const lines = createInterface({ input: child.stdout, signal: timeout });
+  let workerPid;
+  try {
+    for await (const line of lines) {
+      const ready = /^ready (\d+)$/.exec(line);
+      if (ready) {
+        workerPid = Number(ready[1]);
+        break;
+      }
+    }
+    assert.ok(workerPid);
+    child.kill('SIGTERM');
+    assert.deepEqual(await exited, [143, null]);
+    assert.throws(() => process.kill(workerPid, 0), { code: 'ESRCH' });
+  } finally {
+    if (workerPid) {
+      try { process.kill(workerPid, 'SIGKILL'); }
+      catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+  }
+});
+
+test('runner can be interrupted while waiting for browser startup with no deadline', {
+  skip: process.platform === 'win32' && 'Requires POSIX signals',
+  timeout: 10_000,
+}, async (t) => {
+  const { path, root } = await spec(t, `
+    import { test } from '@playwright/test';
+    test('launches', async ({ page }) => page.title());
+  `);
+  const wrapper = join(root, 'wrapper');
+  const marker = join(root, 'pid');
+  await writeFile(wrapper, `#!/usr/bin/env node
+require('node:fs').writeFileSync(process.env.BROWSER_PID_FILE, String(process.pid));
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+  const child = spawn(process.execPath, [cli, 'test', path, '--timeout', '0', '--executable-path', wrapper], {
+    env: { ...process.env, TMPDIR: root, BROWSER_PID_FILE: marker }, stdio: 'ignore',
+  });
+  t.after(() => child.kill('SIGKILL'));
+  const timeout = AbortSignal.timeout(6_000);
+  const exited = once(child, 'exit', { signal: timeout });
+  void exited.catch(() => {});
+  let pid;
+  try {
+    while (!pid) {
+      pid = Number(await readFile(marker, 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return '';
+      }));
+      if (!pid) await delay(20, undefined, { signal: timeout });
+    }
+    assert.equal((await readdir(root)).filter(name => name.startsWith('bloodwright-')).length, 1);
+    child.kill('SIGTERM');
+    assert.deepEqual(await exited, [143, null]);
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    assert.deepEqual((await readdir(root)).filter(name => name.startsWith('bloodwright-')), []);
+  } finally {
+    if (pid) {
+      try { process.kill(pid, 'SIGKILL'); }
+      catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
   }
 });

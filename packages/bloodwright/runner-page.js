@@ -20,16 +20,18 @@ async function poll(probe, timeout, message, signal) {
   const deadline = ms ? performance.now() + ms : Infinity;
   for (let interval = 8;; interval = Math.min(100, interval * 2)) {
     signal?.throwIfAborted();
-    const result = await probe();
+    const result = await probe(deadline - performance.now());
     signal?.throwIfAborted();
     if (result !== undefined) return result;
     const remaining = deadline - performance.now();
-    if (remaining <= 0) throw new Error(message);
+    if (remaining <= 0) break;
     await delay(Math.min(interval, remaining), undefined, { signal });
+    if (performance.now() >= deadline) break;
   }
+  throw new Error(typeof message === 'function' ? message() : message);
 }
 
-function inspect({ selectors, operation, value }) {
+async function inspect({ selectors, operation, value, remaining, previous }) {
   const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
   const match = (text, query) => {
     text = normalize(text);
@@ -122,7 +124,13 @@ function inspect({ selectors, operation, value }) {
       value: el.matches('input,textarea,select') ? el.value : undefined,
       attribute: value === undefined ? undefined : el.getAttribute(value) };
   }
-  if (!visible(el) || !enabled(el)) return { count: 0 };
+  const blocked = reason => ({ count: 1, reason });
+  if (!enabled(el)) return blocked('element disabled');
+  if (operation === 'focus') {
+    el.focus?.();
+    return el.contains(document.activeElement) ? { count: 1 } : blocked('element not focusable');
+  }
+  if (!visible(el)) return blocked('element not visible');
   if (operation === 'fill') {
     if (el.readOnly || !(el.isContentEditable || el.matches('textarea, input:not([type]), input:is([type=text],[type=search],[type=url],[type=tel],[type=email],[type=password],[type=number])'))) {
       throw new Error('Locator does not point to an editable text field');
@@ -136,22 +144,76 @@ function inspect({ selectors, operation, value }) {
     } else el.select();
     return { count: 1 };
   }
-  if (operation === 'focus') {
-    el.focus();
-    return { count: 1 };
-  }
   if (operation === 'check') {
     if (!el.matches('input:is([type=checkbox],[type=radio]),[role=checkbox],[role=radio],[role=switch]')) {
       throw new Error('Locator does not point to a checkbox or radio button');
     }
     if (checked(el) === value) return { count: 1 };
   }
-  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-  const rect = el.getBoundingClientRect();
-  const x = (Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2;
-  const y = (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2;
-  if (!el.contains(document.elementFromPoint(x, y))) return { count: 0 };
-  return { count: 1, point: { x, y } };
+  function box() {
+    const { x, y, width, height } = el.getBoundingClientRect();
+    return [x, y, width, height];
+  }
+  function clickPoint([x, y, width, height]) {
+    let left = Math.max(0, x), right = Math.min(innerWidth, x + width);
+    let top = Math.max(0, y), bottom = Math.min(innerHeight, y + height);
+    if (left >= right || top >= bottom) return;
+    const center = () => ({ x: (left + right) / 2, y: (top + bottom) / 2 });
+    const viewportPoint = center();
+    if (el.contains(document.elementFromPoint(viewportPoint.x, viewportPoint.y))) return viewportPoint;
+    for (let parent = el.parentElement; parent && parent !== document.scrollingElement; parent = parent.parentElement) {
+      const { overflowX, overflowY } = getComputedStyle(parent);
+      if (overflowX === 'visible' && overflowY === 'visible') continue;
+      const rect = parent.getBoundingClientRect();
+      const clipX = rect.left + parent.clientLeft, clipY = rect.top + parent.clientTop;
+      if (overflowX !== 'visible') {
+        left = Math.max(left, clipX);
+        right = Math.min(right, clipX + parent.clientWidth);
+      }
+      if (overflowY !== 'visible') {
+        top = Math.max(top, clipY);
+        bottom = Math.min(bottom, clipY + parent.clientHeight);
+      }
+    }
+    if (left < right && top < bottom) return center();
+  }
+  function hitTest(point) {
+    if (!point) return blocked('element outside the viewport');
+    const { x, y } = point;
+    const hit = document.elementFromPoint(x, y);
+    if (el.contains(hit)) return { count: 1, point };
+    const target = hit ? '<' + hit.localName + '>' : 'no element';
+    return blocked('element covered by ' + target + ' at (' + x + ', ' + y + ')');
+  }
+  const sameBox = (a, b) => a.every((value, index) => value === b[index]);
+  if (previous) {
+    return sameBox(previous.box, box()) ? hitTest(previous.point) : blocked('element position not stable');
+  }
+  let initial = hitTest(clickPoint(box()));
+  if (initial.reason) {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    initial = hitTest(clickPoint(box()));
+  }
+  if (initial.reason) return initial;
+  const stable = await new Promise(resolve => {
+    const timer = remaining === undefined ? undefined : setTimeout(() => {
+      cancelAnimationFrame(frame);
+      resolve();
+    }, Math.max(0, remaining));
+    let frame = requestAnimationFrame(() => {
+      const first = box();
+      frame = requestAnimationFrame(() => {
+        clearTimeout(timer);
+        const second = box();
+        resolve(sameBox(first, second) ? second : undefined);
+      });
+    });
+  });
+  if (!el.isConnected) return { count: 0 };
+  if (!stable) return blocked('element position not stable');
+  if (!visible(el)) return blocked('element not visible');
+  if (!enabled(el)) return blocked('element disabled');
+  return { ...hitTest(clickPoint(stable)), box: stable };
 }
 
 function textQuery(value, exact = false) {
@@ -159,17 +221,25 @@ function textQuery(value, exact = false) {
 }
 
 export class Page extends DirectPage {
-  constructor(client, targetId, options, signal) {
+  constructor(client, targetId, options, getScope) {
     super(client, targetId);
     this.options = options;
-    this.getSignal = signal;
+    this.getScope = getScope;
   }
 
-  get signal() { return this.getSignal(); }
+  get signal() { return this.getScope()?.signal; }
 
-  static async create(client, contextId, options, signal) {
+  async trackStep(label, action) {
+    const pending = this.getScope()?.pendingSteps;
+    const step = { label };
+    pending?.add(step);
+    try { return await action(step); }
+    finally { pending?.delete(step); }
+  }
+
+  static async create(client, contextId, options, getScope) {
     const { targetId } = await client.send('Target.createTarget', { url: 'about:blank', browserContextId: contextId });
-    const page = new Page(client, targetId, options, signal);
+    const page = new Page(client, targetId, options, getScope);
     try {
       const viewport = options.viewport === undefined ? { width: 1280, height: 720 } : options.viewport;
       if (viewport) await page.send('Emulation.setDeviceMetricsOverride', {
@@ -201,19 +271,24 @@ export class Page extends DirectPage {
     return special === undefined ? result.value : Number(special);
   }
 
-  async setContent(html, { timeout = this.options.timeout } = {}) {
-    await this.evaluate((html) => {
-      document.open();
-      document.write(html);
-      document.close();
-    }, html);
-    await poll(async () => await this.evaluate('document.readyState') === 'complete' || undefined,
-      timeout, 'Timed out waiting for page content to load', this.signal);
+  setContent(html, { timeout = this.options.timeout } = {}) {
+    return this.trackStep('page.setContent()', async () => {
+      await this.evaluate((html) => {
+        document.open();
+        document.write(html);
+        document.close();
+      }, html);
+      await poll(async () => await this.evaluate('document.readyState') === 'complete' || undefined,
+        timeout, 'Timed out waiting for page content to load', this.signal);
+    });
   }
 
   goto(url, { timeout = this.options.timeout } = {}) {
-    return super.goto(this.options.baseURL ? new URL(url, this.options.baseURL).href : url, { timeout });
+    return this.trackStep('page.goto()', () =>
+      super.goto(this.options.baseURL ? new URL(url, this.options.baseURL).href : url, { timeout }));
   }
+
+  reload(options) { return this.trackStep('page.reload()', () => super.reload(options)); }
 
   content() {
     return this.evaluate(() => (document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '')
@@ -251,60 +326,90 @@ export class Locator {
   getByPlaceholder(text, { exact } = {}) { return this.#add('placeholder', textQuery(text, exact)); }
   getByTestId(id) { return this.#add('testId', id); }
 
-  inspect(operation, value) { return this.page.evaluate(inspect, { selectors: this.selectors, operation, value }); }
+  inspect(operation, value, options) {
+    return this.page.evaluate(inspect, { selectors: this.selectors, operation, value, ...options });
+  }
 
   #unique(state) {
     if (state.count > 1) throw new Error('Strict locator matched ' + state.count + ' elements');
     return state;
   }
 
-  #find(operation, value, { timeout = this.page.options.timeout } = {}) {
-    return poll(async () => {
-      const state = this.#unique(await this.inspect(operation, value));
-      return state.count === 1 ? state : undefined;
-    }, timeout, 'Timed out waiting for locator: ' + JSON.stringify(this.selectors), this.page.signal);
+  #step(method, action) {
+    const [selector] = this.selectors;
+    const target = this.selectors.length === 1 && selector.kind === 'css' ? selector.query : this.selectors;
+    return this.page.trackStep('locator(' + JSON.stringify(target) + ').' + method + '()', action);
   }
 
-  async #click(point) {
+  #retry(probe, timeout, step) {
+    return poll(async remaining => {
+      const state = this.#unique(await probe(remaining));
+      step.reason = state.reason ?? (state.count === 0 ? 'element not found' : undefined);
+      return step.reason === undefined ? state : undefined;
+    }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + step.reason, this.page.signal);
+  }
+
+  #find(operation, value, { timeout = this.page.options.timeout } = {}, step) {
+    return this.#retry(() => this.inspect(operation, value), timeout, step);
+  }
+
+  async #click(operation, value, { timeout = this.page.options.timeout } = {}, step) {
+    const { point } = await this.#retry(async remaining => {
+      const state = await this.inspect(operation, value, { remaining: Number.isFinite(remaining) ? remaining : undefined });
+      if (!state.point) return state;
+      await this.page.send('Input.dispatchMouseEvent', { ...state.point, type: 'mouseMoved' });
+      return this.inspect(operation, value, { previous: state });
+    }, timeout, step);
     if (!point) return;
     for (const type of ['mousePressed', 'mouseReleased']) {
       await this.page.send('Input.dispatchMouseEvent', { ...point, type, button: 'left', clickCount: 1 });
     }
   }
 
-  async click(options) { await this.#click((await this.#find('click', undefined, options)).point); }
-  async fill(value, options) {
-    await this.#find('fill', undefined, options);
-    if (value) await this.page.send('Input.insertText', { text: value });
-    else await this.page.press('Backspace');
+  click(options) { return this.#step('click', step => this.#click('click', undefined, options, step)); }
+  fill(value, options) {
+    return this.#step('fill', async step => {
+      await this.#find('fill', undefined, options, step);
+      if (value) await this.page.send('Input.insertText', { text: value });
+      else await this.page.press('Backspace');
+    });
   }
 
-  async type(text, options) {
-    await this.#find('focus', undefined, options);
-    for (const char of text) await this.page.press(char === '\n' ? 'Enter' : char === '\t' ? 'Tab' : char);
+  type(text, options) {
+    return this.#step('type', async step => {
+      await this.#find('focus', undefined, options, step);
+      for (const char of text) await this.page.press(char === '\n' ? 'Enter' : char === '\t' ? 'Tab' : char);
+    });
   }
 
-  async press(key, options) {
-    await this.#find('focus', undefined, options);
-    await this.page.press(key);
+  press(key, options) {
+    return this.#step('press', async step => {
+      await this.#find('focus', undefined, options, step);
+      await this.page.press(key);
+    });
   }
 
-  async #check(checked, options) {
-    await this.#click((await this.#find('check', checked, options)).point);
-    if ((await this.#find('read', undefined, options)).checked !== checked) {
-      throw new Error('Click did not change the checked state');
-    }
+  #check(checked, options) {
+    return this.#step(checked ? 'check' : 'uncheck', async step => {
+      await this.#click('check', checked, options, step);
+      if ((await this.#find('read', undefined, options, step)).checked !== checked) {
+        throw new Error('Click did not change the checked state');
+      }
+    });
   }
   check(options) { return this.#check(true, options); }
   uncheck(options) { return this.#check(false, options); }
-  async textContent(options) { return (await this.#find('read', undefined, options)).text; }
-  async innerText(options) { return (await this.#find('read', undefined, options)).innerText; }
+  #read(method, key, attribute, options) {
+    return this.#step(method, async step => (await this.#find('read', attribute, options, step))[key]);
+  }
+  textContent(options) { return this.#read('textContent', 'text', undefined, options); }
+  innerText(options) { return this.#read('innerText', 'innerText', undefined, options); }
   async inputValue(options) {
-    const { value } = await this.#find('read', undefined, options);
+    const value = await this.#read('inputValue', 'value', undefined, options);
     if (value === undefined) throw new Error('Locator does not point to an input, textarea, or select');
     return value;
   }
-  async getAttribute(name, options) { return (await this.#find('read', name, options)).attribute; }
+  getAttribute(name, options) { return this.#read('getAttribute', 'attribute', name, options); }
   count() { return this.inspect('count'); }
   allTextContents() { return this.inspect('texts'); }
   async isVisible() { return this.#unique(await this.inspect('state')).visible; }
@@ -314,8 +419,10 @@ export class Locator {
       visible: result => result.visible, hidden: result => !result.visible,
     };
     if (!Object.hasOwn(predicates, state)) throw new Error('Unknown locator state: ' + state);
-    await poll(async () => predicates[state](this.#unique(await this.inspect('state'))) || undefined,
-      timeout, 'Timed out waiting for locator to be ' + state, this.page.signal);
+    await this.#step('waitFor', () => poll(
+      async () => predicates[state](this.#unique(await this.inspect('state'))) || undefined,
+      timeout, 'Timed out waiting for locator to be ' + state, this.page.signal,
+    ));
   }
 }
 
@@ -338,11 +445,11 @@ export function expect(actual, negated = false) {
   const page = actual instanceof Page ? actual : locator ? actual.page : undefined;
   const message = (name, expected) => 'Expected ' + (locator ? 'locator' : page ? 'page' : format(actual))
     + ' ' + (negated ? 'not ' : '') + name + (expected === undefined ? '' : ' ' + format(expected));
-  async function retry(name, expected, timeout, probe) {
-    await poll(async () => {
+  function retry(name, expected, timeout, probe) {
+    return page.trackStep('expect(' + (locator ? 'locator' : 'page') + ').' + name + '()', () => poll(async () => {
       const pass = await probe();
       return pass !== undefined && Boolean(pass) !== negated || undefined;
-    }, timeout ?? assertionTimeout, message(name, expected), page.signal);
+    }, timeout ?? assertionTimeout, message(name, expected), page.signal));
   }
   const web = (name, probe) => (expected, { timeout } = {}) => retry(name, expected, timeout, () => probe(expected));
   const state = (name, probe) => ({ timeout } = {}) => retry(name, undefined, timeout, probe);

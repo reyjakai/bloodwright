@@ -369,3 +369,84 @@ while [ ! -f "$RELEASE" ]; do sleep 0.05; done
     assert.throws(() => process.kill(-local.pid, 0), { code: 'ESRCH' });
   }
 });
+
+test('close does not wait for stderr and DevTools pipes inherited by a detached helper', {
+  skip: process.platform === 'win32' && 'Requires POSIX process groups',
+  timeout: 10_000,
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bloodwright-stderr-'));
+  const wrapper = join(dir, 'wrapper');
+  const pidFile = join(dir, 'helper');
+  t.after(async () => {
+    const pid = Number(await readFile(pidFile, 'utf8').catch(() => ''));
+    if (pid) {
+      try { process.kill(pid); }
+      catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  await writeFile(wrapper, `#!/usr/bin/env node
+const { spawn } = require('node:child_process');
+const { writeFileSync } = require('node:fs');
+const helper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {
+  detached: true, stdio: ['ignore', 'ignore', 2, 3, 4],
+});
+helper.unref();
+writeFileSync(process.env.HELPER_PID_FILE, String(helper.pid));
+console.error('DevTools listening on ws://127.0.0.1:12345/devtools/browser/fixture');
+setTimeout(() => {}, 10000);
+`, { mode: 0o700 });
+  const script = `
+    import { launchBrowser } from ${JSON.stringify(new URL('../launcher.js', import.meta.url).href)};
+    const local = await launchBrowser(${JSON.stringify({
+      executablePath: wrapper, engine: 'chromium', env: { HELPER_PID_FILE: pidFile }, timeout: 3_000,
+    })});
+    await local.close();
+  `;
+  const launcher = spawn(process.execPath, ['--input-type=module', '--eval', script], { stdio: 'inherit' });
+  t.after(() => launcher.kill('SIGKILL'));
+  assert.deepEqual(await once(launcher, 'exit', { signal: AbortSignal.timeout(7_000) }), [0, null]);
+  const helper = Number(await readFile(pidFile, 'utf8'));
+  assert.doesNotThrow(() => process.kill(helper, 0));
+});
+
+test('Darwin close tolerates transient EPERM but reports persistent signal denial', {
+  skip: process.platform === 'win32' && 'Requires POSIX process groups',
+  timeout: 10_000,
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bloodwright-eperm-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const wrapper = join(dir, 'wrapper');
+  await writeFile(wrapper, `#!/bin/sh
+echo 'DevTools listening on ws://127.0.0.1:12345/devtools/browser/fixture' >&2
+exec sleep 10
+`, { mode: 0o700 });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const kill = process.kill;
+  const options = { executablePath: wrapper, engine: 'chromium', timeout: 3_000 };
+  for (const transient of [true, false]) {
+    const local = await launchBrowser(options);
+    const denial = Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+    const denied = [];
+    const mockKill = t.mock.method(process, 'kill', (pid, signal) => {
+      if (pid !== -local.pid || signal === 0) return kill(pid, signal);
+      denied.push(signal);
+      if (transient) kill(pid, signal);
+      throw denial;
+    });
+    let now = performance.now();
+    const clock = transient ? undefined : t.mock.method(performance, 'now', () => now += 5_000);
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+    try {
+      if (transient) await local.close();
+      else await assert.rejects(local.close(), error => error === denial);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      mockKill.mock.restore();
+      clock?.mock.restore();
+      try { kill(-local.pid, 'SIGKILL'); }
+      catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+    assert.deepEqual(denied, transient ? ['SIGTERM'] : ['SIGTERM', 'SIGKILL']);
+  }
+});

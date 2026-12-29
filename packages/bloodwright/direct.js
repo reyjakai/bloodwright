@@ -40,19 +40,23 @@ async function discoveryPayload(body) {
   }
 }
 
-async function discoverWebSocket(input, timeout) {
+async function discoverWebSocket(input, timeout, signal) {
   const url = endpointUrl(input);
   if (url.protocol === 'ws:' || url.protocol === 'wss:') return url;
   url.pathname = url.pathname.replace(/\/$/, '') + '/json/version';
   const response = await fetch(url, {
     redirect: 'error',
-    signal: timeout ? AbortSignal.timeout(timeout) : undefined,
-  }).catch(() => { throw new Error('CDP HTTP discovery failed'); });
+    signal: timeout ? AbortSignal.any([AbortSignal.timeout(timeout), ...(signal ? [signal] : [])]) : signal,
+  }).catch(() => {
+    signal?.throwIfAborted();
+    throw new Error('CDP HTTP discovery failed');
+  });
   if (!response.ok) {
     await response.body?.cancel();
     throw new Error('CDP discovery returned HTTP ' + response.status);
   }
   const payload = await discoveryPayload(response.body).catch(() => {
+    signal?.throwIfAborted();
     throw new Error('CDP discovery returned invalid or oversized JSON');
   });
   const ws = endpointUrl(payload?.webSocketDebuggerUrl);
@@ -65,7 +69,8 @@ async function discoverWebSocket(input, timeout) {
   return ws;
 }
 
-async function openWebSocket(url, timeout) {
+async function openWebSocket(url, timeout, signal) {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
     const timer = timeout ? setTimeout(() => fail('CDP WebSocket connection timed out'), timeout) : undefined;
@@ -74,6 +79,7 @@ async function openWebSocket(url, timeout) {
       socket.removeEventListener('open', open);
       socket.removeEventListener('error', error);
       socket.removeEventListener('close', error);
+      signal?.removeEventListener('abort', abort);
     }
     function fail(message) {
       cleanup();
@@ -83,6 +89,11 @@ async function openWebSocket(url, timeout) {
     function error() {
       fail('CDP WebSocket connection failed');
     }
+    function abort() {
+      cleanup();
+      socket.close();
+      reject(signal.reason);
+    }
     function open() {
       cleanup();
       resolve(socket);
@@ -90,6 +101,7 @@ async function openWebSocket(url, timeout) {
     socket.addEventListener('open', open);
     socket.addEventListener('error', error);
     socket.addEventListener('close', error);
+    signal?.addEventListener('abort', abort, { once: true });
   });
 }
 
@@ -180,21 +192,27 @@ export class CDPClient extends EventEmitter {
   }
 }
 
-async function connect(endpoint, timeout, local) {
-  const url = await discoverWebSocket(endpoint, timeout);
-  const socket = await openWebSocket(url, timeout);
+async function connect(endpoint, timeout, local, signal) {
+  const url = await discoverWebSocket(endpoint, timeout, signal);
+  const socket = await openWebSocket(url, timeout, signal);
   return new CDPClient(socket, timeout, local);
 }
 
-async function launchPipe(options, timeout) {
-  const local = await launchBrowserPipe(options);
+async function launchPipe(options, timeout, signal) {
+  const local = await launchBrowserPipe(options, signal);
   const client = new CDPClient(pipeTransport(local.pipeIn, local.pipeOut), timeout, local);
+  const abort = () => { void client.close().catch(() => {}); };
+  signal?.addEventListener('abort', abort, { once: true });
   try {
+    signal?.throwIfAborted();
     await client.send('Browser.getVersion');
     return client;
   } catch (error) {
     await client.close();
+    signal?.throwIfAborted();
     throw new Error('Browser exited before its DevTools pipe was ready or did not respond: ' + error.message, { cause: error });
+  } finally {
+    signal?.removeEventListener('abort', abort);
   }
 }
 
@@ -202,15 +220,15 @@ export async function connectDirect(endpoint, { timeout } = {}) {
   return connect(endpoint, operationTimeout(timeout));
 }
 
-export async function launchDirect(options = {}) {
+export async function launchDirect(options = {}, signal) {
   const timeout = operationTimeout(options.timeout);
-  if (options.cdpUrl !== undefined) return connect(options.cdpUrl, timeout);
+  if (options.cdpUrl !== undefined) return connect(options.cdpUrl, timeout, undefined, signal);
   if (options.transport === 'pipe' || (options.transport !== 'websocket' && process.platform !== 'win32')) {
-    return launchPipe(options, timeout);
+    return launchPipe(options, timeout, signal);
   }
-  const local = await launchBrowser(options);
+  const local = await launchBrowser(options, signal);
   try {
-    return await connect(local.endpoint, timeout, local);
+    return await connect(local.endpoint, timeout, local, signal);
   } catch (error) {
     await local.close();
     throw error;

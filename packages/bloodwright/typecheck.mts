@@ -62,6 +62,10 @@ fastTest.describe('lightweight runner types', () => {
   fastTest('types', async ({ page }) => {
     await fastExpect(page.getByRole('button', { name: /Run/ }).first()).not.toBeDisabled();
     fastExpect(await page.evaluate(n => n + 1, 1)).toBe(2);
+    await page.keyboard.press('Tab');
+    const { result } = await page.send<{ result: { value: string } }>('Runtime.evaluate', { expression: 'document.title' });
+    fastExpect(result.value.trim()).toBe('');
+    await page.reload({ timeout: 1_000 });
   });
 });
 
