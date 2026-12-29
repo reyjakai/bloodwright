@@ -3,4 +3,30 @@ Package {
     src: "src"
     entry: "bloodwright.main"
     caps: [.Fs, .Env, .Process, .Net, .Clock, .Random, .Stdio]
+    ffi: .Some { value: Ffi {
+        symbols: ["bw_*"]
+        windows: Link {
+            c_sources: ["c/bw_ipc.c"]
+            include_dirs: ["c"]
+            c_flags: [
+                "-O3",
+                "-DWIN32_LEAN_AND_MEAN",
+                "-D_CRT_SECURE_NO_WARNINGS",
+                "-Wno-unused-parameter",
+                "-Wno-sign-compare"
+            ]
+            libs: ["ws2_32", "advapi32"]
+        }
+        linux: Link {
+            c_sources: ["c/bw_ipc.c"]
+            include_dirs: ["c"]
+            c_flags: [
+                "-O3",
+                "-D_GNU_SOURCE",
+                "-Wno-unused-parameter",
+                "-Wno-sign-compare"
+            ]
+            libs: []
+        }
+    } }
 }

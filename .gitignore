@@ -29,3 +29,7 @@ coverage/
 test-results/
 playwright-report/
 .DS_Store
+driver/.blood/
+driver/bloodwright
+driver/bloodwright.exe
+driver/*.pdb
