@@ -8,10 +8,15 @@ name: CI
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   secret-scan:
     name: Secret scan
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, bloodwright]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -26,7 +31,8 @@ jobs:
 
   repo-hygiene:
     name: Repository hygiene
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, bloodwright]
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -71,12 +77,13 @@ jobs:
 
   javascript:
     name: JavaScript / TypeScript
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, bloodwright]
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: packages/bloodwright
     env:
-      BLOODWRIGHT_TEST_CHROME: google-chrome
+      BLOODWRIGHT_TEST_CHROME: /home/poppy/opt/google-chrome/chrome
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -86,12 +93,17 @@ jobs:
           node-version: 22
           package-manager-cache: false
       - run: npm ci --ignore-scripts
+      - name: Build native Bloodwright driver
+        run: /home/poppy/.blood/toolchains/v0.0.26/blood build -o ./bloodwright
+        working-directory: driver
       - run: npm run typecheck
       - run: npm test
 
   windows-daemon:
     name: Windows daemon
     runs-on: windows-latest
+    if: vars.WINDOWS_CI == 'true'
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: packages/bloodwright
@@ -109,9 +121,10 @@ jobs:
 
   python:
     name: Python
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, bloodwright]
+    timeout-minutes: 15
     env:
-      BLOODWRIGHT_TEST_CHROME: google-chrome
+      BLOODWRIGHT_TEST_CHROME: /home/poppy/opt/google-chrome/chrome
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -124,8 +137,8 @@ jobs:
 
   parity-eval:
     name: Playwright parity eval
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: [self-hosted, linux, bloodwright]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -141,8 +154,8 @@ jobs:
 
   benchmark-smoke:
     name: Benchmark smoke
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: [self-hosted, linux, bloodwright]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
