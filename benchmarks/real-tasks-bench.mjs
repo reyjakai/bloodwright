@@ -342,71 +342,16 @@ async function createArm(arm, { chrome, dir, env, deps }) {
   if (arm === 'playwright-mcp') {
     const mcpCli = join(deps, 'node_modules', '@playwright', 'mcp', 'cli.js');
     const client = createMcpClient(process.execPath, [mcpCli, '--headless', '--isolated', '--executable-path', chrome], env);
-    const labelMap = {
-      '#search': 'Search tickets',
-      '#edit-northstar': 'Edit Northstar ticket',
-      '#resolve': 'Mark as Resolved',
-      '#save-ticket': 'Save ticket',
-      '#category-camping': 'Camping',
-      '#open-cart': 'Open cart',
-      '#add-lantern': 'Add lantern to cart',
-      '#add-mug': 'Add mug to cart',
-      '#customer': 'Full name',
-      '#email': 'Email address',
-      '#address': 'Shipping address',
-      '#place-order': 'Place order',
-      '#digest': 'Weekly digest',
-      '#alerts': 'Project alerts',
-      '#summary-email': 'Monthly summary',
-      '#profile-tab': 'Profile',
-      '#display-name': 'Display name',
-      '#team': 'Team',
-      '#save-profile': 'Save profile',
-      '#sort-latency': 'Sort by latency',
-      '#grid-search': 'Filter services',
-      '#edit-142': 'Edit blood-engine-prod',
-      '#svc-note': 'Deploy note',
-      '#svc-save': 'Save note',
-      '#reveal-token': 'Reveal endpoint',
-    };
-    let lastSnap = '';
-    const updateSnap = blocks => {
-      const text = blocks.map(b => b.text ?? '').join('\n');
-      if (text.includes('[ref=')) lastSnap = text;
-      return text;
-    };
-    const findRef = async (sel) => {
-      const name = labelMap[sel];
-      const matchIn = (snap) => {
-        if (!name) return null;
-        const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(`"${esc}"[^\\n]*\\[ref=(e\\d+)\\]`);
-        return snap.match(re)?.[1] ?? null;
-      };
-      let ref = matchIn(lastSnap);
-      if (!ref) {
-        updateSnap(await client.call('browser_snapshot', {}));
-        ref = matchIn(lastSnap);
-      }
-      if (!ref) throw new Error(`playwright-mcp: could not resolve ref for ${sel} ("${name}")`);
-      return { ref, element: name };
-    };
     return {
       start: () => client.start(),
-      open: async url => { updateSnap(await client.call('browser_navigate', { url })); },
-      snapshot: async () => updateSnap(await client.call('browser_snapshot', {})),
-      click: async sel => {
-        const { ref, element } = await findRef(sel);
-        updateSnap(await client.call('browser_click', { ref, element }));
+      open: async url => { await client.call('browser_navigate', { url }); },
+      snapshot: async () => {
+        const blocks = await client.call('browser_snapshot', {});
+        return blocks.map(b => b.text ?? '').join('\n');
       },
-      fill: async (sel, val) => {
-        const { ref, element } = await findRef(sel);
-        updateSnap(await client.call('browser_type', { ref, element, text: val }));
-      },
-      type: async (sel, txt) => {
-        const { ref, element } = await findRef(sel);
-        updateSnap(await client.call('browser_type', { ref, element, text: txt, slowly: true }));
-      },
+      click: async sel => { await client.call('browser_click', { target: sel }); },
+      fill: async (sel, val) => { await client.call('browser_type', { target: sel, text: val }); },
+      type: async (sel, txt) => { await client.call('browser_type', { target: sel, text: txt, slowly: true }); },
       text: async sel => {
         const blocks = await client.call('browser_evaluate', { function: `() => document.querySelector(${JSON.stringify(sel)}).innerText` });
         return blocks.map(b => b.text ?? '').join('\n');
@@ -503,8 +448,10 @@ async function runTrial(arm, taskId, task, origin, watchPost, chrome) {
       const [act, a, b] = step;
       if (act === 'snapshot') {
         const txt = await tool.snapshot();
-        assert(txt.includes(a), `Snapshot missing "${a}" (got ${txt.slice(0, 200)})`);
-        if (b) assert(!txt.includes(b), `Snapshot should NOT include "${b}"`);
+        // Filter out removed diff lines (`- - ...` / `-   ...`) matching upstream cli-mcp-bench.mjs:218
+        const visible = txt.split('\n').filter(line => !/^\s*-\s+-\s/.test(line) && !/^\s*-\s{2,}/.test(line)).join('\n');
+        assert(visible.includes(a), `Snapshot missing "${a}" (got ${txt.slice(0, 200)})`);
+        if (b) assert(!visible.includes(b), `Snapshot should NOT include "${b}"`);
       } else if (act === 'click') {
         await tool.click(a);
       } else if (act === 'fill') {

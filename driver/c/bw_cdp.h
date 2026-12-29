@@ -22,6 +22,7 @@ typedef enum {
 
 typedef void (*BwCdpEventCb)(void *userdata, const char *session_id,
                              const char *method, const BwJson *params);
+typedef int (*BwCdpCancelCb)(void *userdata);
 
 typedef struct {
     int64_t id;
@@ -63,9 +64,11 @@ typedef struct {
     size_t         pending_len;
     size_t         pending_cap;
 
-    // Event callback
+    // Event & cancellation callbacks
     BwCdpEventCb   on_event;
     void          *event_ud;
+    BwCdpCancelCb  cancel_cb;
+    void          *cancel_ud;
 } BwCdp;
 
 // Timing helpers

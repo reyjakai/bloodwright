@@ -46,7 +46,6 @@ static int utf8_js_space_len(const unsigned char *p, int *is_nl) {
     if (b0 == 0xE2 && p[1] == 0x80) {
         unsigned char b2 = p[2];
         if ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF) {
-            if ((b2 == 0xA8 || b2 == 0xA9) && is_nl) *is_nl = 1;
             return 3;
         }
     }

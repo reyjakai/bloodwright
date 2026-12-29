@@ -584,13 +584,28 @@ pub fn main() -> u8
                     write_err("bloodwright: Invalid --timeout value: ${raw_args[i]}\n")
                     return 1u8
                 }
-                let tv = std.num.parse_u64(raw_args[i]) ?? 30000u64
+                let parsed_tv: Option<u64> = try std.num.parse_u64(raw_args[i])
+                let .Some(tv) = parsed_tv else {
+                    write_err("bloodwright: Invalid --timeout value: ${raw_args[i]}\n")
+                    return 1u8
+                }
+                if tv > 2147483647u64 {
+                    write_err("bloodwright: Invalid --timeout value: ${raw_args[i]} (exceeds max 2147483647)\n")
+                    return 1u8
+                }
                 timeout_ms = tv.to_i32()
                 has_timeout = true
-            } else if a.starts_with("-") && pos.is_empty() {
+            } else if a == "--" {
+                i += 1u64
+                while i < raw_args.len() {
+                    pos.push(raw_args[i].clone())
+                    i += 1u64
+                }
+                break
+            } else if a.starts_with("--") {
                 write_err("bloodwright: Unknown option: ${a}\n")
                 return 1u8
-            } else if a.starts_with("--") {
+            } else if a.starts_with("-") && a.len > 1u64 && !(pos.len() >= 1u64 && pos[0u64] == "eval") {
                 write_err("bloodwright: Unknown option: ${a}\n")
                 return 1u8
             } else {
@@ -613,16 +628,24 @@ pub fn main() -> u8
         if verb == "probe" {
             return run_probe(no_sandbox)
         }
+        if verb == "test" {
+            return passthrough_args(raw_args.view_of())
+        }
         if verb == "mcp" {
+            if pos.len() > 1u64 {
+                write_err("bloodwright: mcp does not accept positional arguments\n")
+                return 1u8
+            }
+            if diff || interactive || full_page || !wait_until.is_empty() || !daemon_dir.is_empty() || json_out {
+                write_err("bloodwright: Invalid option for mcp\n")
+                return 1u8
+            }
             let sb = std.bytes.of_str(session)
             let eb = std.bytes.of_str(engine)
             let cb = std.bytes.of_str(cdp_url)
             let hflag: i32 = if headed { 1 } else { 0 }
             let rc: i32 = BwIpc.run_mcp(sb.view_of(), eb.view_of(), cb.view_of(), hflag, timeout_ms)
             return if rc == 0 { 0u8 } else { 1u8 }
-        }
-        if verb == "test" {
-            return passthrough_args(raw_args.view_of())
         }
 
         if (verb == "tab" || verb == "daemon") && pos.len() < 2u64 {
@@ -648,6 +671,9 @@ pub fn main() -> u8
             }
         } else if verb == "sessions" {
             method = "listSessions"
+        } else if verb != "open" && verb != "snapshot" && verb != "click" && verb != "fill" && verb != "type" && verb != "press" && verb != "hover" && verb != "select" && verb != "text" && verb != "eval" && verb != "screenshot" && verb != "back" && verb != "forward" && verb != "reload" && verb != "tabs" && verb != "wait" && verb != "status" && verb != "close" {
+            write_err("bloodwright: Unknown command: ${verb}\n")
+            return 1u8
         }
         while start_idx < pos.len() {
             cmd_args.push(pos[start_idx].clone())
@@ -689,6 +715,9 @@ pub fn main() -> u8
             return 1u8
         } else if method == "press" && (cmd_args.len() < 1u64 || cmd_args.len() > 2u64) {
             write_err("bloodwright: press requires 1 or 2 arguments\n")
+            return 1u8
+        } else if (method == "text" || method == "screenshot" || method == "newTab") && cmd_args.len() > 1u64 {
+            write_err("bloodwright: ${method} accepts at most 1 argument\n")
             return 1u8
         } else if (method == "snapshot" || method == "tabs" || method == "back" || method == "forward" || method == "reload" || method == "status" || method == "listSessions" || method == "close" || method == "daemonStart" || method == "daemonStop" || method == "daemonStatus") && !cmd_args.is_empty() {
             write_err("bloodwright: ${method} does not accept positional arguments\n")

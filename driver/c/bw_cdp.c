@@ -561,6 +561,38 @@ static int host_eq_ci(const char *a, const char *b) {
     return (*a == '\0' && *b == '\0');
 }
 
+static int64_t parse_content_length_hdr(const char *hdr, size_t hlen) {
+    const char *p = hdr;
+    const char *end = hdr + hlen;
+    while (p < end) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        size_t llen = eol ? (size_t)(eol - p) : (size_t)(end - p);
+        if (llen >= 15) {
+            static const char kCL[] = "content-length:";
+            int match = 1;
+            for (int i = 0; i < 15; i++) {
+                if (tolower((unsigned char)p[i]) != kCL[i]) { match = 0; break; }
+            }
+            if (match) {
+                const char *v = p + 15;
+                while (v < p + llen && (*v == ' ' || *v == '\t')) v++;
+                int64_t val = 0;
+                int any = 0;
+                while (v < p + llen && isdigit((unsigned char)*v)) {
+                    val = val * 10 + (*v - '0');
+                    any = 1;
+                    if (val > 1000000) return val;
+                    v++;
+                }
+                if (any) return val;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return -1;
+}
+
 static int resolve_http_cdp_url(const char *http_url, char *out_ws, size_t out_cap,
                                 int timeout_ms, char *err_buf, size_t err_cap) {
     char scheme[16], host[256], path[512];
@@ -598,6 +630,10 @@ static int resolve_http_cdp_url(const char *http_url, char *out_ws, size_t out_c
     bw_buf_init(&resp, 4096);
     char chunk[2048];
     int oversized = 0;
+    int headers_parsed = 0;
+    int is_chunked = 0;
+    int64_t content_len = -1;
+    size_t body_offset = 0;
     for (;;) {
 #ifdef _WIN32
         int n = recv(s, chunk, sizeof(chunk), 0);
@@ -607,6 +643,31 @@ static int resolve_http_cdp_url(const char *http_url, char *out_ws, size_t out_c
         if (n <= 0) break;
         if (resp.len + (size_t)n > 81920) { oversized = 1; break; }
         bw_buf_append(&resp, chunk, (size_t)n);
+
+        // Stop immediately once HTTP body is complete (Chromium DevTools ignores Connection: close!)
+        if (!headers_parsed) {
+            char *he = strstr(resp.data, "\r\n\r\n");
+            if (he) {
+                headers_parsed = 1;
+                size_t hl = (size_t)(he - resp.data);
+                body_offset = hl + 4;
+                is_chunked = (str_contains_ci(resp.data, hl, "transfer-encoding:") &&
+                              str_contains_ci(resp.data, hl, "chunked"));
+                content_len = parse_content_length_hdr(resp.data, hl);
+                if (content_len > 65536) { oversized = 1; break; }
+            }
+        }
+        if (headers_parsed) {
+            size_t got_body = resp.len - body_offset;
+            if (content_len >= 0 && (int64_t)got_body >= content_len) break;
+            if (is_chunked) {
+                const char *bp = resp.data + body_offset;
+                if ((got_body >= 5 && memcmp(bp + got_body - 5, "0\r\n\r\n", 5) == 0) &&
+                    (got_body == 5 || (got_body >= 7 && memcmp(bp + got_body - 7, "\r\n0\r\n\r\n", 7) == 0))) {
+                    break;
+                }
+            }
+        }
     }
     sock_close(s);
     if (oversized) {
@@ -1802,7 +1863,12 @@ BwJson *bw_cdp_wait_id(BwCdp *c, int64_t id, int timeout_ms,
             if (err_buf && err_cap) snprintf(err_buf, err_cap, "Browser disconnected");
             return NULL;
         }
-        int wait_slice = 50;
+        if (c->cancel_cb && c->cancel_cb(c->cancel_ud)) {
+            remove_pending_at(c, (size_t)idx);
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Operation cancelled");
+            return NULL;
+        }
+        int wait_slice = 25;
         if (timeout_ms > 0) {
             double rem = until - bw_now_ms();
             if (rem <= 0.0) {

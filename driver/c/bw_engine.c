@@ -392,7 +392,12 @@ static int nav_wait_loop(BwSession *s, int timeout_ms, char *err, size_t err_cap
             snprintf(err, err_cap, "Browser disconnected during navigation");
             return 0;
         }
-        int slice = 50;
+        if (s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud)) {
+            s->nav_waiting = 0;
+            snprintf(err, err_cap, "Operation cancelled");
+            return 0;
+        }
+        int slice = 25;
         if (timeout_ms > 0) {
             double rem = until - bw_now_ms();
             if (rem <= 0.0) {
@@ -946,6 +951,10 @@ static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
 
         BwJson *result_val = NULL;
         for (;;) {
+            if (s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud)) {
+                snprintf(err, err_cap, "Operation cancelled");
+                break;
+            }
             BwJson *r = bw_cdp_call(&s->cdp, t->session_id, "Runtime.callFunctionOn", cp.data, timeout_ms, err, err_cap);
             if (!r) break;
             if (check_eval_exception(r, err, err_cap)) { bw_json_free(r); break; }
@@ -961,7 +970,7 @@ static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
                 break;
             }
             bw_sleep_ms(wait_ms);
-            if (wait_ms < 40) wait_ms *= 2;
+            if (wait_ms < 25) wait_ms *= 2;
         }
         bw_buf_free(&cp);
 
@@ -1006,6 +1015,10 @@ static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
 
     BwJson *result_val = NULL;
     for (;;) {
+        if (s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud)) {
+            snprintf(err, err_cap, "Operation cancelled");
+            break;
+        }
         BwJson *r = tab_eval_raw(s, t, expr.data, 0, 1, timeout_ms, err, err_cap);
         if (!r) break;
         const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
@@ -1019,7 +1032,7 @@ static BwJson *target_eval_wait(BwSession *s, BwTab *t, const char *target,
             break;
         }
         bw_sleep_ms(wait_ms);
-        if (wait_ms < 40) wait_ms *= 2;
+        if (wait_ms < 25) wait_ms *= 2;
     }
     bw_buf_free(&expr);
     return result_val;
@@ -1130,6 +1143,12 @@ static BwTab *session_create_tab(BwSession *s, const char *url, int timeout_ms, 
 // Method Implementations
 // ============================================================================
 
+static int session_cdp_cancel_cb(void *ud) {
+    BwSession *s = (BwSession *)ud;
+    if (!s || !s->owner || !s->owner->cancel_cb) return 0;
+    return s->owner->cancel_cb(s->owner->cancel_ud, s->name);
+}
+
 static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
     const char *sname = opt_session(params);
     const char *url = bw_json_str(bw_json_get(params, "url"), NULL);
@@ -1177,8 +1196,11 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
             free(s);
             return 0;
         }
+        s->owner = e;
         s->cdp.on_event = on_cdp_event;
         s->cdp.event_ud = s;
+        s->cdp.cancel_cb = session_cdp_cancel_cb;
+        s->cdp.cancel_ud = s;
 
         if (cdp_u && cdp_u[0]) {
             // External browser: isolate via Target.createBrowserContext({ disposeOnDetach: true })

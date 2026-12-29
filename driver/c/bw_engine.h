@@ -18,8 +18,11 @@ typedef struct {
     int             has_snap;
 } BwTab;
 
+typedef struct BwEngine BwEngine;
+
 typedef struct {
     char            name[256];
+    BwEngine       *owner;
     BwCdp           cdp;
     int             has_browser_ctx;
     char            browser_ctx_id[128];
@@ -54,14 +57,14 @@ typedef struct {
 
 typedef int (*BwCancelCheckFn)(void *ud, const char *session_name);
 
-typedef struct {
+struct BwEngine {
     BwSession     **sessions;
     size_t          count;
     size_t          cap;
     char            profile_dir[1024];
     BwCancelCheckFn cancel_cb;
     void           *cancel_ud;
-} BwEngine;
+};
 
 void bw_engine_init(BwEngine *e, const char *profile_dir);
 void bw_engine_close_all(BwEngine *e);
