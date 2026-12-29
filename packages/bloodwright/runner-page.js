@@ -238,7 +238,10 @@ export class Page extends DirectPage {
   }
 
   static async create(client, contextId, options, getScope) {
-    const { targetId } = await client.send('Target.createTarget', { url: 'about:blank', browserContextId: contextId });
+    const createParams = options.sharedBrowser
+      ? { url: 'about:blank', browserContextId: contextId, newWindow: true, background: false }
+      : { url: 'about:blank', browserContextId: contextId };
+    const { targetId } = await client.send('Target.createTarget', createParams);
     const page = new Page(client, targetId, options, getScope);
     try {
       const viewport = options.viewport === undefined ? { width: 1280, height: 720 } : options.viewport;

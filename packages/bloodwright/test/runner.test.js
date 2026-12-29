@@ -697,7 +697,7 @@ test('reports collected results even when browser teardown fails', live, async (
   }
 });
 
-test('multiple workers share one Chrome by default with isolated contexts and honor --isolate-browsers', live, async (t) => {
+test('multiple workers isolate browsers by default and share one Chrome with --share-browser', live, async (t) => {
   const { root } = await spec(t, `
     import { test, expect } from '@playwright/test';
     test('worker a', async ({ page }) => {
@@ -716,17 +716,17 @@ test('multiple workers share one Chrome by default with isolated contexts and ho
       await expect(page.locator('#b')).toHaveText('B');
     });
   `);
-  const shared = await run(root, '--workers', '2', '--executable-path', executablePath);
-  const sharedPids = [...shared.stdout.matchAll(/^pid:(\d+)$/gm)].map(m => m[1]);
-  assert.equal(sharedPids.length, 2);
-  assert.equal(sharedPids[0], sharedPids[1], 'default --workers 2 must share one Chromium process');
-  assert.match(shared.stdout, /2 passed, 0 failed, 0 skipped/);
-
-  const isolated = await run(root, '--workers', '2', '--isolate-browsers', '--executable-path', executablePath);
+  const isolated = await run(root, '--workers', '2', '--executable-path', executablePath);
   const isoPids = [...isolated.stdout.matchAll(/^pid:(\d+)$/gm)].map(m => m[1]);
   assert.equal(isoPids.length, 2);
-  assert.notEqual(isoPids[0], isoPids[1], '--isolate-browsers must launch separate Chromium processes');
+  assert.notEqual(isoPids[0], isoPids[1], 'default --workers 2 must isolate browsers for peak speed');
   assert.match(isolated.stdout, /2 passed, 0 failed, 0 skipped/);
+
+  const shared = await run(root, '--workers', '2', '--share-browser', '--executable-path', executablePath);
+  const sharedPids = [...shared.stdout.matchAll(/^pid:(\d+)$/gm)].map(m => m[1]);
+  assert.equal(sharedPids.length, 2);
+  assert.equal(sharedPids[0], sharedPids[1], '--share-browser must share one Chromium process with isolated contexts');
+  assert.match(shared.stdout, /2 passed, 0 failed, 0 skipped/);
 });
 
 test('runner signals clean up active browsers, profiles, and forked workers', {
@@ -767,7 +767,7 @@ test('runner signals clean up active browsers, profiles, and forked workers', {
       }
       try {
         assert.equal(ready, workers);
-        assert.equal((await readdir(profiles)).filter(name => name.startsWith('bloodwright-')).length, 1);
+        assert.equal((await readdir(profiles)).filter(name => name.startsWith('bloodwright-')).length, workers);
         child.kill(signal);
         assert.deepEqual(await exited, [code, null]);
         for (const pid of processes) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });

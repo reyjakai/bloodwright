@@ -708,7 +708,7 @@ async function runPlaywrightMcpTask(base, task) {
 // Exact same @playwright/test spec files + exact same Chromium binary!
 // ============================================================================
 
-async function generateE2ESpecs(dir, appUrl) {
+async function generateE2ESpecs(dir, pwConfigPath, appUrl) {
   for (let f = 1; f <= 8; f++) {
     const tests = [];
     for (let t = 1; t <= 5; t++) {
@@ -732,8 +732,8 @@ async function generateE2ESpecs(dir, appUrl) {
     await writeFile(join(dir, `suite-${f}.spec.mjs`),
       `import { test, expect } from '@playwright/test';\ntest.describe('Suite ${f}', () => {${tests.join('\n')}\n});\n`);
   }
-  await writeFile(join(dir, 'playwright.config.mjs'), `export default {
-  testDir: '.',
+  await writeFile(pwConfigPath, `export default {
+  testDir: ${JSON.stringify(dir)},
   testMatch: '*.spec.mjs',
   workers: 4,
   reporter: 'line',
@@ -857,9 +857,10 @@ try {
   }
 
   if (opts.suite === 'all' || opts.suite === 'runner') {
-    const specDir = await mkdtemp(join(tmpdir(), 'bw-e2e-40-'));
+    const specDir = await mkdtemp(join(opts.thimorrow, 'bw-e2e-40-'));
+    const pwConfigPath = join(opts.thimorrow, `pw-bench-${Date.now()}.config.mjs`);
     try {
-      await generateE2ESpecs(specDir, srv.base + '/app');
+      await generateE2ESpecs(specDir, pwConfigPath, srv.base + '/app');
       const pwBin = join(opts.thimorrow, 'node_modules', '@playwright', 'test', 'cli.js');
       const thBin = join(opts.thimorrow, 'node_modules', 'bloodwright', 'bin.mjs');
       const oursCli = join(root, 'packages', 'bloodwright', 'cli.js');
@@ -868,7 +869,7 @@ try {
         {
           name: 'Playwright Test',
           cmd: process.execPath,
-          args: [pwBin, 'test', '--workers=4', '--config', join(specDir, 'playwright.config.mjs')],
+          args: [pwBin, 'test', '--workers=4', '--config', pwConfigPath],
           cwd: opts.thimorrow,
           env: { ...process.env },
         },
@@ -897,6 +898,13 @@ try {
           name: 'reyjakai/bloodwright v0.4.0',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--executable-path', CHROME, specDir],
+          cwd: specDir,
+          env: { ...process.env },
+        },
+        {
+          name: 'reyjakai/bloodwright v0.4.0 (--share-browser)',
+          cmd: process.execPath,
+          args: [oursCli, 'test', '--workers', '4', '--share-browser', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
@@ -940,6 +948,7 @@ try {
       }
     } finally {
       await rm(specDir, { recursive: true, force: true }).catch(() => {});
+      await rm(pwConfigPath, { force: true }).catch(() => {});
     }
   }
 

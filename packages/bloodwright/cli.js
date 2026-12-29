@@ -105,7 +105,7 @@ const help = `Usage: bloodwright [global options] <command>
   status | sessions | close
   daemon start | stop | status
   mcp [--engine auto|blood|chromium] [--headed] [--cdp-url <url>]
-  test [paths...] [--workers N] [--executable-path PATH] [--headless] [--no-sandbox] [--isolate-browsers] [--timeout MS]
+  test [paths...] [--workers N] [--executable-path PATH] [--headless] [--no-sandbox] [--share-browser] [--timeout MS]
 
 Targets can be snapshot refs (@e1 or e1) or CSS selectors.
 Playwright-specific selectors require the optional playwright package. Tab indexes are zero-based.
@@ -148,7 +148,7 @@ const commandOptions = {
   mcp: browserOptions,
   snapshot: ['diff', 'interactive'],
   screenshot: ['full-page'],
-  test: ['workers', 'executable-path', 'headless', 'no-sandbox', 'isolate-browsers'],
+  test: ['workers', 'executable-path', 'headless', 'no-sandbox', 'share-browser', 'isolate-browsers'],
 };
 
 const timedCommands = new Set([
@@ -228,6 +228,7 @@ async function main() {
       'executable-path': { type: 'string' },
       headless: { type: 'boolean' },
       'no-sandbox': { type: 'boolean' },
+      'share-browser': { type: 'boolean' },
       'isolate-browsers': { type: 'boolean' },
     },
   });
@@ -271,7 +272,8 @@ async function main() {
       const { failed } = await runTests(args, {
         workers: workers === undefined ? undefined : Number(workers),
         executablePath: values['executable-path'], headless: values.headless,
-        chromiumSandbox: !values['no-sandbox'], isolateBrowsers: values['isolate-browsers'], timeout,
+        chromiumSandbox: !values['no-sandbox'], shareBrowser: values['share-browser'],
+        isolateBrowsers: values['isolate-browsers'], timeout,
       });
       process.exitCode = failed ? 1 : 0;
       return;

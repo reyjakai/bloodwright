@@ -134,7 +134,7 @@ type TestType<Test, Worker> = TestDefinition<Test & Worker> & {
 export const test: TestType<{ page: Page }, {}>;
 export default test;
 /** Runs specs once per process. Start a new process for another run. */
-export function runTests(paths?: string[], options?: LaunchOptions & { workers?: number; isolateBrowsers?: boolean }): Promise<{
+export function runTests(paths?: string[], options?: LaunchOptions & { workers?: number; shareBrowser?: boolean; isolateBrowsers?: boolean }): Promise<{
   passed: number;
   failed: number;
   skipped: number;

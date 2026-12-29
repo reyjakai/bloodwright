@@ -442,7 +442,7 @@ async function execute(cases, options, workerIndex, shutdown) {
         })());
         const context = await client.send('Target.createBrowserContext', { disposeOnDetach: true });
         contextId = context.browserContextId;
-        const pageOptions = Object.assign({ timeout }, ...entry.groups.map(group => group.options));
+        const pageOptions = Object.assign({ timeout, sharedBrowser: !!sharedBrowser }, ...entry.groups.map(group => group.options));
         page = await Page.create(client, contextId, pageOptions, () => runtime.getStore());
         return page;
       }));
@@ -726,14 +726,14 @@ async function run(paths, workers, timeout, options, shutdown) {
   if (!cases.length) throw new Error('No tests found');
   const focused = cases.some(entry => entry.focused && !entry.skipped);
   const active = cases.filter(entry => !entry.skipped && (!focused || entry.focused));
-  const { isolateBrowsers = false, ...launchOptions } = options;
+  const { shareBrowser: wantShareBrowser = false, isolateBrowsers = false, ...launchOptions } = options;
   const execution = { ...launchOptions, timeout: operationTimeout(timeout) };
   let reports = [];
   let sharedCloseError;
   if (workers === 1) reports = [await execute(active, execution, 0, shutdown)];
   else if (active.length) {
     const slices = assignments(active, workers, files.length === 1);
-    const shareBrowser = slices.length > 1 && !execution.cdpUrl && !isolateBrowsers &&
+    const shareBrowser = wantShareBrowser && !isolateBrowsers && slices.length > 1 && !execution.cdpUrl &&
       execution.transport !== 'pipe' && execution.engine !== 'blood' &&
       !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(execution.executablePath ?? '');
     let sharedBrowserPromise;
