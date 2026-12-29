@@ -287,6 +287,21 @@ export class DirectPage extends EventEmitter {
       '.': 190, '>': 190, '/': 191, '?': 191, '`': 192, '~': 192,
       '[': 219, '{': 219, '\\': 220, '|': 220, ']': 221, '}': 221, "'": 222, '"': 222,
     };
+    const keyCodes = {
+      Backspace: 'Backspace', Tab: 'Tab', Enter: 'Enter', Shift: 'ShiftLeft', Control: 'ControlLeft',
+      Alt: 'AltLeft', Escape: 'Escape', ' ': 'Space', PageUp: 'PageUp', PageDown: 'PageDown',
+      End: 'End', Home: 'Home', ArrowLeft: 'ArrowLeft', ArrowUp: 'ArrowUp', ArrowRight: 'ArrowRight',
+      ArrowDown: 'ArrowDown', Insert: 'Insert', Delete: 'Delete', Meta: 'MetaLeft',
+    };
+    const punctuationCodes = {
+      ')': 'Digit0', '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', '$': 'Digit4', '%': 'Digit5',
+      '^': 'Digit6', '&': 'Digit7', '*': 'Digit8', '(': 'Digit9',
+      ';': 'Semicolon', ':': 'Semicolon', '=': 'Equal', '+': 'Equal', ',': 'Comma', '<': 'Comma',
+      '-': 'Minus', '_': 'Minus', '.': 'Period', '>': 'Period', '/': 'Slash', '?': 'Slash',
+      '`': 'Backquote', '~': 'Backquote', '[': 'BracketLeft', '{': 'BracketLeft',
+      '\\': 'Backslash', '|': 'Backslash', ']': 'BracketRight', '}': 'BracketRight',
+      "'": 'Quote', '"': 'Quote',
+    };
     const value = key === 'Space' ? ' ' : mask & 8 && /^[a-z]$/.test(key) ? key.toUpperCase() : key;
     const char = [...value].length === 1;
     const namedVirtualKey = Object.hasOwn(codes, value) ? codes[value]
@@ -295,8 +310,13 @@ export class DirectPage extends EventEmitter {
       : /^[a-zA-Z0-9]$/.test(value) ? value.toUpperCase().charCodeAt(0) : 0;
     if (!namedVirtualKey && !char) throw new Error('Unknown key: ' + key);
     const virtualKey = namedVirtualKey || charVirtualKey;
+    const keyCode = Object.hasOwn(keyCodes, value) ? keyCodes[value]
+      : /^F(?:[1-9]|1[0-2])$/.test(value) ? value
+      : /^[a-zA-Z]$/.test(value) ? 'Key' + value.toUpperCase()
+      : /^[0-9]$/.test(value) ? 'Digit' + value : punctuationCodes[value];
     const text = !(mask & 7) ? char ? value : value === 'Enter' ? '\r' : undefined : undefined;
     const params = { key: value, modifiers: mask, windowsVirtualKeyCode: virtualKey };
+    if (keyCode) params.code = keyCode;
     await this.send('Input.dispatchKeyEvent', { ...params, type: text ? 'keyDown' : 'rawKeyDown', text });
     await this.send('Input.dispatchKeyEvent', { ...params, type: 'keyUp' });
   }

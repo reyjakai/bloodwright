@@ -134,6 +134,35 @@ test('DirectPage.press maps US punctuation, Control++, and non-ASCII characters 
   await assert.rejects(() => page.press('UnknownNamedKey'), /Unknown key/);
 });
 
+test('DirectPage.press sets KeyboardEvent.code for named keys, letters, digits, and punctuation', async (t) => {
+  const { cdpUrl, keyEvents } = await startMockCdp(t);
+  const browser = await launchDirectSession({ cdpUrl });
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const page = await context.newPage();
+
+  const expected = [
+    ['Enter', 'Enter', 13],
+    ['a', 'KeyA', 65],
+    ['1', 'Digit1', 49],
+    ['.', 'Period', 190],
+    ['+', 'Equal', 187],
+    ['ArrowLeft', 'ArrowLeft', 37],
+    ['F5', 'F5', 116],
+    ['Space', 'Space', 32],
+    ['Control++', 'Equal', 187],
+  ];
+
+  for (const [chord, code, vk] of expected) {
+    keyEvents.length = 0;
+    await page.press(chord);
+    assert.equal(keyEvents.length, 2, chord);
+    assert.equal(keyEvents[0].code, code, chord);
+    assert.equal(keyEvents[0].windowsVirtualKeyCode, vk, chord);
+    assert.equal(keyEvents[1].code, code, chord);
+  }
+});
+
 test('DirectElement.pressSequentially maps tab to Tab and handles punctuation and emoji', async (t) => {
   const { cdpUrl, keyEvents } = await startMockCdp(t);
   const browser = await launchDirectSession({ cdpUrl });
