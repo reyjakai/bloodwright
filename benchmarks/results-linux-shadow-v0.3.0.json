@@ -1,0 +1,13 @@
+{
+  "browser": "/home/poppy/.t3/tools/chrome-headless-shell/linux64/158.0.8127.88/chrome-headless-shell",
+  "platform": "linux",
+  "runs": 3,
+  "summary": {
+    "shadow-iframe": {
+      "playwright-mcp": 3428.2,
+      "playwright-api": 338.8,
+      "native-cli": 236.9,
+      "native-mcp": 226.3
+    }
+  }
+}
