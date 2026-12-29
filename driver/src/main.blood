@@ -636,7 +636,7 @@ pub fn main() -> u8
                 write_err("bloodwright: mcp does not accept positional arguments\n")
                 return 1u8
             }
-            if diff || interactive || full_page || !wait_until.is_empty() || !daemon_dir.is_empty() || json_out {
+            if diff || interactive || full_page || no_sandbox || !wait_until.is_empty() || !daemon_dir.is_empty() || json_out {
                 write_err("bloodwright: Invalid option for mcp\n")
                 return 1u8
             }
@@ -681,6 +681,10 @@ pub fn main() -> u8
         }
 
         // Strict per-command flag & argument validation (prevents JSON injection and matches cli.js!)
+        if no_sandbox {
+            write_err("bloodwright: --no-sandbox is only valid for probe or test\n")
+            return 1u8
+        }
         if (diff || interactive) && method != "snapshot" {
             write_err("bloodwright: --diff and --interactive are only valid for snapshot\n")
             return 1u8
@@ -739,6 +743,8 @@ pub fn main() -> u8
             1000
         } else if is_numeric_wait && !has_timeout {
             0
+        } else if timeout_ms > 2147482647 {
+            2147483647
         } else if timeout_ms > 0 {
             timeout_ms + 1000
         } else {
