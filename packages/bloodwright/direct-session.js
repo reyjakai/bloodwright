@@ -150,7 +150,7 @@ export class DirectPage extends EventEmitter {
       const response = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
       return evaluated(response);
     } catch (error) {
-      if (!/circular|Object reference chain|BigInt/i.test(error?.message ?? '')) throw error;
+      if (!/circular|Object reference chain|BigInt|couldn't be returned by value/i.test(error?.message ?? '')) throw error;
     }
     const response = await this.send('Runtime.evaluate', { expression, awaitPromise: true });
     const value = evaluated(response);
