@@ -761,7 +761,7 @@ async function sampleTreeMemLinux(rootPid) {
         in_tree[root]=1; changed=1;
         while (changed) {
           changed=0;
-          for (p in ppid) if (in_tree[ppid[p]] && !in_tree[p]) { in_tree[p]=1; changed=1; }
+          for (p in ppid) if ((ppid[p] in in_tree) && !(p in in_tree)) { in_tree[p]=1; changed=1; }
         }
         sum=0; chr=0;
         for (p in in_tree) { sum += rss[p]; if (comm[p] ~ /chrom/) chr++; }
