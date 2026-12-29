@@ -1,0 +1,53 @@
+{
+  "browser": "/home/poppy/.t3/tools/chrome-headless-shell/linux64/158.0.8127.88/chrome-headless-shell",
+  "platform": "linux",
+  "runs": 3,
+  "commit": "afcadbf",
+  "summary": {
+    "dashboard": {
+      "playwright-mcp": 2809.3,
+      "playwright-api": 245.7,
+      "upstream-cli": 653.2,
+      "upstream-mcp": 215.0,
+      "native-cli": 147.2,
+      "native-mcp": 117.0
+    },
+    "store": {
+      "playwright-mcp": 4060.2,
+      "playwright-api": 379.9,
+      "upstream-cli": 877.5,
+      "upstream-mcp": 243.4,
+      "native-cli": 156.5,
+      "native-mcp": 123.9
+    },
+    "settings": {
+      "playwright-mcp": 4027.6,
+      "playwright-api": 385.9,
+      "upstream-cli": 821.1,
+      "upstream-mcp": 256.8,
+      "native-cli": 144.4,
+      "native-mcp": 117.5
+    },
+    "heavy-grid": {
+      "playwright-mcp": 4674.5,
+      "playwright-api": 420.4,
+      "upstream-cli": 924.7,
+      "upstream-mcp": 441.6,
+      "native-cli": 336.7,
+      "native-mcp": 327.4
+    },
+    "slow-site": {
+      "playwright-mcp": 4508.3,
+      "playwright-api": 2479.2,
+      "upstream-cli": 2623.4,
+      "upstream-mcp": 2439.5,
+      "native-cli": 2379.9,
+      "native-mcp": 2357.4
+    }
+  },
+  "driver_rss_mb": {
+    "playwright-mcp": 121.04,
+    "upstream-mcp": 50.71,
+    "native-mcp": 2.96
+  }
+}
