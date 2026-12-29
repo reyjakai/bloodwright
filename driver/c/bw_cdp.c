@@ -670,9 +670,9 @@ static int resolve_http_cdp_url(const char *http_url, char *out_ws, size_t out_c
         }
     }
     sock_close(s);
-    if (oversized) {
+    if (oversized || resp.len == 0 || !resp.data) {
         bw_buf_free(&resp);
-        snprintf(err_buf, err_cap, "CDP /json/version response exceeds 64 KiB limit");
+        snprintf(err_buf, err_cap, oversized ? "CDP /json/version response exceeds 64 KiB limit" : "Empty CDP /json/version response");
         return 0;
     }
     char *hdr_end = strstr(resp.data, "\r\n\r\n");
@@ -735,7 +735,7 @@ static int resolve_http_cdp_url(const char *http_url, char *out_ws, size_t out_c
 }
 
 static int ws_connect_url(BwCdp *c, const char *ws_url, int timeout_ms, char *err_buf, size_t err_cap) {
-    char scheme[16], host[256], path[1024];
+    char scheme[16], host[256], path[8192];
     int port = 0;
     if (!parse_url_parts(ws_url, scheme, sizeof(scheme), host, sizeof(host), &port, path, sizeof(path))) {
         snprintf(err_buf, err_cap, "Invalid WebSocket URL: %s", ws_url);
@@ -755,16 +755,28 @@ static int ws_connect_url(BwCdp *c, const char *ws_url, int timeout_ms, char *er
     char key_b64[32];
     bw_base64_encode(nonce, 16, key_b64);
 
-    char req[2048];
-    int rn = snprintf(req, sizeof(req),
-                      "GET %s HTTP/1.1\r\n"
-                      "Host: %s:%d\r\n"
-                      "Upgrade: websocket\r\n"
-                      "Connection: Upgrade\r\n"
-                      "Sec-WebSocket-Key: %s\r\n"
-                      "Sec-WebSocket-Version: 13\r\n\r\n",
-                      path, host, port, key_b64);
-    if (!sock_send_all(s, (const uint8_t *)req, (size_t)rn)) {
+    // Compute expected RFC 6455 Sec-WebSocket-Accept
+    char acc_in[128];
+    snprintf(acc_in, sizeof(acc_in), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key_b64);
+    uint8_t sha[20];
+    bw_sha1((const uint8_t *)acc_in, strlen(acc_in), sha);
+    char expected_accept[40];
+    bw_base64_encode(sha, 20, expected_accept);
+
+    BwBuf req;
+    bw_buf_init(&req, strlen(path) + 512);
+    bw_buf_puts(&req, "GET ");
+    bw_buf_puts(&req, path);
+    bw_buf_puts(&req, " HTTP/1.1\r\nHost: ");
+    bw_buf_puts(&req, host);
+    bw_buf_putc(&req, ':');
+    bw_buf_put_i64(&req, port);
+    bw_buf_puts(&req, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+    bw_buf_puts(&req, key_b64);
+    bw_buf_puts(&req, "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    int sent_ok = sock_send_all(s, (const uint8_t *)req.data, req.len);
+    bw_buf_free(&req);
+    if (!sent_ok) {
         sock_close(s);
         snprintf(err_buf, err_cap, "WebSocket handshake send failed");
         return 0;
@@ -787,7 +799,8 @@ static int ws_connect_url(BwCdp *c, const char *ws_url, int timeout_ms, char *er
         end = strstr(hdr.data, "\r\n\r\n");
         if (hdr.len > 16384) break;
     }
-    if (!end || strncmp(hdr.data, "HTTP/1.1 101", 12) != 0) {
+    if (!end || hdr.len < 12 || strncmp(hdr.data, "HTTP/1.1 101", 12) != 0 ||
+        !str_contains_ci(hdr.data, (size_t)(end - hdr.data), expected_accept)) {
         bw_buf_free(&hdr);
         sock_close(s);
         snprintf(err_buf, err_cap, "CDP WebSocket upgrade failed");
@@ -895,6 +908,8 @@ static void handle_cdp_json_msg(BwCdp *c, const char *msg, size_t len) {
     bw_json_free(j);
 }
 
+#define BW_WS_MAX_FRAME_BYTES (64ULL * 1024ULL * 1024ULL)
+
 static int drain_ws_frames(BwCdp *c) {
     int processed = 0;
     while (c->rx_raw.len >= 2) {
@@ -910,15 +925,18 @@ static int drain_ws_frames(BwCdp *c) {
             pos = 4;
         } else if (plen == 127) {
             if (c->rx_raw.len < 10) break;
+            // RFC 6455: most significant bit MUST be 0
+            if (b[2] & 0x80) { c->disconnected = 1; return -1; }
             plen = 0;
             for (int i = 0; i < 8; i++) plen = (plen << 8) | b[2 + i];
             pos = 10;
         }
         if (masked) pos += 4;
-        if (c->rx_raw.len < pos + plen) break;
+        if (plen > BW_WS_MAX_FRAME_BYTES) { c->disconnected = 1; return -1; }
+        if (c->rx_raw.len < pos || (uint64_t)(c->rx_raw.len - pos) < plen) break;
 
         uint8_t *payload = (uint8_t *)malloc((size_t)plen + 1);
-        if (!payload) break;
+        if (!payload) { c->disconnected = 1; return -1; }
         if (plen > 0) {
             memcpy(payload, b + pos, (size_t)plen);
             if (masked) {
@@ -957,6 +975,11 @@ static int drain_ws_frames(BwCdp *c) {
                 }
             }
         } else if (opcode == 0) { // Continuation
+            if ((uint64_t)c->ws_frag.len + plen > BW_WS_MAX_FRAME_BYTES) {
+                free(payload);
+                c->disconnected = 1;
+                return -1;
+            }
             bw_buf_append(&c->ws_frag, (const char *)payload, (size_t)plen);
             if (fin) {
                 handle_cdp_json_msg(c, c->ws_frag.data, c->ws_frag.len);
@@ -1004,16 +1027,20 @@ int bw_cdp_poll(BwCdp *c, int timeout_ms) {
         int pre = drain_ws_frames(c);
         if (pre != 0) return pre;
 
+#ifdef _WIN32
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(c->sock, &rfds);
         struct timeval tv;
         tv.tv_sec = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
-#ifdef _WIN32
         int sel = select(0, &rfds, NULL, NULL, timeout_ms >= 0 ? &tv : NULL);
 #else
-        int sel = select(c->sock + 1, &rfds, NULL, NULL, timeout_ms >= 0 ? &tv : NULL);
+        struct pollfd pfd;
+        pfd.fd = c->sock;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int sel = poll(&pfd, 1, timeout_ms);
 #endif
         if (sel < 0) {
 #ifndef _WIN32
@@ -1150,10 +1177,21 @@ static void append_win_arg(BwBuf *cmd, const char *arg) {
     int need_q = (arg[0] == '\0' || strchr(arg, ' ') || strchr(arg, '\t') || strchr(arg, '"'));
     if (!need_q) { bw_buf_puts(cmd, arg); return; }
     bw_buf_putc(cmd, '"');
+    size_t bs = 0;
     for (const char *p = arg; *p; p++) {
-        if (*p == '"') bw_buf_puts(cmd, "\\\"");
-        else bw_buf_putc(cmd, *p);
+        if (*p == '\\') {
+            bs++;
+        } else if (*p == '"') {
+            for (size_t k = 0; k < bs * 2 + 1; k++) bw_buf_putc(cmd, '\\');
+            bw_buf_putc(cmd, '"');
+            bs = 0;
+        } else {
+            for (size_t k = 0; k < bs; k++) bw_buf_putc(cmd, '\\');
+            bs = 0;
+            bw_buf_putc(cmd, *p);
+        }
     }
+    for (size_t k = 0; k < bs * 2; k++) bw_buf_putc(cmd, '\\');
     bw_buf_putc(cmd, '"');
 }
 #else
@@ -1243,7 +1281,6 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         args[argc++] = "--window-size=1280,720";
         if (headless) {
             args[argc++] = "--disable-gpu";
-            args[argc++] = "--disable-software-rasterizer";
             args[argc++] = "--hide-scrollbars";
             args[argc++] = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
         }
@@ -1272,6 +1309,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     if (!CreatePipe(&r_err, &w_err, &sa, 0)) {
         bw_buf_free(&cmd);
         snprintf(err_buf, err_cap, "CreatePipe failed");
+        bw_cdp_close(c);
         return 0;
     }
     SetHandleInformation(r_err, HANDLE_FLAG_INHERIT, 0);
@@ -1300,6 +1338,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     if (!ok) {
         CloseHandle(r_err);
         snprintf(err_buf, err_cap, "Failed to launch browser: %s (err=%lu)", exe, (unsigned long)GetLastError());
+        bw_cdp_close(c);
         return 0;
     }
 
@@ -1321,11 +1360,11 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     c->pid = pi.dwProcessId;
 
     // Wait for either stderr "DevTools listening on ws://..." OR DevToolsActivePort file
-    char ws_url[1024] = {0};
+    char ws_url[8192] = {0};
     BwBuf errlog;
     bw_buf_init(&errlog, 4096);
     double until = bw_now_ms() + (timeout_ms > 0 ? timeout_ms : 15000);
-    char dap_path[1100];
+    char dap_path[4096];
     snprintf(dap_path, sizeof(dap_path), "%s\\DevToolsActivePort", c->profile_dir);
 
     while (!ws_url[0] && bw_now_ms() < until) {
@@ -1394,7 +1433,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     return 1;
 #else
     // Linux: use --remote-debugging-pipe (fd 3/4) for Chromium, WS for blood-browser!
-    char base[1024];
+    char base[3800];
     if (profile_root && profile_root[0]) {
         snprintf(base, sizeof(base), "%s/chromium-%d-%s", profile_root, (int)getpid(), rnd);
     } else {
@@ -1413,14 +1452,17 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
 
     if (use_pipe) {
         if (pipe(p_to_browser) != 0 || pipe(p_from_browser) != 0) {
+            if (p_to_browser[0] >= 0) { close(p_to_browser[0]); close(p_to_browser[1]); }
+            if (p_from_browser[0] >= 0) { close(p_from_browser[0]); close(p_from_browser[1]); }
             snprintf(err_buf, err_cap, "pipe() failed");
+            bw_cdp_close(c);
             return 0;
         }
     } else {
-        if (pipe(p_err) != 0) { snprintf(err_buf, err_cap, "pipe() failed"); return 0; }
+        if (pipe(p_err) != 0) { snprintf(err_buf, err_cap, "pipe() failed"); bw_cdp_close(c); return 0; }
     }
 
-    char ud_arg[1100];
+    char ud_arg[4200];
     snprintf(ud_arg, sizeof(ud_arg), "--user-data-dir=%s", c->profile_dir);
     const char *argv[96];
     int argc = 0;
@@ -1465,7 +1507,6 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         argv[argc++] = "--window-size=1280,720";
         if (headless) {
             argv[argc++] = "--disable-gpu";
-            argv[argc++] = "--disable-software-rasterizer";
             argv[argc++] = "--hide-scrollbars";
             argv[argc++] = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
         }
@@ -1494,6 +1535,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
             close(p_err[0]); close(p_err[1]);
         }
         snprintf(err_buf, err_cap, "fork() failed");
+        bw_cdp_close(c);
         return 0;
     }
     if (pid == 0) {
@@ -1550,11 +1592,11 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     // WS fallback (blood-browser on Linux)
     close(p_err[1]);
     fcntl(p_err[0], F_SETFL, O_NONBLOCK);
-    char ws_url[1024] = {0};
+    char ws_url[8192] = {0};
     BwBuf errlog;
     bw_buf_init(&errlog, 4096);
     double until = bw_now_ms() + (timeout_ms > 0 ? timeout_ms : 15000);
-    char dap_path[1100];
+    char dap_path[4200];
     snprintf(dap_path, sizeof(dap_path), "%s/DevToolsActivePort", c->profile_dir);
 
     while (!ws_url[0] && bw_now_ms() < until) {
@@ -1638,7 +1680,7 @@ int bw_cdp_launch(BwCdp *c,
     if (err_buf && err_cap) err_buf[0] = '\0';
 
     if (cdp_url && cdp_url[0]) {
-        char ws_url[1024];
+        char ws_url[8192];
         if (strncmp(cdp_url, "http://", 7) == 0 || strncmp(cdp_url, "https://", 8) == 0) {
             if (!resolve_http_cdp_url(cdp_url, ws_url, sizeof(ws_url),
                                       timeout_ms > 0 ? timeout_ms : 10000, err_buf, err_cap)) {
@@ -1650,7 +1692,7 @@ int bw_cdp_launch(BwCdp *c,
         return ws_connect_url(c, ws_url, timeout_ms > 0 ? timeout_ms : 10000, err_buf, err_cap);
     }
 
-    char exe[1024];
+    char exe[4096];
     int is_blood = 0;
     const char *eng = (engine && engine[0]) ? engine : "auto";
     if (strcmp(eng, "auto") != 0 && strcmp(eng, "chromium") != 0 && strcmp(eng, "blood") != 0) {
@@ -1698,6 +1740,7 @@ void bw_cdp_close(BwCdp *c) {
             c->proc_handle = NULL;
         }
         if (c->job_handle) {
+            TerminateJobObject(c->job_handle, 0);
             CloseHandle(c->job_handle);
             c->job_handle = NULL;
         }
@@ -1722,13 +1765,19 @@ void bw_cdp_close(BwCdp *c) {
 
     if (c->owns_profile && c->profile_dir[0]) {
         // Remove parent of ".../profile"
-        char parent[1024];
+        char parent[4096];
         snprintf(parent, sizeof(parent), "%s", c->profile_dir);
         char *sep = strrchr(parent, '/');
         char *sep2 = strrchr(parent, '\\');
         if (sep2 && (!sep || sep2 > sep)) sep = sep2;
         if (sep && strcmp(sep + 1, "profile") == 0) *sep = '\0';
         bw_rmdir_rf(parent);
+#ifdef _WIN32
+        for (int tries = 0; tries < 8 && GetFileAttributesA(parent) != INVALID_FILE_ATTRIBUTES; tries++) {
+            bw_sleep_ms(20);
+            bw_rmdir_rf(parent);
+        }
+#endif
         c->owns_profile = 0;
     }
 
@@ -1769,6 +1818,9 @@ int64_t bw_cdp_send_async(BwCdp *c, const char *session_id,
     BwCdpPending *slot = &c->pending[c->pending_len++];
     memset(slot, 0, sizeof(*slot));
     slot->id = id;
+    if (session_id && session_id[0]) {
+        snprintf(slot->session_id, sizeof(slot->session_id), "%s", session_id);
+    }
 
     BwBuf msg;
     bw_buf_init(&msg, 256);
@@ -1832,6 +1884,16 @@ static void remove_pending_at(BwCdp *c, size_t idx) {
 void bw_cdp_forget_id(BwCdp *c, int64_t id) {
     int idx = find_pending_idx(c, id);
     if (idx >= 0) remove_pending_at(c, (size_t)idx);
+}
+
+void bw_cdp_fail_session(BwCdp *c, const char *session_id, const char *reason) {
+    if (!c || !session_id || !session_id[0]) return;
+    for (size_t i = 0; i < c->pending_len; i++) {
+        if (!c->pending[i].done && strcmp(c->pending[i].session_id, session_id) == 0) {
+            c->pending[i].error_msg = _strdup(reason ? reason : "Tab was closed");
+            c->pending[i].done = 1;
+        }
+    }
 }
 
 BwJson *bw_cdp_wait_id(BwCdp *c, int64_t id, int timeout_ms,

@@ -212,8 +212,39 @@ export class SessionManager {
     return this.#withPage(session, async (current, page) => {
       const state = current.state(page);
       const cdp = await current.cdp(page);
-      const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+      const [{ nodes }, frameTreeResp] = await Promise.all([
+        cdp.send('Accessibility.getFullAXTree'),
+        cdp.send('Page.getFrameTree').catch(() => null),
+      ]);
       const snapshot = formatAriaTree(nodes, { interactive });
+      const childFrameIds = [];
+      const walkFrames = (node, rootId) => {
+        if (!node || childFrameIds.length >= 16) return;
+        const fid = node.frame?.id;
+        if (fid && fid !== rootId) childFrameIds.push(fid);
+        for (const child of node.childFrames ?? []) walkFrames(child, rootId);
+      };
+      if (frameTreeResp?.frameTree) {
+        walkFrames(frameTreeResp.frameTree, frameTreeResp.frameTree.frame?.id);
+      }
+      if (childFrameIds.length > 0) {
+        const subTrees = await Promise.all(
+          childFrameIds.map(frameId => cdp.send('Accessibility.getFullAXTree', { frameId }).catch(() => null)),
+        );
+        for (const subTree of subTrees) {
+          if (!subTree?.nodes?.length) continue;
+          const sub = formatAriaTree(subTree.nodes, {
+            interactive,
+            baseDepth: interactive ? 0 : 1,
+            refStart: snapshot.refs.size + 1,
+          });
+          if (sub.lines.length > 0) {
+            snapshot.lines.push(...sub.lines);
+            for (const [k, v] of sub.refs) snapshot.refs.set(k, v);
+          }
+        }
+        snapshot.text = snapshot.lines.join('\n');
+      }
       const isDiff = diff && state.lastSnapshotLines !== undefined;
       const { text, changed } = isDiff
         ? diffSnapshots(state.lastSnapshotLines, snapshot.lines)

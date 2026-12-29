@@ -123,12 +123,18 @@ static uint32_t fnv1a(const char *s) {
     return h;
 }
 
-static void smap_init(StrMap *m, size_t n) {
+static int smap_init(StrMap *m, size_t n) {
     size_t cap = 16;
     while (cap < n * 2 + 8) cap *= 2;
     m->keys = (const char **)calloc(cap, sizeof(char *));
     m->vals = (int *)malloc(cap * sizeof(int));
+    if (!m->keys || !m->vals) {
+        free(m->keys); free(m->vals);
+        m->keys = NULL; m->vals = NULL; m->cap = 0;
+        return 0;
+    }
     m->cap = cap;
+    return 1;
 }
 
 static void smap_free(StrMap *m) {
@@ -212,6 +218,10 @@ void bw_aria_free(BwAriaSnapshot *s) {
 }
 
 int bw_aria_format(const BwJson *nodes_arr, int interactive, BwAriaSnapshot *out) {
+    return bw_aria_format_ex(nodes_arr, interactive, 0, 1, out);
+}
+
+int bw_aria_format_ex(const BwJson *nodes_arr, int interactive, int base_depth, int32_t ref_start, BwAriaSnapshot *out) {
     memset(out, 0, sizeof(*out));
     if (!nodes_arr || nodes_arr->type != BW_J_ARR) return 1;
     size_t N = nodes_arr->u.arr.len;
@@ -220,7 +230,7 @@ int bw_aria_format(const BwJson *nodes_arr, int interactive, BwAriaSnapshot *out
     AxNode *nodes = (AxNode *)calloc(N, sizeof(AxNode));
     if (!nodes) return 0;
     StrMap id_map;
-    smap_init(&id_map, N);
+    if (!smap_init(&id_map, N)) { free(nodes); return 0; }
 
     for (size_t i = 0; i < N; i++) {
         const BwJson *jn = nodes_arr->u.arr.items[i];
@@ -291,17 +301,25 @@ int bw_aria_format(const BwJson *nodes_arr, int interactive, BwAriaSnapshot *out
     typedef struct { int idx; int depth; } StackItem;
     size_t scap = N * 2 + 16, slen = 0;
     StackItem *stack = (StackItem *)malloc(scap * sizeof(StackItem));
+    size_t lcap = 64, rcap = 32;
+    out->lines = (char **)malloc(lcap * sizeof(char *));
+    out->refs = (BwAriaRef *)malloc(rcap * sizeof(BwAriaRef));
+    if (!stack || !out->lines || !out->refs) {
+        free(stack);
+        bw_aria_free(out);
+        smap_free(&id_map);
+        for (size_t i = 0; i < N; i++) free(nodes[i].children);
+        free(nodes);
+        return 0;
+    }
     for (int i = (int)N - 1; i >= 0; i--) {
         if (!nodes[i].has_parent) {
             stack[slen].idx = i;
-            stack[slen].depth = 0;
+            stack[slen].depth = interactive ? 0 : base_depth;
             slen++;
         }
     }
 
-    size_t lcap = 64, rcap = 32;
-    out->lines = (char **)malloc(lcap * sizeof(char *));
-    out->refs = (BwAriaRef *)malloc(rcap * sizeof(BwAriaRef));
     BwBuf lb;
     bw_buf_init(&lb, 256);
 
@@ -359,10 +377,13 @@ int bw_aria_format(const BwJson *nodes_arr, int interactive, BwAriaSnapshot *out
             }
             if (can_ref) {
                 if (out->ref_count == rcap) {
-                    rcap *= 2;
-                    out->refs = (BwAriaRef *)realloc(out->refs, rcap * sizeof(BwAriaRef));
+                    size_t nrcap = rcap * 2;
+                    BwAriaRef *nr = (BwAriaRef *)realloc(out->refs, nrcap * sizeof(BwAriaRef));
+                    if (!nr) { free(inline_text); break; }
+                    out->refs = nr;
+                    rcap = nrcap;
                 }
-                int32_t rnum = (int32_t)(out->ref_count + 1);
+                int32_t rnum = ref_start + (int32_t)out->ref_count;
                 out->refs[out->ref_count].ref_num = rnum;
                 out->refs[out->ref_count].backend_dom_node_id = a->backend_id;
                 out->ref_count++;
@@ -402,17 +423,25 @@ int bw_aria_format(const BwJson *nodes_arr, int interactive, BwAriaSnapshot *out
                 bw_buf_put_json_cstr(&lb, inline_text);
             }
             if (out->line_count == lcap) {
-                lcap *= 2;
-                out->lines = (char **)realloc(out->lines, lcap * sizeof(char *));
+                size_t nlcap = lcap * 2;
+                char **nl = (char **)realloc(out->lines, nlcap * sizeof(char *));
+                if (!nl) { free(inline_text); break; }
+                out->lines = nl;
+                lcap = nlcap;
             }
-            out->lines[out->line_count++] = strdup(lb.data ? lb.data : "");
+            char *ldup = strdup(lb.data ? lb.data : "");
+            if (!ldup) { free(inline_text); break; }
+            out->lines[out->line_count++] = ldup;
         }
         free(inline_text);
 
         int next_depth = it.depth + (!interactive && emit ? 1 : 0);
         if (slen + a->child_len + 1 > scap) {
-            scap = (slen + a->child_len + 16) * 2;
-            stack = (StackItem *)realloc(stack, scap * sizeof(StackItem));
+            size_t nscap = (slen + a->child_len + 16) * 2;
+            StackItem *ns = (StackItem *)realloc(stack, nscap * sizeof(StackItem));
+            if (!ns) break;
+            stack = ns;
+            scap = nscap;
         }
         for (int ci = (int)a->child_len - 1; ci >= 0; ci--) {
             stack[slen].idx = a->children[ci];
@@ -426,6 +455,32 @@ int bw_aria_format(const BwJson *nodes_arr, int interactive, BwAriaSnapshot *out
     smap_free(&id_map);
     for (size_t i = 0; i < N; i++) free(nodes[i].children);
     free(nodes);
+    return 1;
+}
+
+int bw_aria_append(BwAriaSnapshot *dst, BwAriaSnapshot *src) {
+    if (!dst || !src) return 0;
+    if (src->line_count > 0) {
+        char **nl = (char **)realloc(dst->lines, (dst->line_count + src->line_count) * sizeof(char *));
+        if (!nl) return 0;
+        dst->lines = nl;
+        memcpy(dst->lines + dst->line_count, src->lines, src->line_count * sizeof(char *));
+        dst->line_count += src->line_count;
+        free(src->lines);
+        src->lines = NULL;
+        src->line_count = 0;
+    }
+    if (src->ref_count > 0) {
+        BwAriaRef *nr = (BwAriaRef *)realloc(dst->refs, (dst->ref_count + src->ref_count) * sizeof(BwAriaRef));
+        if (!nr) return 0;
+        dst->refs = nr;
+        memcpy(dst->refs + dst->ref_count, src->refs, src->ref_count * sizeof(BwAriaRef));
+        dst->ref_count += src->ref_count;
+        free(src->refs);
+        src->refs = NULL;
+        src->ref_count = 0;
+    }
+    bw_aria_free(src);
     return 1;
 }
 

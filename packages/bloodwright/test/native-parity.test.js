@@ -227,7 +227,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
   it('passes full 20-tool Playwright parity suite over native MCP', async () => {
     const srv = await startFixtureServer();
     const outDir = await mkdtemp(join(tmpdir(), 'bw-mcp-live-'));
-    const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir }, ['--engine', 'chromium']);
+    const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir }, ['--engine', 'chromium', '--timeout', '1500']);
     try {
       await mcp.rpc('initialize', { protocolVersion: '2024-11-05' });
 
@@ -434,7 +434,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
     await new Promise(r => srv.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${srv.address().port}`;
     const outDir = await mkdtemp(join(tmpdir(), 'bw-audit-reg-'));
-    const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir }, ['--engine', 'chromium']);
+    const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir }, ['--engine', 'chromium', '--timeout', '1500']);
     try {
       await mcp.rpc('initialize', { protocolVersion: '2024-11-05' });
       await mcp.callTool('browser_open', { url: base + '/' });
@@ -457,7 +457,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.deepEqual(undefRes, {});
 
       // 3. Expanded Playwright selectors
-      assert.equal((await mcp.callTool('browser_text', { target: 'role=button[name="save changes"]' })).content[0].text, 'Save Changes');
+      assert.equal((await mcp.callTool('browser_text', { target: 'role=button[name="save changes"i]' })).content[0].text, 'Save Changes');
       assert.equal((await mcp.callTool('browser_click', { target: 'role=radio[name="Option One"]' })).content[0].text, 'OK');
       assert.equal((await mcp.callTool('browser_wait', { target: 'role=img[name="Company Logo"]' })).content[0].text, 'OK');
       assert.equal((await mcp.callTool('browser_text', { target: 'button:has-text(Save Changes)' })).content[0].text, 'Save Changes');
@@ -508,6 +508,270 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.ok(performance.now() - tClose < 3000, 'browser_close must interrupt active 30s browser_wait');
     } finally {
       await mcp.stop();
+      await new Promise(r => srv.close(r));
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it('passes deep Playwright parity, Copilot MCP, Shadow DOM, iframe, and C safety regressions', async () => {
+    const srv = createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/child-frame') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>Child Frame</title></head><body>
+          <button id="if-btn" onclick="window.parent.__log.push('if-clicked'); this.textContent='Iframe Done'">Iframe Action</button>
+          <input id="if-in" aria-label="Iframe Input" value="">
+        </body></html>`);
+        return;
+      }
+      if (u.pathname === '/leave-dest') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><head><title>Left Cleanly</title></head><body><h1 id="arrived">Arrived</h1></body></html>');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>Deep Parity</title>
+        <style>
+          body { margin: 0; padding-top: 90px; }
+          #sticky { position: fixed; top: 0; left: 0; right: 0; height: 80px; background: #111; color: #fff; z-index: 100; }
+          #transient-wrap { position: relative; width: 160px; height: 40px; }
+          #transient-btn { position: absolute; inset: 0; }
+          #transient-cover { position: absolute; inset: 0; background: rgba(0,0,0,0.4); z-index: 10; }
+          #perm-wrap { position: relative; width: 160px; height: 40px; }
+          #perm-btn { position: absolute; inset: 0; }
+          #perm-cover { position: absolute; inset: 0; background: rgba(0,0,0,0.6); z-index: 10; }
+        </style></head><body>
+        <div id="sticky">Sticky Header</div>
+        <div id="shadow-host"></div>
+        <iframe id="child" src="/child-frame" style="width:320px;height:120px;border:2px solid #444;padding:4px"></iframe>
+
+        <div id="role-box">
+          <button id="b-save" onclick="window.__log.push('save')">Save</button>
+          <button id="b-save-as" onclick="window.__log.push('save-as')">Save As</button>
+          <input id="chk-on" type="checkbox" checked aria-label="Enable Sync">
+          <input id="chk-off" type="checkbox" aria-label="Enable Beta">
+          <button data-testid="hero-cta" id="cta-btn" onclick="window.__log.push('cta')">Launch Now</button>
+          <button class="vis-btn" style="display:none">Hidden Dup</button>
+          <button class="vis-btn" onclick="window.__log.push('vis')">Visible Dup</button>
+        </div>
+
+        <div id="transient-wrap">
+          <button id="transient-btn" onclick="window.__log.push('transient-ok')">Wait Click</button>
+          <div id="transient-cover"></div>
+        </div>
+        <div id="perm-wrap">
+          <button id="perm-btn">Perm Blocked</button>
+          <div id="perm-cover"></div>
+        </div>
+
+        <input id="ro-in" type="text" readonly value="locked">
+        <input id="date-in" type="date">
+        <input id="color-in" type="color" value="#000000">
+        <input id="range-in" type="range" min="0" max="100" value="10">
+        <input id="num-in" type="number" value="5">
+        <input id="clr-in" type="text" value="clear me">
+        <textarea id="tab-ta"></textarea>
+        <input id="code-in" type="text">
+        <select id="dyn-sel"><option value="a">Alpha</option></select>
+
+        <div style="height:1400px"></div>
+        <button id="below-fold" onclick="window.__log.push('below-fold')">Below Fold</button>
+        <div id="msg-log"></div>
+
+        <script>
+          window.__log = [];
+          window.__codeEvents = [];
+          window.addEventListener('message', e => { window.__log.push(e.data); });
+          document.getElementById('code-in').addEventListener('keydown', e => {
+            window.__codeEvents.push({ key: e.key, code: e.code, shift: e.shiftKey });
+          });
+          const host = document.getElementById('shadow-host');
+          const sr = host.attachShadow({ mode: 'open' });
+          sr.innerHTML = '<button id="sh-btn" data-testid="sh-cta">Shadow Click</button>';
+          sr.getElementById('sh-btn').addEventListener('click', () => window.__log.push('shadow-clicked'));
+        </script>
+      </body></html>`);
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const outDir = await mkdtemp(join(tmpdir(), 'bw-deep-parity-'));
+    try {
+      const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir }, ['--engine', 'chromium', '--timeout', '1500']);
+      try {
+      // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
+      const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
+      assert.equal(i1.result.protocolVersion, '2025-11-25');
+      assert.equal(i1.result.serverInfo.version, '0.2.0');
+      const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
+      assert.equal(i2.result.protocolVersion, '2025-06-18');
+      const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
+      assert.equal(i3.result.protocolVersion, '2025-11-25');
+
+      const listed = await mcp.rpc('tools/list', {});
+      for (const tool of listed.result.tools) {
+        for (const [k, prop] of Object.entries(tool.inputSchema.properties)) {
+          assert.ok(typeof prop.description === 'string' && prop.description.length > 0,
+            `Missing description on ${tool.name}.${k}`);
+        }
+      }
+      const nullArgsRes = await mcp.rpc('tools/call', { name: 'browser_tabs', arguments: null });
+      assert.equal(nullArgsRes.result.isError, true);
+      assert.match(nullArgsRes.result.content[0].text, /No open session/);
+
+      // 2. Open with >5,000-char URL (verifies 8192-byte URL buffer with zero truncation)
+      const longQ = 'x'.repeat(5000);
+      const longOpen = JSON.parse((await mcp.callTool('browser_open', { url: `${base}/?q=${longQ}` })).content[0].text);
+      assert.ok(longOpen.url.includes(longQ), '5000-char query string must not be truncated');
+
+      // 3. Open Shadow DOM piercing: plain CSS, data-testid=, role=, and snapshot @ref
+      assert.equal((await mcp.callTool('browser_click', { target: '#sh-btn' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_click', { target: 'data-testid=sh-cta' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_click', { target: 'role=button[name="Shadow Click"]' })).content[0].text, 'OK');
+
+      // 4. Same-origin iframe: ARIA snapshot includes child iframe + click via @ref AND enter-frame
+      const snap = await mcp.callTool('browser_snapshot', {});
+      assert.match(snap.content[0].text, /button "Iframe Action" \[ref=e\d+\]/);
+      const ifRef = snap.content[0].text.match(/button "Iframe Action" \[ref=(e\d+)\]/)?.[1];
+      assert.ok(ifRef, 'Child iframe button ref present in snapshot');
+      assert.equal((await mcp.callTool('browser_click', { target: '@' + ifRef })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_click', { target: 'iframe#child >> internal:control=enter-frame >> #if-btn' })).content[0].text, 'OK');
+
+      // 5. Sticky header scroll-into-view (block: 'center') click
+      assert.equal((await mcp.callTool('browser_click', { target: '#below-fold' })).content[0].text, 'OK');
+
+      // 6. Exact Playwright role=, regex text=, data-testid=, id=, :visible
+      assert.equal((await mcp.callTool('browser_click', { target: 'role=button[name="Save"]' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_text', { target: 'role=button[name="save"i]' })).content[0].text, 'Save');
+      assert.equal((await mcp.callTool('browser_click', { target: 'role=button[name=/save\\s+as/i]' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_wait', { target: 'role=checkbox[checked=true]' })).content[0].text, 'OK');
+      const badRole = await mcp.callTool('browser_click', { target: 'role=button[name="Save" exact=true]' });
+      assert.equal(badRole.isError, true);
+      assert.equal((await mcp.callTool('browser_click', { target: 'data-testid=hero-cta' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_text', { target: 'id=cta-btn' })).content[0].text, 'Launch Now');
+      assert.equal((await mcp.callTool('browser_click', { target: '.vis-btn:visible' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_text', { target: 'text=/Launch\\s+Now/i' })).content[0].text, 'Launch Now');
+
+      // 7. Transient overlay auto-wait vs permanently obscured timeout
+      await mcp.callTool('browser_eval', {
+        expression: 'setTimeout(() => document.getElementById("transient-cover").remove(), 140)',
+      });
+      assert.equal((await mcp.callTool('browser_click', { target: '#transient-btn' })).content[0].text, 'OK');
+      const permOcc = await mcp.callTool('browser_click', { target: '#perm-btn' });
+      assert.equal(permOcc.isError, true);
+      assert.match(permOcc.content[0].text, /obscures/i);
+
+      // 8. Fill: readonly auto-wait, date/color/range/number, number rejection, empty clear
+      await mcp.callTool('browser_eval', {
+        expression: 'setTimeout(() => { document.getElementById("ro-in").readOnly = false; }, 120)',
+      });
+      assert.equal((await mcp.callTool('browser_fill', { target: '#ro-in', value: 'unlocked' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_fill', { target: '#date-in', value: '2026-12-29' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_fill', { target: '#color-in', value: '#ff3366' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_fill', { target: '#range-in', value: '75' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_fill', { target: '#num-in', value: '42.5' })).content[0].text, 'OK');
+      const badNum = await mcp.callTool('browser_fill', { target: '#num-in', value: 'not-a-num' });
+      assert.equal(badNum.isError, true);
+      assert.equal((await mcp.callTool('browser_fill', { target: '#clr-in', value: '' })).content[0].text, 'OK');
+      const formVals = JSON.parse((await mcp.callTool('browser_eval', {
+        expression: '({ ro: document.getElementById("ro-in").value, d: document.getElementById("date-in").value, c: document.getElementById("color-in").value, r: document.getElementById("range-in").value, n: document.getElementById("num-in").value, clr: document.getElementById("clr-in").value })',
+      })).content[0].text).value;
+      assert.deepEqual(formVals, { ro: 'unlocked', d: '2026-12-29', c: '#ff3366', r: '75', n: '42.5', clr: '' });
+
+      // 9. Select by label fallback + auto-wait for dynamically added option
+      await mcp.callTool('browser_eval', {
+        expression: 'setTimeout(() => { const o = document.createElement("option"); o.value = "b"; o.textContent = "Beta Plan"; document.getElementById("dyn-sel").appendChild(o); }, 120)',
+      });
+      const selDyn = await mcp.callTool('browser_select', { target: '#dyn-sel', value: 'Beta Plan' });
+      assert.deepEqual(JSON.parse(selDyn.content[0].text), ['b']);
+
+      // 10. Type literal '\t' + physical KeyboardEvent.code keys
+      assert.equal((await mcp.callTool('browser_type', { target: '#tab-ta', text: 'a\tb' })).content[0].text, 'OK');
+      const taVal = JSON.parse((await mcp.callTool('browser_eval', { expression: 'document.getElementById("tab-ta").value' })).content[0].text).value;
+      assert.equal(taVal, 'a\tb');
+      assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'KeyA' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Shift+KeyA' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Digit5' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Numpad1' })).content[0].text, 'OK');
+      const cEvs = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__codeEvents' })).content[0].text).value;
+      assert.deepEqual(cEvs.map(e => [e.key, e.code]), [['a', 'KeyA'], ['A', 'KeyA'], ['5', 'Digit5'], ['1', 'Numpad1']]);
+
+      // 11. Eval Error serialization
+      const errEv = JSON.parse((await mcp.callTool('browser_eval', { expression: 'new TypeError("bad input")' })).content[0].text).value;
+      assert.equal(errEv.name, 'TypeError');
+      assert.equal(errEv.message, 'bad input');
+      assert.ok(typeof errEv.stack === 'string' && errEv.stack.length > 0);
+
+      // Verify action log
+      const log = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__log' })).content[0].text).value;
+      assert.deepEqual(log, [
+        'shadow-clicked', 'shadow-clicked', 'shadow-clicked',
+        'if-clicked', 'if-clicked',
+        'below-fold', 'save', 'save-as', 'cta', 'vis', 'transient-ok',
+      ]);
+
+      // 12. beforeunload dialog does not hang navigation
+      await mcp.callTool('browser_eval', {
+        expression: 'window.addEventListener("beforeunload", e => { e.preventDefault(); e.returnValue = ""; })',
+      });
+      const left = JSON.parse((await mcp.callTool('browser_open', { url: base + '/leave-dest' })).content[0].text);
+      assert.equal(left.title, 'Left Cleanly');
+
+      // 13. Close tab immediately followed by browser_tabs produces zero ghost tabs
+      await mcp.callTool('browser_new_tab', { url: base + '/leave-dest' });
+      await mcp.callTool('browser_close_tab', { index: 1 });
+      const tabsAfterClose = JSON.parse((await mcp.callTool('browser_tabs', {})).content[0].text).tabs;
+      assert.equal(tabsAfterClose.length, 1);
+
+      // 14. Cross-session MCP concurrency + notifications/cancelled
+      await mcp.callTool('browser_open', { session: 'conc-a', url: base + '/leave-dest' });
+      await mcp.callTool('browser_open', { session: 'conc-b', url: base + '/leave-dest' });
+      const slowId = 7001;
+      const fastId = 7002;
+      mcp.rawWrite(JSON.stringify({ jsonrpc: '2.0', id: slowId, method: 'tools/call', params: { name: 'browser_wait', arguments: { session: 'conc-a', target: 15000 } } }) + '\n');
+      const tFast = performance.now();
+      mcp.rawWrite(JSON.stringify({ jsonrpc: '2.0', id: fastId, method: 'tools/call', params: { name: 'browser_eval', arguments: { session: 'conc-b', expression: '100 + 23' } } }) + '\n');
+      const fastReply = await mcp.nextMsg(4000);
+      assert.equal(fastReply.id, fastId, 'conc-b must NOT block behind conc-a 15s wait');
+      assert.equal(JSON.parse(fastReply.result.content[0].text).value, 123);
+      assert.ok(performance.now() - tFast < 2500);
+
+      // Cancel conc-a via MCP notifications/cancelled
+      const tCancel = performance.now();
+      mcp.rawWrite(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: slowId } }) + '\n');
+      const cancelReply = await mcp.nextMsg(4000);
+      assert.equal(cancelReply.id, slowId);
+      assert.equal(cancelReply.result.isError, true);
+      assert.match(cancelReply.result.content[0].text, /cancelled/i);
+      assert.ok(performance.now() - tCancel < 2500);
+
+      await mcp.callTool('browser_close', { session: 'conc-a' });
+      await mcp.callTool('browser_close', { session: 'conc-b' });
+      await mcp.callTool('browser_close', {});
+      } finally {
+        await mcp.stop();
+      }
+
+      // 15. Piped stdin EOF drain (must NOT abort queued requests on normal EOF!)
+      const drainChild = spawn(nativeBin, ['mcp', '--engine', 'chromium'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, BLOODWRIGHT_MCP_OUTPUT_DIR: outDir },
+      });
+      const outChunks = [];
+      drainChild.stdout.on('data', d => outChunks.push(d));
+      const script = [
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'browser_open', arguments: { url: base + '/leave-dest' } } },
+        { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'browser_eval', arguments: { expression: '6 * 7' } } },
+        { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'browser_close', arguments: {} } },
+      ].map(m => JSON.stringify(m)).join('\n') + '\n';
+      drainChild.stdin.end(script);
+      const code = await new Promise(res => drainChild.once('exit', res));
+      assert.equal(code, 0);
+      const lines = Buffer.concat(outChunks).toString('utf8').trim().split('\n').map(l => JSON.parse(l));
+      assert.equal(lines.length, 4, 'All 4 piped MCP requests must complete cleanly before EOF exit');
+      assert.equal(lines.find(m => m.id === 3).result.isError, undefined);
+      assert.equal(JSON.parse(lines.find(m => m.id === 3).result.content[0].text).value, 42);
+    } finally {
       await new Promise(r => srv.close(r));
       await rm(outDir, { recursive: true, force: true });
     }

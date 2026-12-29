@@ -10,10 +10,11 @@ typedef struct {
     char            target_id[128];
     char            session_id[128];
     char            frame_id[128];
-    char            url[4096];
-    char            title[1024];
+    char            url[8192];
+    char            title[2048];
     int             attached;
     int             closed;
+    int             refcount;
     BwAriaSnapshot  last_snap;
     int             has_snap;
 } BwTab;
@@ -29,14 +30,19 @@ typedef struct {
 
     // Selection options used to open this session
     char            opt_engine[32];
-    char            opt_exec[1024];
-    char            opt_cdp_url[1024];
+    char            opt_exec[4096];
+    char            opt_cdp_url[8192];
     int             opt_headless;
 
     BwTab         **tabs;
     size_t          tab_count;
     size_t          tab_cap;
     BwTab          *active_tab;
+
+    // Recently closed targetIds (prevents ghost tab resurrection in immediate browser_tabs)
+    char            closed_targets[32][128];
+    size_t          closed_target_idx;
+    size_t          closed_target_count;
 
     // Navigation wait state (active during goto/reload/back/forward)
     int             nav_waiting;

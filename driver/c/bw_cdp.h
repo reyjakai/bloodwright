@@ -26,6 +26,7 @@ typedef int (*BwCdpCancelCb)(void *userdata);
 
 typedef struct {
     int64_t id;
+    char    session_id[128];
     BwJson *result;    // owned; NULL until arrived
     char   *error_msg; // owned if CDP returned error
     int     done;
@@ -108,6 +109,9 @@ BwJson *bw_cdp_wait_id(BwCdp *c, int64_t id, int timeout_ms,
 
 // Discard/forget a pending id (for fire-and-forget commands like Runtime.releaseObject).
 void bw_cdp_forget_id(BwCdp *c, int64_t id);
+
+// Immediately fails all pending CDP requests belonging to `session_id` (e.g. when Target.targetDestroyed fires).
+void bw_cdp_fail_session(BwCdp *c, const char *session_id, const char *reason);
 
 // Convenience synchronous send + wait.
 BwJson *bw_cdp_call(BwCdp *c, const char *session_id,

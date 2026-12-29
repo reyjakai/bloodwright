@@ -12,7 +12,9 @@ void bw_buf_init(BwBuf *b, size_t initial_cap) {
     b->data = NULL;
     b->len = 0;
     b->cap = 0;
-    if (initial_cap > 0) bw_buf_reserve(b, initial_cap);
+    if (initial_cap > 0 && bw_buf_reserve(b, initial_cap)) {
+        b->data[0] = '\0';
+    }
 }
 
 void bw_buf_free(BwBuf *b) {
@@ -210,10 +212,15 @@ static char *parse_string_raw(JParser *p, size_t *out_len) {
                 if (!parse_hex4(p, &cp)) { bw_buf_free(&b); return NULL; }
                 if (cp >= 0xD800 && cp <= 0xDBFF && p->pos + 6 <= p->len &&
                     p->s[p->pos] == '\\' && p->s[p->pos + 1] == 'u') {
+                    size_t saved = p->pos;
                     p->pos += 2;
                     uint32_t lo = 0;
-                    if (parse_hex4(p, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                    if (!parse_hex4(p, &lo)) { bw_buf_free(&b); return NULL; }
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
                         cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                    } else {
+                        // Not a low surrogate: rewind so the next \uXXXX is parsed normally!
+                        p->pos = saved;
                     }
                 }
                 append_utf8(&b, cp);
@@ -342,14 +349,18 @@ static BwJson *parse_val(JParser *p) {
             if (p->pos < p->len && (p->s[p->pos] == '+' || p->s[p->pos] == '-')) p->pos++;
             while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
         }
-        char tmp[64];
         size_t nl = p->pos - start;
-        if (nl == 0 || nl >= sizeof(tmp)) return NULL;
+        if (nl == 0 || nl > 1024) return NULL;
+        char stack_tmp[128];
+        char *tmp = (nl < sizeof(stack_tmp)) ? stack_tmp : (char *)malloc(nl + 1);
+        if (!tmp) return NULL;
         memcpy(tmp, p->s + start, nl);
         tmp[nl] = '\0';
         char *ep = NULL;
         double val = strtod(tmp, &ep);
-        if (ep != tmp + nl) return NULL;
+        int ok = (ep == tmp + nl);
+        if (tmp != stack_tmp) free(tmp);
+        if (!ok) return NULL;
         BwJson *j = (BwJson *)calloc(1, sizeof(BwJson));
         if (j) { j->type = BW_J_NUM; j->u.n = val; }
         return j;
@@ -405,7 +416,10 @@ int bw_json_bool(const BwJson *v, int fallback) {
 }
 
 int64_t bw_json_i64(const BwJson *v, int64_t fallback) {
-    return (v && v->type == BW_J_NUM) ? (int64_t)v->u.n : fallback;
+    if (!v || v->type != BW_J_NUM) return fallback;
+    double d = v->u.n;
+    if (!isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) return fallback;
+    return (int64_t)d;
 }
 
 double bw_json_f64(const BwJson *v, double fallback) {
@@ -468,23 +482,33 @@ size_t bw_base64_encode(const uint8_t *in, size_t in_len, char *out) {
 }
 
 uint8_t *bw_base64_decode(const char *in, size_t in_len, size_t *out_len) {
-    static int8_t dec[256];
-    static int init = 0;
-    if (!init) {
-        memset(dec, -1, sizeof(dec));
-        for (int i = 'A'; i <= 'Z'; i++) dec[i] = (int8_t)(i - 'A');
-        for (int i = 'a'; i <= 'z'; i++) dec[i] = (int8_t)(26 + i - 'a');
-        for (int i = '0'; i <= '9'; i++) dec[i] = (int8_t)(52 + i - '0');
-        dec[(int)'+'] = 62; dec[(int)'/'] = 63;
-        init = 1;
-    }
+    static const int8_t dec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
     uint8_t *out = (uint8_t *)malloc((in_len * 3) / 4 + 4);
     if (!out) return NULL;
     size_t o = 0;
     uint32_t acc = 0;
     int bits = 0;
     for (size_t i = 0; i < in_len; i++) {
-        int8_t v = dec[(unsigned char)in[i]];
+        unsigned char ch = (unsigned char)in[i];
+        if (ch == '=') break;
+        int8_t v = dec[ch];
         if (v < 0) continue;
         acc = (acc << 6) | (uint32_t)v;
         bits += 6;

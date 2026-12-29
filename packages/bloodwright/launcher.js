@@ -54,7 +54,6 @@ const chromiumAutomationFlags = [
 // Playwright's headless extras: no overlay scrollbars, software compositor (skips slow GPU process boot!), and a mouse-like hover/pointer.
 const chromiumHeadlessFlags = [
   '--disable-gpu',
-  '--disable-software-rasterizer',
   '--no-pings',
   '--disable-crash-reporter',
   '--disable-domain-reliability',

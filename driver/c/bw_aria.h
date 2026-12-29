@@ -21,6 +21,8 @@ void bw_aria_free(BwAriaSnapshot *s);
 
 // Exact native C port of packages/bloodwright/snapshot.js formatAriaTree(nodes, { interactive }).
 int bw_aria_format(const BwJson *nodes_arr, int interactive, BwAriaSnapshot *out);
+int bw_aria_format_ex(const BwJson *nodes_arr, int interactive, int base_depth, int32_t ref_start, BwAriaSnapshot *out);
+int bw_aria_append(BwAriaSnapshot *dst, BwAriaSnapshot *src);
 
 // Exact native C port of packages/bloodwright/snapshot.js diffSnapshots(prev, curr).
 // Returns 1 if changed, 0 if "(no changes)". Appends formatted output into `out_text`.

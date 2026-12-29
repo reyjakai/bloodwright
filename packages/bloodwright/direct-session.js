@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { launchDirect } from './direct.js';
 import { operationTimeout } from './launcher.js';
@@ -96,8 +97,9 @@ export class DirectPage extends EventEmitter {
     const onEvent = message => {
       if (message.sessionId !== sessionId) return;
       const { method, params } = message;
-      if (method === 'Page.javascriptDialogOpening' && params.hasBrowserHandler !== false) {
-        void this.client.send('Page.handleJavaScriptDialog', { accept: false }, sessionId).catch(() => {});
+      if (method === 'Page.javascriptDialogOpening') {
+        const accept = params.type === 'beforeunload';
+        void this.client.send('Page.handleJavaScriptDialog', { accept }, sessionId).catch(() => {});
       }
       if (method === 'Page.frameNavigated' && !params.frame.parentId) {
         this.#frameId = params.frame.id;
@@ -156,8 +158,10 @@ export class DirectPage extends EventEmitter {
         objectId, returnByValue: true,
         functionDeclaration: function () {
           const ancestors = [];
-          return JSON.stringify(this, function (_, item) {
+          const prep = v => (v instanceof Error) ? { name: v.name, message: v.message, stack: v.stack } : v;
+          return JSON.stringify(prep(this), function (_, item) {
             if (typeof item === 'bigint') return item.toString();
+            if (item instanceof Error) return { name: item.name, message: item.message, stack: item.stack };
             if (!item || typeof item !== 'object') return item;
             while (ancestors.length && ancestors.at(-1) !== this) ancestors.pop();
             if (ancestors.includes(item)) return '[Circular]';
@@ -251,7 +255,10 @@ export class DirectPage extends EventEmitter {
     }
     const { data } = await this.send('Page.captureScreenshot', params);
     const png = Buffer.from(data, 'base64');
-    if (path !== undefined) await writeFile(path, png);
+    if (path !== undefined) {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, png);
+    }
     return png;
   }
 
@@ -307,7 +314,24 @@ export class DirectPage extends EventEmitter {
       '\\': 'Backslash', '|': 'Backslash', ']': 'BracketRight', '}': 'BracketRight',
       "'": 'Quote', '"': 'Quote',
     };
-    const value = key === 'Space' ? ' ' : mask & 8 && /^[a-z]$/.test(key) ? key.toUpperCase() : key;
+    const rawKey = key === 'Space' ? ' ' : key;
+    let value = rawKey;
+    let forcedCode = null;
+    if (/^Key([A-Z])$/.test(rawKey)) {
+      forcedCode = rawKey;
+      const ch = rawKey[3];
+      value = (mask & 8) ? ch : ch.toLowerCase();
+    } else if (/^Digit([0-9])$/.test(rawKey)) {
+      forcedCode = rawKey;
+      const d = rawKey[5];
+      const shifted = ')!@#$%^&*(';
+      value = (mask & 8) ? shifted[Number(d)] : d;
+    } else if (/^Numpad([0-9])$/.test(rawKey)) {
+      forcedCode = rawKey;
+      value = rawKey[6];
+    } else if (mask & 8 && /^[a-z]$/.test(rawKey)) {
+      value = rawKey.toUpperCase();
+    }
     const char = [...value].length === 1;
     const namedVirtualKey = Object.hasOwn(codes, value) ? codes[value]
       : /^F(?:[1-9]|1[0-2])$/.test(value) ? 111 + Number(value.slice(1)) : 0;
@@ -315,10 +339,10 @@ export class DirectPage extends EventEmitter {
       : /^[a-zA-Z0-9]$/.test(value) ? value.toUpperCase().charCodeAt(0) : 0;
     if (!namedVirtualKey && !char) throw new Error('Unknown key: ' + key);
     const virtualKey = namedVirtualKey || charVirtualKey;
-    const keyCode = Object.hasOwn(keyCodes, value) ? keyCodes[value]
+    const keyCode = forcedCode ?? (Object.hasOwn(keyCodes, value) ? keyCodes[value]
       : /^F(?:[1-9]|1[0-2])$/.test(value) ? value
       : /^[a-zA-Z]$/.test(value) ? 'Key' + value.toUpperCase()
-      : /^[0-9]$/.test(value) ? 'Digit' + value : punctuationCodes[value];
+      : /^[0-9]$/.test(value) ? 'Digit' + value : punctuationCodes[value]);
     const text = !(mask & 7) ? char ? value : value === 'Enter' ? '\r' : undefined : undefined;
     const params = { key: value, modifiers: mask, windowsVirtualKeyCode: virtualKey };
     if (keyCode) params.code = keyCode;
@@ -556,12 +580,29 @@ class DirectSelector {
 
   async click({ timeout } = {}) {
     const { x, y } = await this.#evalCheck('enabled', `
-      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const __deepHit = (doc, px, py) => {
+        let h = doc.elementFromPoint(px, py), g = 0;
+        while (h && h.shadowRoot && g++ < 16) {
+          const inner = h.shadowRoot.elementFromPoint(px, py);
+          if (!inner || inner === h) break;
+          h = inner;
+        }
+        return h;
+      };
+      const __containsDeep = (anc, node) => {
+        let cur = node;
+        while (cur) {
+          if (cur === anc) return true;
+          cur = cur.parentNode || (cur.getRootNode && cur.getRootNode().host) || null;
+        }
+        return false;
+      };
+      el.scrollIntoView({ block: 'center', inline: 'center' });
       const r = el.getBoundingClientRect();
-      if (!r.width || !r.height) throw new Error('Target has no visible content');
+      if (!r.width || !r.height) return { ready: false, reason: 'Target has no visible content' };
       const x = r.left + r.width / 2, y = r.top + r.height / 2;
-      const hit = el.ownerDocument.elementFromPoint(x, y);
-      if (hit !== el && !el.contains(hit)) throw new Error('Cannot click target: another element obscures it');
+      const hit = __deepHit(el.ownerDocument, x, y);
+      if (hit !== el && !__containsDeep(el, hit)) return { ready: false, reason: 'Cannot click target: another element obscures it' };
       return { ready: true, x, y };
     `, timeout);
     await Promise.all([
@@ -573,30 +614,47 @@ class DirectSelector {
 
   async hover({ timeout } = {}) {
     const { x, y } = await this.#evalCheck('visible', `
-      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      el.scrollIntoView({ block: 'center', inline: 'center' });
       const r = el.getBoundingClientRect();
-      if (!r.width || !r.height) throw new Error('Target has no visible content');
+      if (!r.width || !r.height) return { ready: false, reason: 'Target has no visible content' };
       return { ready: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
     `, timeout);
     await this.page.send('Input.dispatchMouseEvent', { x, y, type: 'mouseMoved' });
   }
 
   async fill(value, { timeout } = {}) {
-    await this.#evalCheck('enabled', `
-      if (el.readOnly || !(el.isContentEditable || el.matches('textarea, input:not([type]), input:is([type=text], [type=search], [type=url], [type=tel], [type=email], [type=password], [type=number])'))) {
-        throw new Error('Target is not an editable text field');
+    const { directSet } = await this.#evalCheck('enabled', `
+      const val = ${JSON.stringify(value)};
+      const isText = el.isContentEditable || el.matches('textarea, input:not([type]), input:is([type=text], [type=search], [type=url], [type=tel], [type=email], [type=password], [type=number])');
+      const isDirect = !isText && el.matches('input:is([type=date], [type=time], [type=datetime-local], [type=month], [type=week], [type=color], [type=range])');
+      if (!isText && !isDirect) throw new Error('Target is not an editable text field');
+      if (el.readOnly) return { ready: false, reason: 'Element is readonly' };
+      const isNum = el.localName === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'number';
+      if (isNum && val !== '' && !/^[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?$/.test(val)) {
+        throw new Error('Cannot type text into input[type=number]');
       }
       el.focus();
+      if (isDirect || isNum) {
+        const win = el.ownerDocument.defaultView || window;
+        const desc = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value');
+        if (desc && desc.set) desc.set.call(el, val); else el.value = val;
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ready: true, directSet: true };
+      }
       if (el.isContentEditable) {
-        const range = document.createRange();
+        const doc = el.ownerDocument;
+        const range = doc.createRange();
         range.selectNodeContents(el);
-        getSelection().removeAllRanges();
-        getSelection().addRange(range);
+        const sel = doc.defaultView.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
       } else el.select();
-      return { ready: true };
+      return { ready: true, directSet: false };
     `, timeout);
+    if (directSet) return;
     if (value) await this.page.send('Input.insertText', { text: value });
-    else await this.page.press('Backspace');
+    else await this.page.press('Delete');
   }
 
   async pressSequentially(text, { timeout } = {}) {

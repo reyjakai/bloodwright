@@ -52,7 +52,7 @@ test('negotiates MCP, lists tools, and handles notifications and JSON-RPC errors
   });
   rpc.notify('notifications/initialized');
   assert.deepEqual((await rpc.request('ping')).result, {});
-  assert.equal((await rpc.request('initialize', { protocolVersion: 'future' })).result.protocolVersion, '2024-11-05');
+  assert.equal((await rpc.request('initialize', { protocolVersion: 'future' })).result.protocolVersion, '2025-11-25');
 
   const { result } = await rpc.request('tools/list');
   assert.deepEqual(result.tools.map(tool => tool.name), [

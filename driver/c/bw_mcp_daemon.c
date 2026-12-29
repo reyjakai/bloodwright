@@ -33,14 +33,15 @@ static void bw_mu_unlock(bw_mutex_t *m) { LeaveCriticalSection(m); }
 static void bw_cv_init(bw_cond_t *c) { InitializeConditionVariable(c); }
 static void bw_cv_destroy(bw_cond_t *c) { (void)c; }
 static void bw_cv_signal(bw_cond_t *c) { WakeConditionVariable(c); }
+static void bw_cv_broadcast(bw_cond_t *c) { WakeAllConditionVariable(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { SleepConditionVariableCS(c, m, INFINITE); }
 #else
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
-#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -55,13 +56,21 @@ static void bw_mu_unlock(bw_mutex_t *m) { pthread_mutex_unlock(m); }
 static void bw_cv_init(bw_cond_t *c) { pthread_cond_init(c, NULL); }
 static void bw_cv_destroy(bw_cond_t *c) { pthread_cond_destroy(c); }
 static void bw_cv_signal(bw_cond_t *c) { pthread_cond_signal(c); }
+static void bw_cv_broadcast(bw_cond_t *c) { pthread_cond_broadcast(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { pthread_cond_wait(c, m); }
 #endif
 
-#define BW_APP_VERSION "0.1.0-alpha.3"
+#define BW_APP_VERSION "0.2.0"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16
+#define BW_MCP_WORKERS    4
+#define BW_MCP_MAX_SESSIONS 64
+#ifdef _WIN32
+#define BW_MAX_DAEMON_CLIENTS 62
+#else
+#define BW_MAX_DAEMON_CLIENTS 64
+#endif
 
 static volatile sig_atomic_t g_stop_requested = 0;
 
@@ -77,13 +86,13 @@ static void on_term_signal(int sig) {
 static const char *MCP_TOOLS_LIST_JSON =
 "{\"tools\":["
 "{\"name\":\"browser_open\",\"description\":\"Open a URL in a new or existing browser session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"url\":{\"type\":\"string\",\"maxLength\":8192},"
-  "\"engine\":{\"type\":\"string\",\"maxLength\":65536,\"enum\":[\"auto\",\"blood\",\"chromium\"]},"
-  "\"waitUntil\":{\"type\":\"string\",\"maxLength\":65536,\"enum\":[\"load\",\"domcontentloaded\",\"commit\"]},"
-  "\"executablePath\":{\"type\":\"string\",\"maxLength\":4096},"
-  "\"cdpUrl\":{\"type\":\"string\",\"maxLength\":8192},"
-  "\"headless\":{\"type\":\"boolean\"},"
-  "\"lowMemory\":{\"type\":\"boolean\"},"
+  "\"url\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"URL to open (http:, https:, or about:blank).\"},"
+  "\"engine\":{\"type\":\"string\",\"maxLength\":65536,\"enum\":[\"auto\",\"blood\",\"chromium\"],\"description\":\"Browser engine to launch (auto, blood, or chromium).\"},"
+  "\"waitUntil\":{\"type\":\"string\",\"maxLength\":65536,\"enum\":[\"load\",\"domcontentloaded\",\"commit\"],\"description\":\"Navigation lifecycle event to wait for before returning.\"},"
+  "\"executablePath\":{\"type\":\"string\",\"maxLength\":4096,\"description\":\"Explicit path to a browser executable.\"},"
+  "\"cdpUrl\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"Existing Chrome DevTools Protocol HTTP or WebSocket endpoint URL to attach to.\"},"
+  "\"headless\":{\"type\":\"boolean\",\"description\":\"Run the browser without a visible window (default true).\"},"
+  "\"lowMemory\":{\"type\":\"boolean\",\"description\":\"Enable low-memory browser flags (default true).\"},"
   "\"timeout\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647,\"description\":\"Milliseconds; 0 disables the timeout.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"url\"],\"additionalProperties\":false}},"
@@ -101,18 +110,18 @@ static const char *MCP_TOOLS_LIST_JSON =
 
 "{\"name\":\"browser_fill\",\"description\":\"Replace the value of an input.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
-  "\"value\":{\"type\":\"string\",\"maxLength\":65536},"
+  "\"value\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Value to set on the input, textarea, or editable element.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"value\"],\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_type\",\"description\":\"Type text into an element one key at a time.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
-  "\"text\":{\"type\":\"string\",\"maxLength\":65536},"
+  "\"text\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Text to type sequentially into the target element.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"text\"],\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_press\",\"description\":\"Press a key in a target or in the active page.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"key\":{\"type\":\"string\",\"maxLength\":65536},"
+  "\"key\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Key name or chord (e.g. Enter, Tab, ArrowDown, Control+a).\"},"
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"key\"],\"additionalProperties\":false}},"
@@ -122,9 +131,9 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\"],\"additionalProperties\":false}},"
 
-"{\"name\":\"browser_select\",\"description\":\"Select an option by value.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+"{\"name\":\"browser_select\",\"description\":\"Select an option by value or label.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
-  "\"value\":{\"type\":\"string\",\"maxLength\":65536},"
+  "\"value\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Option value attribute or visible label to select.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"value\"],\"additionalProperties\":false}},"
 
@@ -134,13 +143,13 @@ static const char *MCP_TOOLS_LIST_JSON =
 "},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_eval\",\"description\":\"Evaluate a JavaScript expression in the active page.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"expression\":{\"type\":\"string\",\"maxLength\":65536},"
+  "\"expression\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"JavaScript expression to evaluate in the active page context.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"expression\"],\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_screenshot\",\"description\":\"Capture the active page as a PNG or save it to a path.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"path\":{\"type\":\"string\",\"maxLength\":4096},"
-  "\"fullPage\":{\"type\":\"boolean\"},"
+  "\"path\":{\"type\":\"string\",\"maxLength\":4096,\"description\":\"Output file path inside BLOODWRIGHT_MCP_OUTPUT_DIR (or current working directory). Omit to return an inline PNG image.\"},"
+  "\"fullPage\":{\"type\":\"boolean\",\"description\":\"Capture the full scrollable page instead of only the viewport.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -149,7 +158,7 @@ static const char *MCP_TOOLS_LIST_JSON =
 "},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_new_tab\",\"description\":\"Open and activate a new tab.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"url\":{\"type\":\"string\",\"maxLength\":8192},"
+  "\"url\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"Optional URL to open in the new tab.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -176,7 +185,7 @@ static const char *MCP_TOOLS_LIST_JSON =
 "},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_wait\",\"description\":\"Wait for a duration in milliseconds or until an element is visible.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"target\":{\"anyOf\":[{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647}]},"
+  "\"target\":{\"description\":\"Snapshot ref/Playwright selector to wait for, or duration in milliseconds.\",\"anyOf\":[{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647,\"description\":\"Duration to wait in milliseconds.\"}]},"
   "\"timeout\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647,\"description\":\"Milliseconds; 0 disables the timeout.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\"],\"additionalProperties\":false}},"
@@ -198,8 +207,8 @@ static int str_ieq_prefix(const char *s, const char *prefix) {
     return 1;
 }
 
-static int validate_mcp_url(const char *val, const char *field, int allow_unsafe, char *err, size_t err_cap) {
-    if (!val || !val[0]) {
+static int validate_mcp_url(const char *val, size_t val_len, const char *field, int allow_unsafe, char *err, size_t err_cap) {
+    if (!val || val_len == 0 || !val[0] || memchr(val, '\0', val_len) != NULL) {
         snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
         return 0;
     }
@@ -318,7 +327,7 @@ static int canonicalize_existing_or_parent(const char *path, char *out, size_t c
     HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (h != INVALID_HANDLE_VALUE) {
-        char tmp[1024];
+        char tmp[4096];
         DWORD n = GetFinalPathNameByHandleA(h, tmp, (DWORD)sizeof(tmp), FILE_NAME_NORMALIZED);
         CloseHandle(h);
         if (n > 0 && n < sizeof(tmp)) {
@@ -334,7 +343,7 @@ static int canonicalize_existing_or_parent(const char *path, char *out, size_t c
         }
     }
     // Walk up to existing parent
-    char parent[1024];
+    char parent[4096];
     snprintf(parent, sizeof(parent), "%s", path);
     char *sep = strrchr(parent, '\\');
     char *sep2 = strrchr(parent, '/');
@@ -343,10 +352,10 @@ static int canonicalize_existing_or_parent(const char *path, char *out, size_t c
         DWORD n = GetFullPathNameA(path, (DWORD)cap, out, NULL);
         return (n > 0 && n < cap);
     }
-    char base[256];
+    char base[512];
     snprintf(base, sizeof(base), "%s", sep + 1);
     *sep = '\0';
-    char cp[1024];
+    char cp[4096];
     if (!canonicalize_existing_or_parent(parent, cp, sizeof(cp))) return 0;
     snprintf(out, cap, "%s\\%s", cp, base);
     return 1;
@@ -437,9 +446,9 @@ static int validate_screenshot_path(const char *raw_path, size_t raw_len, const 
     }
 
     // Resolve target against root_dir
-    char resolved[1024];
+    char resolved[4096];
 #ifdef _WIN32
-    char joined[1024];
+    char joined[4096];
     int is_abs = (raw_len >= 2 && isalpha((unsigned char)raw_path[0]) && raw_path[1] == ':') ||
                  raw_path[0] == '\\' || raw_path[0] == '/';
     if (is_abs) snprintf(joined, sizeof(joined), "%s", raw_path);
@@ -447,7 +456,7 @@ static int validate_screenshot_path(const char *raw_path, size_t raw_len, const 
     DWORD rn = GetFullPathNameA(joined, (DWORD)sizeof(resolved), resolved, NULL);
     if (rn == 0 || rn >= sizeof(resolved)) { snprintf(err, err_cap, "%s", MSG); return 0; }
 #else
-    char joined[1024];
+    char joined[4096];
     if (raw_path[0] == '/') snprintf(joined, sizeof(joined), "%s", raw_path);
     else snprintf(joined, sizeof(joined), "%s/%s", root_dir, raw_path);
     snprintf(resolved, sizeof(resolved), "%s", joined);
@@ -458,7 +467,7 @@ static int validate_screenshot_path(const char *raw_path, size_t raw_len, const 
         return 0;
     }
 
-    char canon_root[1024], parent[1024], canon_parent[1024];
+    char canon_root[4096], parent[4096], canon_parent[4096];
     if (!canonicalize_existing_or_parent(root_dir, canon_root, sizeof(canon_root))) {
         snprintf(err, err_cap, "%s", MSG);
         return 0;
@@ -468,7 +477,7 @@ static int validate_screenshot_path(const char *raw_path, size_t raw_len, const 
     char *sep2 = strrchr(parent, '\\');
     if (sep2 && (!sep || sep2 > sep)) sep = sep2;
     if (!sep || !sep[1]) { snprintf(err, err_cap, "%s", MSG); return 0; }
-    char base[256];
+    char base[512];
     snprintf(base, sizeof(base), "%s", sep + 1);
     *sep = '\0';
     if (!canonicalize_existing_or_parent(parent, canon_parent, sizeof(canon_parent))) {
@@ -707,12 +716,12 @@ static int validate_tool_args(const ToolSpec *spec, const BwJson *args, char *er
 typedef struct {
     char def_session[256];
     char def_engine[32];
-    char def_cdp_url[1024];
+    char def_cdp_url[8192];
     int  has_def_headless;
     int  def_headless;
     int  def_timeout;
     int  allow_unsafe_urls;
-    char output_dir[1024];
+    char output_dir[4096];
 } McpConfig;
 
 static void write_rpc_error(BwBuf *out, const BwJson *id, int code, const char *msg) {
@@ -758,8 +767,11 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
     const BwJson *params = bw_json_get(req, "params");
 
     if (strcmp(method, "initialize") == 0) {
-        const char *pv = bw_json_str(bw_json_get(params, "protocolVersion"), "2024-11-05");
-        if (strcmp(pv, "2024-11-05") != 0 && strcmp(pv, "2025-03-26") != 0) pv = "2024-11-05";
+        const char *pv = bw_json_str(bw_json_get(params, "protocolVersion"), "2025-11-25");
+        if (strcmp(pv, "2024-11-05") != 0 && strcmp(pv, "2025-03-26") != 0 &&
+            strcmp(pv, "2025-06-18") != 0 && strcmp(pv, "2025-11-25") != 0) {
+            pv = "2025-11-25";
+        }
         bw_buf_puts(out, "{\"jsonrpc\":\"2.0\",\"id\":");
         bw_json_serialize(id, out);
         bw_buf_puts(out, ",\"result\":{\"protocolVersion\":");
@@ -803,7 +815,7 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
 
     const BwJson *raw_args = bw_json_get(params, "arguments");
     BwJson *empty_args = NULL;
-    if (!raw_args) {
+    if (!raw_args || raw_args->type == BW_J_NULL) {
         empty_args = bw_json_parse("{}", 2);
         raw_args = empty_args;
     }
@@ -816,19 +828,19 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
     }
 
     const BwJson *url_v = bw_json_get(raw_args, "url");
-    if (url_v && url_v->type == BW_J_STR && !validate_mcp_url(url_v->u.str.s, "url", cfg->allow_unsafe_urls, err, sizeof(err))) {
+    if (url_v && url_v->type == BW_J_STR && !validate_mcp_url(url_v->u.str.s, url_v->u.str.len, "url", cfg->allow_unsafe_urls, err, sizeof(err))) {
         if (empty_args) bw_json_free(empty_args);
         write_mcp_tool_err(out, id, err);
         return 1;
     }
     const BwJson *cdp_v = bw_json_get(raw_args, "cdpUrl");
-    if (cdp_v && cdp_v->type == BW_J_STR && !validate_mcp_url(cdp_v->u.str.s, "cdpUrl", cfg->allow_unsafe_urls, err, sizeof(err))) {
+    if (cdp_v && cdp_v->type == BW_J_STR && !validate_mcp_url(cdp_v->u.str.s, cdp_v->u.str.len, "cdpUrl", cfg->allow_unsafe_urls, err, sizeof(err))) {
         if (empty_args) bw_json_free(empty_args);
         write_mcp_tool_err(out, id, err);
         return 1;
     }
 
-    char safe_shot_path[1024] = {0};
+    char safe_shot_path[4096] = {0};
     const BwJson *path_v = bw_json_get(raw_args, "path");
     if (path_v && path_v->type == BW_J_STR) {
         if (!validate_screenshot_path(path_v->u.str.s, path_v->u.str.len, cfg->output_dir,
@@ -929,7 +941,7 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
             bw_buf_put_json_str(out, b64->u.str.s, b64->u.str.len);
             bw_buf_putc(out, '}');
         } else {
-            char msg[1100];
+            char msg[4200];
             snprintf(msg, sizeof(msg), "Saved screenshot to %s", bw_json_str(pth, ""));
             bw_buf_puts(out, "{\"type\":\"text\",\"text\":");
             bw_buf_put_json_cstr(out, msg);
@@ -950,7 +962,8 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
 }
 
 // ============================================================================
-// Concurrent MCP Runtime (non-blocking control calls, maxInFlight=16, close interrupts wait)
+// Concurrent MCP Runtime (4-worker pool with per-session serialization,
+// notifications/cancelled, close interrupts wait, clean stdin EOF drain)
 // ============================================================================
 
 typedef struct {
@@ -959,28 +972,41 @@ typedef struct {
     size_t  remaining;
 } McpBatch;
 
+struct McpRuntime;
+
+typedef struct {
+    char               name[256];
+    BwEngine           eng;
+    int                busy;
+    int                abort_close;
+    int                cancel_req;
+    char               active_req_id[128];
+    struct McpRuntime *rt;
+} McpSessionSlot;
+
 typedef struct McpWork {
     BwJson         *req;        // owned single request JSON object (for tools/call)
     McpBatch       *batch;      // optional shared batch aggregator
     size_t          batch_slot;
     int             is_close;
-    char            close_sess[256];
+    int             cancelled;
+    char            sess_name[256];
+    char            req_id_key[128];
     struct McpWork *next;
 } McpWork;
 
-typedef struct {
-    BwEngine    eng;
-    McpConfig   cfg;
-    bw_mutex_t  mu;
-    bw_mutex_t  out_mu;
-    bw_cond_t   cv;
-    McpWork    *q_head;
-    McpWork    *q_tail;
-    int         in_flight;
-    int         eof;
-    int         shutdown;
-    char        abort_sessions[32][256];
-    int         abort_count;
+typedef struct McpRuntime {
+    McpConfig       cfg;
+    bw_mutex_t      mu;
+    bw_mutex_t      out_mu;
+    bw_cond_t       cv;
+    McpWork        *q_head;
+    McpWork        *q_tail;
+    int             in_flight;
+    int             eof;
+    int             shutdown;
+    McpSessionSlot *sessions[BW_MCP_MAX_SESSIONS];
+    int             session_count;
 } McpRuntime;
 
 static void mcp_write_line_sync(McpRuntime *rt, const char *data, size_t len) {
@@ -991,35 +1017,42 @@ static void mcp_write_line_sync(McpRuntime *rt, const char *data, size_t len) {
     bw_mu_unlock(&rt->out_mu);
 }
 
-static int mcp_cancel_check(void *ud, const char *session_name) {
-    McpRuntime *rt = (McpRuntime *)ud;
-    if (!rt) return 0;
-    int aborted = 0;
+static int mcp_slot_cancel_check(void *ud, const char *session_name) {
+    (void)session_name;
+    McpSessionSlot *slot = (McpSessionSlot *)ud;
+    if (!slot || !slot->rt) return 0;
+    McpRuntime *rt = slot->rt;
     bw_mu_lock(&rt->mu);
-    if (rt->shutdown || g_stop_requested) {
-        aborted = 1;
-    } else if (session_name) {
-        for (int i = 0; i < rt->abort_count; i++) {
-            if (strcmp(rt->abort_sessions[i], session_name) == 0) { aborted = 1; break; }
-        }
-    }
+    int aborted = (rt->shutdown || g_stop_requested || slot->abort_close || slot->cancel_req);
     bw_mu_unlock(&rt->mu);
     return aborted;
 }
 
-static void mcp_clear_abort(McpRuntime *rt, const char *session_name) {
-    bw_mu_lock(&rt->mu);
-    for (int i = 0; i < rt->abort_count; ) {
-        if (strcmp(rt->abort_sessions[i], session_name) == 0) {
-            for (int j = i + 1; j < rt->abort_count; j++) {
-                memcpy(rt->abort_sessions[j - 1], rt->abort_sessions[j], 256);
-            }
-            rt->abort_count--;
-        } else {
-            i++;
-        }
+// Caller MUST hold rt->mu!
+static McpSessionSlot *mcp_get_or_create_slot_locked(McpRuntime *rt, const char *sname) {
+    for (int i = 0; i < rt->session_count; i++) {
+        if (strcmp(rt->sessions[i]->name, sname) == 0) return rt->sessions[i];
     }
-    bw_mu_unlock(&rt->mu);
+    if (rt->session_count >= BW_MCP_MAX_SESSIONS) return NULL;
+    McpSessionSlot *slot = (McpSessionSlot *)calloc(1, sizeof(McpSessionSlot));
+    if (!slot) return NULL;
+    snprintf(slot->name, sizeof(slot->name), "%s", sname);
+    slot->rt = rt;
+    bw_engine_init(&slot->eng, NULL);
+    slot->eng.cancel_cb = mcp_slot_cancel_check;
+    slot->eng.cancel_ud = slot;
+    rt->sessions[rt->session_count++] = slot;
+    return slot;
+}
+
+static void serialize_id_key(const BwJson *id, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!id || (id->type != BW_J_STR && id->type != BW_J_NUM)) return;
+    BwBuf b;
+    bw_buf_init(&b, 64);
+    bw_json_serialize(id, &b);
+    if (b.data) snprintf(out, cap, "%.*s", (int)b.len, b.data);
+    bw_buf_free(&b);
 }
 
 static void mcp_batch_complete_slot(McpRuntime *rt, McpBatch *b, size_t slot, const char *data, size_t len) {
@@ -1068,12 +1101,37 @@ static int is_instant_mcp_request(const BwJson *req) {
     return (strcmp(method, "tools/call") != 0);
 }
 
+static void handle_mcp_cancel_notification(McpRuntime *rt, const BwJson *req) {
+    const BwJson *params = bw_json_get(req, "params");
+    const BwJson *rid = bw_json_get(params, "requestId");
+    char key[128];
+    serialize_id_key(rid, key, sizeof(key));
+    if (!key[0]) return;
+    bw_mu_lock(&rt->mu);
+    for (int i = 0; i < rt->session_count; i++) {
+        if (rt->sessions[i]->busy && strcmp(rt->sessions[i]->active_req_id, key) == 0) {
+            rt->sessions[i]->cancel_req = 1;
+        }
+    }
+    for (McpWork *w = rt->q_head; w; w = w->next) {
+        if (strcmp(w->req_id_key, key) == 0) w->cancelled = 1;
+    }
+    bw_cv_broadcast(&rt->cv);
+    bw_mu_unlock(&rt->mu);
+}
+
 static void submit_single_mcp_req(McpRuntime *rt, const BwJson *req, McpBatch *batch, size_t batch_slot) {
     if (is_instant_mcp_request(req)) {
+        if (req && req->type == BW_J_OBJ && !bw_json_has(req, "id")) {
+            const char *m = bw_json_str(bw_json_get(req, "method"), "");
+            if (strcmp(m, "notifications/cancelled") == 0) {
+                handle_mcp_cancel_notification(rt, req);
+            }
+        }
         BwBuf out;
         bw_buf_init(&out, 512);
         int has_r = 0;
-        handle_mcp_request(&rt->eng, &rt->cfg, req, &out, &has_r);
+        handle_mcp_request(NULL, &rt->cfg, req, &out, &has_r);
         if (batch) mcp_batch_complete_slot(rt, batch, batch_slot, has_r ? out.data : NULL, has_r ? out.len : 0);
         else if (has_r) mcp_write_line_sync(rt, out.data, out.len);
         bw_buf_free(&out);
@@ -1086,6 +1144,15 @@ static void submit_single_mcp_req(McpRuntime *rt, const BwJson *req, McpBatch *b
     bw_json_serialize(req, &ser);
     BwJson *cloned = bw_json_parse(ser.data, ser.len);
     bw_buf_free(&ser);
+    if (!cloned) {
+        BwBuf eb;
+        bw_buf_init(&eb, 192);
+        write_rpc_error(&eb, bw_json_get(req, "id"), -32603, "Out of memory");
+        if (batch) mcp_batch_complete_slot(rt, batch, batch_slot, eb.data, eb.len);
+        else mcp_write_line_sync(rt, eb.data, eb.len);
+        bw_buf_free(&eb);
+        return;
+    }
 
     const BwJson *params = bw_json_get(req, "params");
     const char *tname = bw_json_str(bw_json_get(params, "name"), "");
@@ -1093,10 +1160,29 @@ static void submit_single_mcp_req(McpRuntime *rt, const BwJson *req, McpBatch *b
     const char *sname = bw_json_str(bw_json_get(bw_json_get(params, "arguments"), "session"), NULL);
     if (!sname || !sname[0]) sname = rt->cfg.def_session[0] ? rt->cfg.def_session : "default";
 
+    McpWork *w = (McpWork *)calloc(1, sizeof(McpWork));
+    if (!w) {
+        bw_json_free(cloned);
+        BwBuf eb;
+        bw_buf_init(&eb, 192);
+        write_rpc_error(&eb, bw_json_get(req, "id"), -32603, "Out of memory");
+        if (batch) mcp_batch_complete_slot(rt, batch, batch_slot, eb.data, eb.len);
+        else mcp_write_line_sync(rt, eb.data, eb.len);
+        bw_buf_free(&eb);
+        return;
+    }
+    w->req = cloned;
+    w->batch = batch;
+    w->batch_slot = batch_slot;
+    w->is_close = is_close;
+    snprintf(w->sess_name, sizeof(w->sess_name), "%s", sname);
+    serialize_id_key(bw_json_get(req, "id"), w->req_id_key, sizeof(w->req_id_key));
+
     bw_mu_lock(&rt->mu);
     if (rt->in_flight >= BW_MAX_IN_FLIGHT) {
         bw_mu_unlock(&rt->mu);
         bw_json_free(cloned);
+        free(w);
         BwBuf eb;
         bw_buf_init(&eb, 192);
         write_rpc_error(&eb, bw_json_get(req, "id"), -32000, "Too many concurrent requests");
@@ -1106,20 +1192,27 @@ static void submit_single_mcp_req(McpRuntime *rt, const BwJson *req, McpBatch *b
         return;
     }
 
-    if (is_close && rt->abort_count < 32) {
-        snprintf(rt->abort_sessions[rt->abort_count++], 256, "%s", sname);
+    McpSessionSlot *slot = mcp_get_or_create_slot_locked(rt, sname);
+    if (!slot) {
+        bw_mu_unlock(&rt->mu);
+        bw_json_free(cloned);
+        free(w);
+        BwBuf eb;
+        bw_buf_init(&eb, 192);
+        write_mcp_tool_err(&eb, bw_json_get(req, "id"), "Too many active sessions");
+        if (batch) mcp_batch_complete_slot(rt, batch, batch_slot, eb.data, eb.len);
+        else mcp_write_line_sync(rt, eb.data, eb.len);
+        bw_buf_free(&eb);
+        return;
+    }
+    if (is_close && slot->busy) {
+        slot->abort_close = 1;
     }
 
-    McpWork *w = (McpWork *)calloc(1, sizeof(McpWork));
-    w->req = cloned;
-    w->batch = batch;
-    w->batch_slot = batch_slot;
-    w->is_close = is_close;
-    snprintf(w->close_sess, sizeof(w->close_sess), "%s", sname);
     if (rt->q_tail) { rt->q_tail->next = w; rt->q_tail = w; }
     else { rt->q_head = rt->q_tail = w; }
     rt->in_flight++;
-    bw_cv_signal(&rt->cv);
+    bw_cv_broadcast(&rt->cv);
     bw_mu_unlock(&rt->mu);
 }
 
@@ -1149,11 +1242,21 @@ static void process_mcp_line_rt(McpRuntime *rt, const char *line, size_t len) {
             bw_buf_free(&out);
         } else {
             McpBatch *b = (McpBatch *)calloc(1, sizeof(McpBatch));
-            b->total = parsed->u.arr.len;
-            b->remaining = parsed->u.arr.len;
-            b->slots = (char **)calloc(b->total, sizeof(char *));
-            for (size_t i = 0; i < parsed->u.arr.len; i++) {
-                submit_single_mcp_req(rt, parsed->u.arr.items[i], b, i);
+            char **sl = b ? (char **)calloc(parsed->u.arr.len, sizeof(char *)) : NULL;
+            if (!b || !sl) {
+                free(sl); free(b);
+                BwBuf out;
+                bw_buf_init(&out, 128);
+                write_rpc_error(&out, NULL, -32603, "Out of memory");
+                mcp_write_line_sync(rt, out.data, out.len);
+                bw_buf_free(&out);
+            } else {
+                b->total = parsed->u.arr.len;
+                b->remaining = parsed->u.arr.len;
+                b->slots = sl;
+                for (size_t i = 0; i < parsed->u.arr.len; i++) {
+                    submit_single_mcp_req(rt, parsed->u.arr.items[i], b, i);
+                }
             }
         }
     } else {
@@ -1172,23 +1275,48 @@ static void *mcp_worker_main(void *arg)
     McpRuntime *rt = (McpRuntime *)arg;
     for (;;) {
         bw_mu_lock(&rt->mu);
-        while (!rt->q_head && !rt->eof && !rt->shutdown && !g_stop_requested) {
+        McpWork *w = NULL;
+        McpSessionSlot *slot = NULL;
+        for (;;) {
+            // Find the earliest queued item whose session slot is currently free!
+            McpWork *prev = NULL, *cur = rt->q_head;
+            while (cur) {
+                McpSessionSlot *s = mcp_get_or_create_slot_locked(rt, cur->sess_name);
+                if (s && !s->busy) {
+                    if (prev) prev->next = cur->next;
+                    else rt->q_head = cur->next;
+                    if (rt->q_tail == cur) rt->q_tail = prev;
+                    cur->next = NULL;
+                    w = cur;
+                    slot = s;
+                    slot->busy = 1;
+                    slot->cancel_req = 0;
+                    if (w->is_close) slot->abort_close = 0;
+                    snprintf(slot->active_req_id, sizeof(slot->active_req_id), "%s", w->req_id_key);
+                    break;
+                }
+                prev = cur;
+                cur = cur->next;
+            }
+            if (w) break;
+            if ((rt->eof && !rt->q_head) || rt->shutdown || g_stop_requested) {
+                bw_mu_unlock(&rt->mu);
+                goto done;
+            }
             bw_cv_wait(&rt->cv, &rt->mu);
         }
-        if (!rt->q_head && (rt->eof || rt->shutdown || g_stop_requested)) {
-            bw_mu_unlock(&rt->mu);
-            break;
-        }
-        McpWork *w = rt->q_head;
-        rt->q_head = w->next;
-        if (!rt->q_head) rt->q_tail = NULL;
+        int was_cancelled = w->cancelled;
         bw_mu_unlock(&rt->mu);
 
-        if (w->is_close) mcp_clear_abort(rt, w->close_sess);
         BwBuf out;
         bw_buf_init(&out, 1024);
         int has_r = 0;
-        handle_mcp_request(&rt->eng, &rt->cfg, w->req, &out, &has_r);
+        if (was_cancelled) {
+            write_mcp_tool_err(&out, bw_json_get(w->req, "id"), "Operation cancelled");
+            has_r = 1;
+        } else {
+            handle_mcp_request(&slot->eng, &rt->cfg, w->req, &out, &has_r);
+        }
         if (w->batch) mcp_batch_complete_slot(rt, w->batch, w->batch_slot, has_r ? out.data : NULL, has_r ? out.len : 0);
         else if (has_r) mcp_write_line_sync(rt, out.data, out.len);
         bw_buf_free(&out);
@@ -1196,10 +1324,14 @@ static void *mcp_worker_main(void *arg)
         free(w);
 
         bw_mu_lock(&rt->mu);
+        slot->busy = 0;
+        slot->cancel_req = 0;
+        slot->active_req_id[0] = '\0';
         rt->in_flight--;
+        bw_cv_broadcast(&rt->cv);
         bw_mu_unlock(&rt->mu);
     }
-    bw_engine_close_all(&rt->eng);
+done:
 #ifdef _WIN32
     return 0;
 #else
@@ -1243,7 +1375,7 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
 
     const char *out_env = getenv("BLOODWRIGHT_MCP_OUTPUT_DIR");
     if (out_env && out_env[0]) {
-        uint8_t rb[1024];
+        uint8_t rb[4096];
         int32_t rn = bw_resolve_path((const uint8_t *)out_env, strlen(out_env), rb, sizeof(rb) - 1);
         if (rn > 0) { memcpy(rt->cfg.output_dir, rb, (size_t)rn); rt->cfg.output_dir[rn] = '\0'; }
     } else {
@@ -1254,24 +1386,26 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
 #endif
     }
 
-    bw_engine_init(&rt->eng, NULL);
-    rt->eng.cancel_cb = mcp_cancel_check;
-    rt->eng.cancel_ud = rt;
-
 #ifdef _WIN32
-    HANDLE worker = CreateThread(NULL, 0, mcp_worker_main, rt, 0, NULL);
+    HANDLE workers[BW_MCP_WORKERS] = {0};
+    for (int i = 0; i < BW_MCP_WORKERS; i++) {
+        workers[i] = CreateThread(NULL, 0, mcp_worker_main, rt, 0, NULL);
+    }
 #else
-    pthread_t worker;
-    pthread_create(&worker, NULL, mcp_worker_main, rt);
+    pthread_t workers[BW_MCP_WORKERS];
+    int workers_started = 0;
+    for (int i = 0; i < BW_MCP_WORKERS; i++) {
+        if (pthread_create(&workers[i], NULL, mcp_worker_main, rt) == 0) workers_started++;
+    }
 #endif
 
     char *line_buf = (char *)malloc(BW_MAX_LINE_BYTES + 1);
     if (!line_buf) {
-        bw_mu_lock(&rt->mu); rt->shutdown = 1; bw_cv_signal(&rt->cv); bw_mu_unlock(&rt->mu);
+        bw_mu_lock(&rt->mu); rt->shutdown = 1; bw_cv_broadcast(&rt->cv); bw_mu_unlock(&rt->mu);
 #ifdef _WIN32
-        if (worker) { WaitForSingleObject(worker, INFINITE); CloseHandle(worker); }
+        for (int i = 0; i < BW_MCP_WORKERS; i++) if (workers[i]) { WaitForSingleObject(workers[i], INFINITE); CloseHandle(workers[i]); }
 #else
-        pthread_join(worker, NULL);
+        for (int i = 0; i < workers_started; i++) pthread_join(workers[i], NULL);
 #endif
         bw_mu_destroy(&rt->mu); bw_mu_destroy(&rt->out_mu); bw_cv_destroy(&rt->cv);
         free(rt);
@@ -1333,16 +1467,26 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
 
     free(line_buf);
     bw_mu_lock(&rt->mu);
+    // On normal stdin EOF, drain all queued/in-flight requests cleanly (do NOT abort them!).
+    // Only set shutdown=1 on explicit SIGINT/SIGTERM.
     rt->eof = 1;
-    rt->shutdown = 1;
-    bw_cv_signal(&rt->cv);
+    if (g_stop_requested) rt->shutdown = 1;
+    bw_cv_broadcast(&rt->cv);
     bw_mu_unlock(&rt->mu);
 
 #ifdef _WIN32
-    if (worker) { WaitForSingleObject(worker, INFINITE); CloseHandle(worker); }
+    for (int i = 0; i < BW_MCP_WORKERS; i++) {
+        if (workers[i]) { WaitForSingleObject(workers[i], INFINITE); CloseHandle(workers[i]); }
+    }
 #else
-    pthread_join(worker, NULL);
+    for (int i = 0; i < workers_started; i++) {
+        pthread_join(workers[i], NULL);
+    }
 #endif
+    for (int i = 0; i < rt->session_count; i++) {
+        bw_engine_close_all(&rt->sessions[i]->eng);
+        free(rt->sessions[i]);
+    }
     bw_mu_destroy(&rt->mu);
     bw_mu_destroy(&rt->out_mu);
     bw_cv_destroy(&rt->cv);
@@ -1384,10 +1528,10 @@ static int restrict_windows_acl_native(const char *path, int is_dir) {
     free(tu);
     if (rc != ERROR_SUCCESS) return 0;
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    int wlen = MultiByteToWideChar(CP_ACP, 0, path, -1, NULL, 0);
     wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
     if (!wpath) { LocalFree(new_dacl); return 0; }
-    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
+    MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, wlen);
 
     rc = SetNamedSecurityInfoW(wpath, SE_FILE_OBJECT,
                                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
@@ -1476,32 +1620,40 @@ static int daemon_cancel_check(void *ud, const char *session_name) {
     if (!ctx) return 0;
     if (g_stop_requested) return 1;
     if (ctx->deadline_ms > 0.0 && bw_now_ms() >= ctx->deadline_ms) return 1;
-    // Non-blocking peek to detect client disconnect
+    // Non-blocking peek to detect client disconnect (including RST / WSAECONNRESET!)
     if (ctx->sock != BW_BAD_SOCK) {
+#ifdef _WIN32
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(ctx->sock, &rfds);
         struct timeval tv = {0, 0};
-#ifdef _WIN32
         int sel = select(0, &rfds, NULL, NULL, &tv);
-#else
-        int sel = select(ctx->sock + 1, &rfds, NULL, NULL, &tv);
-#endif
         if (sel > 0) {
             char b = 0;
-#ifdef _WIN32
             int r = recv(ctx->sock, &b, 1, MSG_PEEK);
-#else
-            ssize_t r = recv(ctx->sock, &b, 1, MSG_PEEK);
-#endif
             if (r == 0) return 1;
+            if (r < 0 && WSAGetLastError() != WSAEWOULDBLOCK) return 1;
         }
+#else
+        struct pollfd pfd;
+        pfd.fd = ctx->sock;
+        pfd.events = POLLIN | POLLHUP | POLLERR;
+        pfd.revents = 0;
+        int sel = poll(&pfd, 1, 0);
+        if (sel > 0) {
+            if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return 1;
+            char b = 0;
+            ssize_t r = recv(ctx->sock, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (r == 0) return 1;
+            if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return 1;
+        }
+#endif
     }
     return 0;
 }
 
 static int acquire_daemon_claim(const char *dir, const char *pid_file, int my_pid) {
-    char lock_dir[1080], owner[64], cand[1120], cand_own[1180];
+    char lock_dir[4300], owner[64], cand[4350], cand_own[4450];
     char rnd[17];
     bw_random_hex(rnd, 8);
     snprintf(owner, sizeof(owner), "%d-%s", my_pid, rnd);
@@ -1523,34 +1675,40 @@ static int acquire_daemon_claim(const char *dir, const char *pid_file, int my_pi
     int claimed = 0;
     while (bw_now_ms() < deadline) {
         if (rename(cand, lock_dir) == 0) { claimed = 1; break; }
-        // Recover stale lock if owner PID is dead
+        // Recover stale lock WITHOUT TOCTOU: only rmdir dead owner subdirs, then atomic rmdir(lock_dir)
 #ifdef _WIN32
-        char pat[1100];
+        char pat[4350];
         snprintf(pat, sizeof(pat), "%s\\*", lock_dir);
         WIN32_FIND_DATAA fd;
         HANDLE h = FindFirstFileA(pat, &fd);
         if (h != INVALID_HANDLE_VALUE) {
-            int stale = 1;
+            int any_live = 0;
             do {
                 if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
                 int opid = atoi(fd.cFileName);
-                if (opid > 0 && daemon_pid_alive(opid)) { stale = 0; break; }
+                if (opid > 0 && daemon_pid_alive(opid)) { any_live = 1; break; }
+                char dead_own[4450];
+                snprintf(dead_own, sizeof(dead_own), "%s\\%s", lock_dir, fd.cFileName);
+                _rmdir(dead_own);
             } while (FindNextFileA(h, &fd));
             FindClose(h);
-            if (stale) bw_rmdir_rf(lock_dir);
+            if (!any_live) _rmdir(lock_dir);
         }
 #else
         DIR *d = opendir(lock_dir);
         if (d) {
-            int stale = 1;
+            int any_live = 0;
             struct dirent *e;
             while ((e = readdir(d)) != NULL) {
                 if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
                 int opid = atoi(e->d_name);
-                if (opid > 0 && daemon_pid_alive(opid)) { stale = 0; break; }
+                if (opid > 0 && daemon_pid_alive(opid)) { any_live = 1; break; }
+                char dead_own[4450];
+                snprintf(dead_own, sizeof(dead_own), "%s/%s", lock_dir, e->d_name);
+                rmdir(dead_own);
             }
             closedir(d);
-            if (stale) bw_rmdir_rf(lock_dir);
+            if (!any_live) rmdir(lock_dir);
         }
 #endif
         bw_sleep_ms(15);
@@ -1584,7 +1742,17 @@ static int acquire_daemon_claim(const char *dir, const char *pid_file, int my_pi
         } else ok = 0;
 #endif
     }
-    bw_rmdir_rf(lock_dir);
+    // Release ONLY our own lock atomically
+    char my_own[4450];
+#ifdef _WIN32
+    snprintf(my_own, sizeof(my_own), "%s\\%s", lock_dir, owner);
+    _rmdir(my_own);
+    _rmdir(lock_dir);
+#else
+    snprintf(my_own, sizeof(my_own), "%s/%s", lock_dir, owner);
+    rmdir(my_own);
+    rmdir(lock_dir);
+#endif
     return ok;
 }
 
@@ -1592,7 +1760,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     signal(SIGINT, on_term_signal);
     signal(SIGTERM, on_term_signal);
 
-    char dir[1024];
+    char dir[4096];
     if (daemon_dir && dir_len > 0) {
         size_t n = dir_len < sizeof(dir) - 1 ? dir_len : sizeof(dir) - 1;
         memcpy(dir, daemon_dir, n);
@@ -1604,7 +1772,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     }
     if (idle_timeout_ms < 0) idle_timeout_ms = 900000;
 
-    char profile_dir[1050], pid_file[1050], meta_file[1050], sock_path[1050];
+    char profile_dir[4200], pid_file[4200], meta_file[4200], sock_path[4200];
     int my_pid = 0;
 #ifdef _WIN32
     my_pid = (int)GetCurrentProcessId();
@@ -1664,7 +1832,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     int port = (int)ntohs(addr.sin_port);
     bw_random_hex(token, 16);
 
-    char rnd[17], pending[1080];
+    char rnd[17], pending[4300];
     bw_random_hex(rnd, 8);
     snprintf(pending, sizeof(pending), "%s\\daemon-%s.json", dir, rnd);
     FILE *mf = fopen(pending, "wb");
@@ -1677,7 +1845,17 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         DeleteFileA(pid_file);
         return 1;
     }
-    MoveFileExA(pending, meta_file, MOVEFILE_REPLACE_EXISTING);
+    BOOL moved = FALSE;
+    for (int tries = 0; tries < 10 && !moved; tries++) {
+        moved = MoveFileExA(pending, meta_file, MOVEFILE_REPLACE_EXISTING);
+        if (!moved) bw_sleep_ms(10);
+    }
+    if (!moved) {
+        DeleteFileA(pending);
+        closesocket(srv);
+        DeleteFileA(pid_file);
+        return 1;
+    }
 #else
     unlink(sock_path);
     srv = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1697,56 +1875,73 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     BwEngine eng;
     bw_engine_init(&eng, profile_dir);
 
-    DaemonClient clients[64];
+    DaemonClient clients[BW_MAX_DAEMON_CLIENTS];
     memset(clients, 0, sizeof(clients));
-    for (int i = 0; i < 64; i++) clients[i].sock = BW_BAD_SOCK;
+    for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) clients[i].sock = BW_BAD_SOCK;
 
     double last_activity = bw_now_ms();
     int stopping = 0;
 
     while (!stopping && !g_stop_requested) {
+#ifdef _WIN32
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(srv, &rfds);
-        bw_sock_t max_fd = srv;
-        for (int i = 0; i < 64; i++) {
-            if (clients[i].active) {
-                FD_SET(clients[i].sock, &rfds);
-#ifndef _WIN32
-                if (clients[i].sock > max_fd) max_fd = clients[i].sock;
-#endif
-            }
+        for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) {
+            if (clients[i].active) FD_SET(clients[i].sock, &rfds);
         }
         struct timeval tv;
         tv.tv_sec = 0;
         tv.tv_usec = 100000;
-#ifdef _WIN32
         int sel = select(0, &rfds, NULL, NULL, &tv);
+        if (sel < 0) break;
+        if (sel == 0) {
+            if (idle_timeout_ms > 0 && (bw_now_ms() - last_activity) >= (double)idle_timeout_ms) break;
+            continue;
+        }
+        int srv_ready = FD_ISSET(srv, &rfds);
 #else
-        int sel = select(max_fd + 1, &rfds, NULL, NULL, &tv);
-#endif
+        struct pollfd pfds[1 + BW_MAX_DAEMON_CLIENTS];
+        int map_slot[1 + BW_MAX_DAEMON_CLIENTS];
+        nfds_t nf = 0;
+        pfds[nf].fd = srv; pfds[nf].events = POLLIN; pfds[nf].revents = 0; map_slot[nf] = -1; nf++;
+        for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) {
+            if (clients[i].active) {
+                pfds[nf].fd = clients[i].sock;
+                pfds[nf].events = POLLIN;
+                pfds[nf].revents = 0;
+                map_slot[nf] = i;
+                nf++;
+            }
+        }
+        int sel = poll(pfds, nf, 100);
         if (sel < 0) {
-#ifndef _WIN32
             if (errno == EINTR) continue;
-#endif
             break;
         }
         if (sel == 0) {
             if (idle_timeout_ms > 0 && (bw_now_ms() - last_activity) >= (double)idle_timeout_ms) break;
             continue;
         }
+        int srv_ready = (pfds[0].revents & POLLIN) != 0;
+#endif
 
         // Accept new client (non-blocking w.r.t. other clients!)
-        if (FD_ISSET(srv, &rfds)) {
+        if (srv_ready) {
             bw_sock_t cli = accept(srv, NULL, NULL);
             if (cli != BW_BAD_SOCK) {
                 last_activity = bw_now_ms();
 #ifdef _WIN32
                 int one = 1;
                 setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+                DWORD snd_to = 5000;
+                setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, (const char *)&snd_to, sizeof(snd_to));
+#else
+                struct timeval stv = {5, 0};
+                setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 #endif
                 int slot = -1;
-                for (int i = 0; i < 64; i++) {
+                for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) {
                     if (!clients[i].active) { slot = i; break; }
                 }
                 if (slot >= 0) {
@@ -1764,8 +1959,17 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         }
 
         // Service readable clients
-        for (int i = 0; i < 64 && !stopping && !g_stop_requested; i++) {
-            if (!clients[i].active || !FD_ISSET(clients[i].sock, &rfds)) continue;
+        for (int i = 0; i < BW_MAX_DAEMON_CLIENTS && !stopping && !g_stop_requested; i++) {
+            if (!clients[i].active) continue;
+#ifdef _WIN32
+            if (!FD_ISSET(clients[i].sock, &rfds)) continue;
+#else
+            int c_ready = 0;
+            for (nfds_t k = 1; k < nf; k++) {
+                if (map_slot[k] == i && (pfds[k].revents & (POLLIN | POLLHUP | POLLERR))) { c_ready = 1; break; }
+            }
+            if (!c_ready) continue;
+#endif
             char tmp[8192];
 #ifdef _WIN32
             int r = recv(clients[i].sock, tmp, sizeof(tmp), 0);
@@ -1881,7 +2085,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         }
     }
 
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) {
         if (clients[i].active) {
             bw_buf_free(&clients[i].rbuf);
 #ifdef _WIN32

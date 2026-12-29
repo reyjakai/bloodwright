@@ -31,7 +31,7 @@ pub shareable extern service BwIpc {
     fn run_daemon(daemon_dir: [u8], idle_timeout_ms: i32) -> i32 = "bw_run_daemon"
 }
 
-const APP_VERSION: str = "0.1.0-alpha.3"
+const APP_VERSION: str = "0.2.0"
 
 @derive(std.Json)
 priv struct Version {
@@ -168,8 +168,8 @@ priv fn default_dir() -> str needs { BwIpc } {
 
 priv fn resolve_abs(p: str) -> str needs { BwIpc } {
     let pb = std.bytes.of_str(p)
-    let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
-    let n: i32 = BwIpc.resolve_path(pb.view_of(), mut buf.items.slice_mut(0u64, 1024u64))
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let n: i32 = BwIpc.resolve_path(pb.view_of(), mut buf.items.slice_mut(0u64, 4096u64))
     if n <= 0 { return p.clone() }
     std.text.from_utf8_lossy(buf.view_of()[0u64..n.to_u64()])
 }
@@ -196,11 +196,12 @@ priv fn extract_result_raw(resp: str) -> str {
 
 priv fn extract_eval_value_raw(resp: str) -> str {
     let res = extract_result_raw(resp)
+    if res == "{}" { return "undefined" }
     let key: str = "\"value\":"
-    let .Ok(at) = try std.text.find(res, key) else { return "null" }
+    let .Ok(at) = try std.text.find(res, key) else { return "undefined" }
     let start: u64 = at + key.len
     let end: u64 = if res.ends_with("}") { res.len - 1u64 } else { res.len }
-    if end <= start { return "null" }
+    if end <= start { return "undefined" }
     res[start..end].clone()
 }
 
@@ -355,14 +356,17 @@ priv fn passthrough_args(all: [str]) -> u8 needs { BwIpc } {
 }
 
 priv fn is_nonneg_int_str(s: str) -> bool {
-    if s.is_empty() { return false }
+    if s.is_empty() || s.len > 10u64 { return false }
     let b = std.bytes.of_str(s)
+    if b.len() > 1u64 && b[0u64] == 48u8 { return false }
     let i: u64 = 0u64
     while i < b.len() {
         if b[i] < 48u8 || b[i] > 57u8 { return false }
         i += 1u64
     }
-    true
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let .Some(v) = parsed else { return false }
+    v <= 2147483647u64
 }
 
 priv fn build_params(
@@ -518,9 +522,10 @@ pub fn main() -> u8
         // Fast-path native daemon server: `bloodwright --serve <dir> [idleTimeoutMs]`
         if raw_args.len() >= 1u64 && raw_args[0u64] == "--serve" {
             let sdir: str = if raw_args.len() >= 2u64 { resolve_abs(raw_args[1u64]) } else { default_dir() }
-            let idle_ms: i32 = if raw_args.len() >= 3u64 {
-                (std.num.parse_u64(raw_args[2u64]) ?? 900000u64).to_i32()
-            } else { 900000 }
+            let idle_u64: u64 = if raw_args.len() >= 3u64 {
+                std.num.parse_u64(raw_args[2u64]) ?? 900000u64
+            } else { 900000u64 }
+            let idle_ms: i32 = if idle_u64 > 2147483647u64 { 2147483647 } else { idle_u64.to_i32() }
             let sb = std.bytes.of_str(sdir)
             let rc: i32 = BwIpc.run_daemon(sb.view_of(), idle_ms)
             return if rc == 0 { 0u8 } else { 1u8 }

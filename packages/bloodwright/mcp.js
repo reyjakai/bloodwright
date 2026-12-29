@@ -3,13 +3,13 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import manifest from './package.json' with { type: 'json' };
 import { SessionManager } from './session.js';
 
-const protocolVersions = ['2024-11-05', '2025-03-26'];
+const protocolVersions = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 const maxLineBytes = 1_048_576;
 const maxBatchSize = 32;
 const maxInFlight = 16;
 const string = { type: 'string', maxLength: 65_536 };
-const url = { ...string, maxLength: 8_192 };
-const path = { ...string, maxLength: 4_096 };
+const url = { ...string, maxLength: 8_192, description: 'URL to open (http:, https:, or about:blank).' };
+const path = { ...string, maxLength: 4_096, description: 'Output file path inside BLOODWRIGHT_MCP_OUTPUT_DIR (or current working directory). Omit to return an inline PNG image.' };
 const boolean = { type: 'boolean' };
 const index = { type: 'integer', minimum: 0, description: 'Zero-based tab index.' };
 const timeout = { type: 'integer', minimum: 0, maximum: 2_147_483_647, description: 'Milliseconds; 0 disables the timeout.' };
@@ -34,32 +34,40 @@ function tool(name, method, description, properties = {}, required = []) {
 const tools = [
   tool('open', 'open', 'Open a URL in a new or existing browser session.', {
     url,
-    engine: { ...string, enum: ['auto', 'blood', 'chromium'] },
-    waitUntil: { ...string, enum: ['load', 'domcontentloaded', 'commit'] },
-    executablePath: path, cdpUrl: url, headless: boolean, lowMemory: boolean, timeout,
+    engine: { ...string, enum: ['auto', 'blood', 'chromium'], description: 'Browser engine to launch (auto, blood, or chromium).' },
+    waitUntil: { ...string, enum: ['load', 'domcontentloaded', 'commit'], description: 'Navigation lifecycle event to wait for before returning.' },
+    executablePath: { ...string, maxLength: 4_096, description: 'Explicit path to a browser executable.' },
+    cdpUrl: { ...string, maxLength: 8_192, description: 'Existing Chrome DevTools Protocol HTTP or WebSocket endpoint URL to attach to.' },
+    headless: { ...boolean, description: 'Run the browser without a visible window (default true).' },
+    lowMemory: { ...boolean, description: 'Enable low-memory browser flags (default true).' },
+    timeout,
   }, ['url']),
   tool('snapshot', 'snapshot', 'Read an ARIA snapshot. Use refs such as @e1 in later actions.', {
     diff: { ...boolean, description: 'Return only changes since the last snapshot of this tab.' },
     interactive: { ...boolean, description: 'Show only interactive elements.' },
   }),
   tool('click', 'click', 'Click an element.', { target: selector }, ['target']),
-  tool('fill', 'fill', 'Replace the value of an input.', { target: selector, value: string }, ['target', 'value']),
-  tool('type', 'type', 'Type text into an element one key at a time.', { target: selector, text: string }, ['target', 'text']),
-  tool('press', 'press', 'Press a key in a target or in the active page.', { key: string, target: selector }, ['key']),
+  tool('fill', 'fill', 'Replace the value of an input.', { target: selector, value: { ...string, description: 'Value to set on the input, textarea, or editable element.' } }, ['target', 'value']),
+  tool('type', 'type', 'Type text into an element one key at a time.', { target: selector, text: { ...string, description: 'Text to type sequentially into the target element.' } }, ['target', 'text']),
+  tool('press', 'press', 'Press a key in a target or in the active page.', { key: { ...string, description: 'Key name or chord (e.g. Enter, Tab, ArrowDown, Control+a).' }, target: selector }, ['key']),
   tool('hover', 'hover', 'Hover over an element.', { target: selector }, ['target']),
-  tool('select', 'select', 'Select an option by value.', { target: selector, value: string }, ['target', 'value']),
+  tool('select', 'select', 'Select an option by value or label.', { target: selector, value: { ...string, description: 'Option value attribute or visible label to select.' } }, ['target', 'value']),
   tool('text', 'text', 'Read visible text from an element or the page.', { target: selector }),
-  tool('eval', 'eval', 'Evaluate a JavaScript expression in the active page.', { expression: string }, ['expression']),
-  tool('screenshot', 'screenshot', 'Capture the active page as a PNG or save it to a path.', { path, fullPage: boolean }),
+  tool('eval', 'eval', 'Evaluate a JavaScript expression in the active page.', { expression: { ...string, description: 'JavaScript expression to evaluate in the active page context.' } }, ['expression']),
+  tool('screenshot', 'screenshot', 'Capture the active page as a PNG or save it to a path.', { path, fullPage: { ...boolean, description: 'Capture the full scrollable page instead of only the viewport.' } }),
   tool('tabs', 'tabs', 'List tabs in a browser session.'),
-  tool('new_tab', 'newTab', 'Open and activate a new tab.', { url }),
+  tool('new_tab', 'newTab', 'Open and activate a new tab.', { url: { ...string, maxLength: 8_192, description: 'Optional URL to open in the new tab.' } }),
   tool('switch_tab', 'switchTab', 'Activate a tab by its zero-based index.', { index }, ['index']),
   tool('close_tab', 'closeTab', 'Close a tab by index, or close the active tab.', { index }),
   tool('back', 'back', 'Navigate back in the active tab.'),
   tool('forward', 'forward', 'Navigate forward in the active tab.'),
   tool('reload', 'reload', 'Reload the active tab.'),
   tool('wait', 'wait', 'Wait for a duration in milliseconds or until an element is visible.', {
-    target: { anyOf: [selector, { type: 'integer', minimum: 0, maximum: 2_147_483_647 }] }, timeout,
+    target: {
+      description: 'Snapshot ref/Playwright selector to wait for, or duration in milliseconds.',
+      anyOf: [selector, { type: 'integer', minimum: 0, maximum: 2_147_483_647, description: 'Duration to wait in milliseconds.' }],
+    },
+    timeout,
   }, ['target']),
   tool('close', 'close', 'Close a browser session and all of its tabs.'),
 ];
@@ -153,7 +161,7 @@ async function callTool(manager, defaults, policy, params) {
     const entry = toolsByName.get(params?.name);
     if (!entry) throw new Error('Unknown tool: ' + (typeof params?.name === 'string' ? params.name : '(missing name)'));
     const { method, definition } = entry;
-    const args = params.arguments === undefined ? {} : params.arguments;
+    const args = (params.arguments === undefined || params.arguments === null) ? {} : params.arguments;
     validateArguments(args, definition.inputSchema);
     if (args.url !== undefined) validateUrl(args.url, 'url', policy.allowUnsafeUrls);
     if (args.cdpUrl !== undefined) validateUrl(args.cdpUrl, 'cdpUrl', policy.allowUnsafeUrls);
@@ -193,7 +201,9 @@ function dispatch(request, manager, defaults, policy) {
   switch (method) {
     case 'initialize':
       result = {
-        protocolVersion: protocolVersions.includes(params?.protocolVersion) ? params.protocolVersion : protocolVersions[0],
+        protocolVersion: protocolVersions.includes(params?.protocolVersion)
+          ? params.protocolVersion
+          : protocolVersions[protocolVersions.length - 1],
         capabilities: { tools: {} },
         serverInfo: { name: 'bloodwright', version: manifest.version },
       };

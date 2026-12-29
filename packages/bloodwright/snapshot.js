@@ -6,7 +6,7 @@ const interactiveRoles = new Set([
 const identifiableRoles = new Set(['heading', 'img', 'cell']);
 const structuralRoles = new Set(['none', 'presentation', 'InlineTextBox']);
 
-export function formatAriaTree(nodes, { interactive = false } = {}) {
+export function formatAriaTree(nodes, { interactive = false, baseDepth = 0, refStart = 1 } = {}) {
   const byId = new Map(nodes.map(node => [node.nodeId, node]));
   const children = new Map(nodes.map(node => [node.nodeId, new Set(node.childIds)]));
   const childIds = new Set();
@@ -39,7 +39,7 @@ export function formatAriaTree(nodes, { interactive = false } = {}) {
   };
   const rawTextOf = nodes => nodes.map(node => node.name?.value ?? '').join('');
   const roots = nodes.filter(node => !childIds.has(node.nodeId));
-  const pending = [...roots].reverse().map(node => [node, 0]);
+  const pending = [...roots].reverse().map(node => [node, interactive ? 0 : baseDepth]);
   while (pending.length) {
     const [node, depth] = pending.pop();
     if (visited.has(node.nodeId)) continue;
@@ -91,7 +91,7 @@ export function formatAriaTree(nodes, { interactive = false } = {}) {
     if (emit) {
       let line = '  '.repeat(depth) + '- ' + role + (name ? ' ' + JSON.stringify(name) : '');
       if (canReference) {
-        const ref = 'e' + (refs.size + 1);
+        const ref = 'e' + (refStart + refs.size);
         refs.set(ref, { ref, backendDOMNodeId: node.backendDOMNodeId, role, name });
         line += ' [ref=' + ref + ']';
       }

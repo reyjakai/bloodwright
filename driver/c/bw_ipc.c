@@ -98,21 +98,25 @@ int32_t bw_default_daemon_dir(uint8_t *out_buf, size_t out_cap) {
 
 int32_t bw_resolve_path(const uint8_t *in_path, size_t in_len, uint8_t *out_buf, size_t out_cap) {
     if (!in_path || in_len == 0 || !out_buf || out_cap == 0) return 0;
-    char src[1024], dst[1024];
+    char src[4096], dst[4096];
     size_t sl = in_len < sizeof(src) - 1 ? in_len : sizeof(src) - 1;
     memcpy(src, in_path, sl);
     src[sl] = '\0';
+    dst[0] = '\0';
 #ifdef _WIN32
     DWORD n = GetFullPathNameA(src, (DWORD)sizeof(dst), dst, NULL);
-    if (n == 0 || n >= sizeof(dst)) strncpy(dst, src, sizeof(dst) - 1);
+    if (n == 0 || n >= sizeof(dst)) {
+        strncpy(dst, src, sizeof(dst) - 1);
+        dst[sizeof(dst) - 1] = '\0';
+    }
 #else
     if (src[0] == '/') {
         strncpy(dst, src, sizeof(dst) - 1);
         dst[sizeof(dst) - 1] = '\0';
     } else {
-        char cwd[512];
+        char cwd[2048];
         if (getcwd(cwd, sizeof(cwd))) snprintf(dst, sizeof(dst), "%s/%s", cwd, src);
-        else strncpy(dst, src, sizeof(dst) - 1);
+        else { strncpy(dst, src, sizeof(dst) - 1); dst[sizeof(dst) - 1] = '\0'; }
     }
 #endif
     size_t dl = strlen(dst);
@@ -173,14 +177,19 @@ static int find_js_script(const char *script_name, char *out, size_t out_cap) {
 
 #ifdef _WIN32
 static int read_windows_daemon_meta(const char *dir, int *out_port, char *out_token, size_t tok_cap) {
-    char path[1024];
+    char path[4096];
     snprintf(path, sizeof(path), "%s\\daemon.json", dir);
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
+    // Open with FILE_SHARE_DELETE so atomic MoveFileExA replacement by a starting daemon never hits sharing violation!
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
     char buf[512];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
+    DWORD got = 0;
+    BOOL rok = ReadFile(h, buf, (DWORD)(sizeof(buf) - 1), &got, NULL);
+    CloseHandle(h);
+    if (!rok || got == 0) return 0;
+    buf[got] = '\0';
     const char *pp = strstr(buf, "\"port\"");
     const char *tp = strstr(buf, "\"token\"");
     if (!pp || !tp) return 0;
@@ -384,7 +393,7 @@ static int64_t try_single_rpc(const char *dir, const char *req_id, const char *m
         if (rlen + 8192 > rcap) {
             rcap *= 2;
             char *nb = (char *)realloc(rbuf, rcap);
-            if (!nb) { free(rbuf); break; }
+            if (!nb) { break; }
             rbuf = nb;
         }
 #ifdef _WIN32
