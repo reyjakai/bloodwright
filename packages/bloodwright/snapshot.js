@@ -48,17 +48,29 @@ export function formatAriaTree(nodes, { interactive = false } = {}) {
     const role = node.role?.value ?? 'none';
     const name = node.name?.value ?? '';
     let focusable = false;
-    let stateFlags = '';
+    let stFocused, stChecked, stDisabled, stExpanded, stSelected, stPressed;
     if (node.properties?.length) {
       for (const prop of node.properties) {
         const pn = prop.name;
         const pv = prop.value?.value;
         if (pn === 'focusable' && pv === true) focusable = true;
-        else if (pn === 'focused' || pn === 'checked' || pn === 'disabled' || pn === 'expanded' || pn === 'selected' || pn === 'pressed') {
-          if (pv === true || pv === 'true') stateFlags += ' [' + pn + ']';
-          else if (pv === 'mixed') stateFlags += ' [' + pn + '=mixed]';
-        }
+        else if (pn === 'focused') stFocused = pv;
+        else if (pn === 'checked') stChecked = pv;
+        else if (pn === 'disabled') stDisabled = pv;
+        else if (pn === 'expanded') stExpanded = pv;
+        else if (pn === 'selected') stSelected = pv;
+        else if (pn === 'pressed') stPressed = pv;
       }
+    }
+    const statePairs = [
+      ['focused', stFocused], ['checked', stChecked], ['disabled', stDisabled],
+      ['expanded', stExpanded], ['selected', stSelected], ['pressed', stPressed],
+    ];
+    let stateFlags = '';
+    for (let i = 0; i < statePairs.length; i++) {
+      const [key, value] = statePairs[i];
+      if (value === true || value === 'true') stateFlags += ' [' + key + ']';
+      else if (value === 'mixed') stateFlags += ' [' + key + '=mixed]';
     }
     const actionable = interactiveRoles.has(role) || focusable;
     const identifiable = actionable || identifiableRoles.has(role);

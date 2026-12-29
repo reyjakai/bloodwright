@@ -145,13 +145,8 @@ export class DirectPage extends EventEmitter {
   bringToFront() { return this.send('Page.bringToFront'); }
 
   async evaluate(expression) {
-    // Fast single-round-trip path via returnByValue: true; falls back only for circular/BigInt objects.
-    try {
-      const response = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-      return evaluated(response);
-    } catch (error) {
-      if (!/circular|Object reference chain|BigInt|couldn't be returned by value/i.test(error?.message ?? '')) throw error;
-    }
+    // Evaluate expression STRICTLY ONCE: primitives return directly in 1 RTT without objectId;
+    // objects serialize via ancestor-tracking JSON serializer to handle circular refs & BigInt safely.
     const response = await this.send('Runtime.evaluate', { expression, awaitPromise: true });
     const value = evaluated(response);
     const objectId = response.result.objectId;
@@ -336,72 +331,178 @@ export class DirectPage extends EventEmitter {
 }
 
 // Playwright-compatible in-page selector resolver for DirectSelector (supports CSS,
-// text=, role=role[name="..."], :has-text(...), xpath=, css=, and >> chaining).
+// text=, role=role[name="..."], :has-text(...), xpath=, bare // and .., css=, nth=, visible=, and >> chaining).
 const pwQueryHelper = `function __bwQuery(root, raw) {
-  const parts = raw.split(/\\s*>>\\s*/);
+  const norm = s => String(s ?? '').replace(/\\s+/g, ' ').trim();
+  const splitChain = s => {
+    const out = []; let cur = '', q = '', esc = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (esc) { cur += ch; esc = false; continue; }
+      if (ch === '\\\\') { cur += ch; esc = true; continue; }
+      if (q) { cur += ch; if (ch === q) q = ''; continue; }
+      if (ch === '"' || ch === "'") { cur += ch; q = ch; continue; }
+      if (ch === '>' && s[i + 1] === '>') { out.push(cur.trim()); cur = ''; i++; continue; }
+      cur += ch;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  };
+  const accName = el => {
+    const lb = el.getAttribute('aria-labelledby');
+    if (lb) {
+      const t = lb.trim().split(/\\s+/).map(id => document.getElementById(id)?.textContent || '').join(' ');
+      if (norm(t)) return norm(t);
+    }
+    const al = el.getAttribute('aria-label');
+    if (al !== null && norm(al)) return norm(al);
+    if (el.id) {
+      const lf = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (lf && norm(lf.textContent)) return norm(lf.textContent);
+    }
+    const cl = el.closest('label');
+    if (cl && norm(cl.textContent)) return norm(cl.textContent);
+    if (el.tagName === 'IMG' || el.tagName === 'AREA') {
+      const alt = el.getAttribute('alt');
+      if (alt !== null) return norm(alt);
+    }
+    if (el.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(el.type)) {
+      if (el.value) return norm(el.value);
+    }
+    const tc = norm(el.innerText ?? el.textContent ?? '');
+    if (tc) return tc;
+    return norm(el.getAttribute('title') || el.getAttribute('placeholder') || el.value || '');
+  };
+  const elemText = el => {
+    if (el.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(el.type)) return norm(el.value || '');
+    return norm(el.innerText ?? el.textContent ?? '');
+  };
+  const roleMap = {
+    button: 'button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"]',
+    link: 'a[href], area[href], [role="link"]',
+    textbox: 'input:not([type]), input[type="text"], input[type="email"], input[type="url"], input[type="tel"], input[type="password"], textarea, [role="textbox"]',
+    searchbox: 'input[type="search"], [role="searchbox"]',
+    checkbox: 'input[type="checkbox"], [role="checkbox"]',
+    radio: 'input[type="radio"], [role="radio"]',
+    combobox: 'select:not([multiple]), [role="combobox"]',
+    listbox: 'select[multiple], [role="listbox"]',
+    option: 'option, [role="option"]',
+    menuitem: '[role="menuitem"]',
+    tab: '[role="tab"]',
+    switch: '[role="switch"]',
+    slider: 'input[type="range"], [role="slider"]',
+    spinbutton: 'input[type="number"], [role="spinbutton"]',
+    heading: 'h1, h2, h3, h4, h5, h6, [role="heading"]',
+    img: 'img, svg[role="img"], [role="img"]',
+    list: 'ul, ol, [role="list"]',
+    listitem: 'li, [role="listitem"]',
+    table: 'table, [role="table"]',
+    row: 'tr, [role="row"]',
+    cell: 'td, [role="cell"]',
+    columnheader: 'th, [role="columnheader"]',
+    navigation: 'nav, [role="navigation"]',
+    main: 'main, [role="main"]',
+    form: 'form, [role="form"]',
+    region: 'section[aria-label], section[aria-labelledby], [role="region"]',
+    dialog: 'dialog, [role="dialog"]',
+    alert: '[role="alert"]',
+    status: 'output, [role="status"]',
+    article: 'article, [role="article"]',
+    banner: 'header, [role="banner"]',
+    complementary: 'aside, [role="complementary"]',
+    contentinfo: 'footer, [role="contentinfo"]',
+    paragraph: 'p, [role="paragraph"]',
+    separator: 'hr, [role="separator"]',
+  };
+  const matchCssHasText = (sc, expr) => {
+    const idx = expr.indexOf(':has-text(');
+    if (idx === -1) return [...sc.querySelectorAll(expr)];
+    let depth = 0, q = '', end = -1;
+    for (let i = idx + 10; i < expr.length; i++) {
+      const c = expr[i];
+      if (q) { if (c === q && expr[i - 1] !== '\\\\') q = ''; continue; }
+      if (c === '"' || c === "'") { q = c; continue; }
+      if (c === '(') depth++;
+      else if (c === ')') { if (depth === 0) { end = i; break; } depth--; }
+    }
+    if (end === -1) return [];
+    const base = expr.slice(0, idx).trim() || '*';
+    let needle = expr.slice(idx + 10, end).trim();
+    if ((needle.startsWith('"') && needle.endsWith('"')) || (needle.startsWith("'") && needle.endsWith("'"))) {
+      needle = needle.slice(1, -1);
+    }
+    const nl = norm(needle).toLowerCase();
+    const rest = expr.slice(end + 1).trim();
+    const matched = [...sc.querySelectorAll(base)].filter(el => elemText(el).toLowerCase().includes(nl));
+    if (!rest) return matched;
+    const out = [];
+    for (const el of matched) {
+      for (const sub of matchCssHasText(el, rest)) out.push(sub);
+    }
+    return out;
+  };
+  const parts = splitChain(raw);
   let scopes = [root];
-  for (let step of parts) {
-    step = step.trim();
+  for (const step of parts) {
+    if (step.startsWith('nth=')) {
+      const n = Number(step.slice(4));
+      const picked = Number.isInteger(n) ? scopes[n < 0 ? scopes.length + n : n] : undefined;
+      scopes = picked ? [picked] : [];
+      continue;
+    }
+    if (step === 'visible=true' || step === 'visible=false') {
+      const want = step === 'visible=true';
+      scopes = scopes.filter(el => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        const vis = Boolean(r.width && r.height && getComputedStyle(el).visibility === 'visible');
+        return vis === want;
+      });
+      continue;
+    }
     const next = [];
     const seen = new Set();
     const push = el => { if (el && !seen.has(el)) { seen.add(el); next.push(el); } };
     for (const sc of scopes) {
-      if (step.startsWith('xpath=')) {
-        const xp = step.slice(6);
+      if (step.startsWith('xpath=') || step.startsWith('//') || step.startsWith('..')) {
+        const xp = step.startsWith('xpath=') ? step.slice(6) : step;
         const it = document.evaluate(xp, sc, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
         for (let i = 0; i < it.snapshotLength; i++) push(it.snapshotItem(i));
       } else if (step.startsWith('text=')) {
         let q = step.slice(5).trim();
         const exact = (q.startsWith('"') && q.endsWith('"')) || (q.startsWith("'") && q.endsWith("'"));
         if (exact) q = q.slice(1, -1);
-        const ql = q.toLowerCase();
-        const all = sc.querySelectorAll('*');
-        for (const el of all) {
+        const qn = norm(q), ql = qn.toLowerCase();
+        for (const el of sc.querySelectorAll('*')) {
           if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
-          const t = (el.innerText ?? el.textContent ?? '').trim();
-          const hit = exact ? t === q : t.toLowerCase().includes(ql);
+          const t = elemText(el);
+          const hit = exact ? t === qn : t.toLowerCase().includes(ql);
           if (hit) {
             let childHit = false;
             for (const c of el.children) {
-              const ct = (c.innerText ?? c.textContent ?? '').trim();
-              if (exact ? ct === q : ct.toLowerCase().includes(ql)) { childHit = true; break; }
+              const ct = elemText(c);
+              if (exact ? ct === qn : ct.toLowerCase().includes(ql)) { childHit = true; break; }
             }
             if (!childHit) push(el);
           }
         }
       } else if (step.startsWith('role=')) {
-        const m = /^role=([a-z]+)(?:\\[name=(?:"([^"]*)"|'([^']*)')\\])?/i.exec(step);
+        const m = /^role=([a-z]+)(?:\\[(.*)\\])?$/i.exec(step);
         if (m) {
           const wantRole = m[1].toLowerCase();
-          const wantName = m[2] ?? m[3];
-          const roleMap = {
-            button: 'button, [role="button"], input[type="button"], input[type="submit"]',
-            link: 'a[href], [role="link"]',
-            textbox: 'input:not([type]), input[type="text"], input[type="search"], input[type="email"], input[type="url"], input[type="tel"], input[type="password"], textarea, [role="textbox"]',
-            checkbox: 'input[type="checkbox"], [role="checkbox"]',
-            combobox: 'select, [role="combobox"]',
-            heading: 'h1, h2, h3, h4, h5, h6, [role="heading"]',
-            tab: '[role="tab"]',
-          };
+          const attrs = m[2] || '';
+          const nm = /name=(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+          const wantName = nm ? norm(nm[1] ?? nm[2]) : undefined;
+          const exactName = /\\bexact=true\\b/i.test(attrs) || (nm && /name="[^"]*"i/.test(attrs) ? false : false);
           const cand = sc.querySelectorAll(roleMap[wantRole] || ('[role="' + wantRole + '"]'));
           for (const el of cand) {
             if (wantName === undefined) { push(el); continue; }
-            const lbl = el.getAttribute('aria-label')
-              || (el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]')?.textContent)
-              || el.closest('label')?.textContent
-              || el.textContent || el.value || '';
-            if (lbl.trim().includes(wantName)) push(el);
+            const lbl = accName(el);
+            if (exactName ? lbl === wantName : lbl.toLowerCase().includes(wantName.toLowerCase())) push(el);
           }
         }
       } else if (step.includes(':has-text(')) {
-        const hm = /^(.*?):has-text\\((?:"([^"]*)"|'([^']*)')\\)$/.exec(step);
-        if (hm) {
-          const base = hm[1].trim() || '*';
-          const needle = (hm[2] ?? hm[3] ?? '').toLowerCase();
-          for (const el of sc.querySelectorAll(base)) {
-            if ((el.innerText ?? el.textContent ?? '').toLowerCase().includes(needle)) push(el);
-          }
-        }
+        for (const el of matchCssHasText(sc, step)) push(el);
       } else {
         const css = step.startsWith('css=') ? step.slice(4) : step;
         for (const el of sc.querySelectorAll(css)) push(el);
@@ -418,7 +519,7 @@ class DirectSelector {
   constructor(page, selector) {
     this.page = page;
     this.selector = selector;
-    this.isPlainCss = !/(?:^|>>\s*)(?:text=|role=|xpath=|css=)|:has-text\(|>>/.test(selector);
+    this.isPlainCss = !/(?:^|>>\s*)(?:text=|role=|xpath=|css=|nth=|visible=|\/\/|\.\.)|:has-text\(|>>/.test(selector);
   }
 
   async #evalCheck(state, bodySrc, timeout) {

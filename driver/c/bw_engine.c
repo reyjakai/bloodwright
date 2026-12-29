@@ -44,7 +44,9 @@ static int is_plain_css(const char *sel) {
     if (!sel) return 1;
     if (strstr(sel, ">>") || strstr(sel, ":has-text(")) return 0;
     if (strncmp(sel, "text=", 5) == 0 || strncmp(sel, "role=", 5) == 0 ||
-        strncmp(sel, "xpath=", 6) == 0 || strncmp(sel, "css=", 4) == 0) return 0;
+        strncmp(sel, "xpath=", 6) == 0 || strncmp(sel, "css=", 4) == 0 ||
+        strncmp(sel, "nth=", 4) == 0 || strncmp(sel, "visible=", 8) == 0 ||
+        strncmp(sel, "//", 2) == 0 || strncmp(sel, "..", 2) == 0) return 0;
     return 1;
 }
 
@@ -154,14 +156,22 @@ static void on_cdp_event(void *ud, const char *session_id,
     BwSession *s = (BwSession *)ud;
     if (!s || !method) return;
 
-    if (strcmp(method, "Target.targetCreated") == 0) {
+    if (strcmp(method, "Target.targetCreated") == 0 || strcmp(method, "Target.targetInfoChanged") == 0) {
         const BwJson *ti = bw_json_get(params, "targetInfo");
         const char *type = bw_json_str(bw_json_get(ti, "type"), "");
         const char *tid = bw_json_str(bw_json_get(ti, "targetId"), "");
         const char *bcid = bw_json_str(bw_json_get(ti, "browserContextId"), "");
+        const char *turl = bw_json_str(bw_json_get(ti, "url"), "");
+        const char *ttitle = bw_json_str(bw_json_get(ti, "title"), "");
         if (strcmp(type, "page") == 0 && tid[0]) {
             if (!s->has_browser_ctx || strcmp(bcid, s->browser_ctx_id) == 0) {
-                session_add_tab(s, tid);
+                BwTab *tab = (strcmp(method, "Target.targetCreated") == 0)
+                    ? session_add_tab(s, tid)
+                    : session_find_tab_by_target(s, tid);
+                if (tab) {
+                    if (turl[0]) snprintf(tab->url, sizeof(tab->url), "%s", turl);
+                    if (ttitle[0]) snprintf(tab->title, sizeof(tab->title), "%s", ttitle);
+                }
             }
         }
         return;
@@ -525,7 +535,11 @@ static int queue_key_chord(BwSession *s, BwTab *t, const char *chord,
             *plus = '\0';
             if (strcmp(p, "Alt") == 0) mask |= 1;
             else if (strcmp(p, "Control") == 0) mask |= 2;
-            else if (strcmp(p, "ControlOrMeta") == 0) mask |= 2; // Linux/Windows = Control
+#ifdef __APPLE__
+            else if (strcmp(p, "ControlOrMeta") == 0) mask |= 4;
+#else
+            else if (strcmp(p, "ControlOrMeta") == 0) mask |= 2;
+#endif
             else if (strcmp(p, "Meta") == 0) mask |= 4;
             else if (strcmp(p, "Shift") == 0) mask |= 8;
             else {
@@ -684,70 +698,171 @@ static int tab_type_text_pipelined(BwSession *s, BwTab *t, const char *text, int
 
 static const char *PW_QUERY_JS =
 "function __bwQuery(root, raw) {"
-"  const parts = raw.split(/\\s*>>\\s*/);"
+"  const norm = s => String(s ?? '').replace(/\\s+/g, ' ').trim();"
+"  const splitChain = s => {"
+"    const out = []; let cur = '', q = '', esc = false;"
+"    for (let i = 0; i < s.length; i++) {"
+"      const ch = s[i];"
+"      if (esc) { cur += ch; esc = false; continue; }"
+"      if (ch === '\\\\') { cur += ch; esc = true; continue; }"
+"      if (q) { cur += ch; if (ch === q) q = ''; continue; }"
+"      if (ch === '\"' || ch === \"'\") { cur += ch; q = ch; continue; }"
+"      if (ch === '>' && s[i + 1] === '>') { out.push(cur.trim()); cur = ''; i++; continue; }"
+"      cur += ch;"
+"    }"
+"    if (cur.trim()) out.push(cur.trim());"
+"    return out;"
+"  };"
+"  const accName = el => {"
+"    const lb = el.getAttribute('aria-labelledby');"
+"    if (lb) {"
+"      const t = lb.trim().split(/\\s+/).map(id => document.getElementById(id)?.textContent || '').join(' ');"
+"      if (norm(t)) return norm(t);"
+"    }"
+"    const al = el.getAttribute('aria-label');"
+"    if (al !== null && norm(al)) return norm(al);"
+"    if (el.id) {"
+"      const lf = document.querySelector('label[for=\"' + CSS.escape(el.id) + '\"]');"
+"      if (lf && norm(lf.textContent)) return norm(lf.textContent);"
+"    }"
+"    const cl = el.closest('label');"
+"    if (cl && norm(cl.textContent)) return norm(cl.textContent);"
+"    if (el.tagName === 'IMG' || el.tagName === 'AREA') {"
+"      const alt = el.getAttribute('alt');"
+"      if (alt !== null) return norm(alt);"
+"    }"
+"    if (el.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(el.type)) {"
+"      if (el.value) return norm(el.value);"
+"    }"
+"    const tc = norm(el.innerText ?? el.textContent ?? '');"
+"    if (tc) return tc;"
+"    return norm(el.getAttribute('title') || el.getAttribute('placeholder') || el.value || '');"
+"  };"
+"  const elemText = el => {"
+"    if (el.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(el.type)) return norm(el.value || '');"
+"    return norm(el.innerText ?? el.textContent ?? '');"
+"  };"
+"  const roleMap = {"
+"    button: 'button, [role=\"button\"], input[type=\"button\"], input[type=\"submit\"], input[type=\"reset\"]',"
+"    link: 'a[href], area[href], [role=\"link\"]',"
+"    textbox: 'input:not([type]), input[type=\"text\"], input[type=\"email\"], input[type=\"url\"], input[type=\"tel\"], input[type=\"password\"], textarea, [role=\"textbox\"]',"
+"    searchbox: 'input[type=\"search\"], [role=\"searchbox\"]',"
+"    checkbox: 'input[type=\"checkbox\"], [role=\"checkbox\"]',"
+"    radio: 'input[type=\"radio\"], [role=\"radio\"]',"
+"    combobox: 'select:not([multiple]), [role=\"combobox\"]',"
+"    listbox: 'select[multiple], [role=\"listbox\"]',"
+"    option: 'option, [role=\"option\"]',"
+"    menuitem: '[role=\"menuitem\"]',"
+"    tab: '[role=\"tab\"]',"
+"    switch: '[role=\"switch\"]',"
+"    slider: 'input[type=\"range\"], [role=\"slider\"]',"
+"    spinbutton: 'input[type=\"number\"], [role=\"spinbutton\"]',"
+"    heading: 'h1, h2, h3, h4, h5, h6, [role=\"heading\"]',"
+"    img: 'img, svg[role=\"img\"], [role=\"img\"]',"
+"    list: 'ul, ol, [role=\"list\"]',"
+"    listitem: 'li, [role=\"listitem\"]',"
+"    table: 'table, [role=\"table\"]',"
+"    row: 'tr, [role=\"row\"]',"
+"    cell: 'td, [role=\"cell\"]',"
+"    columnheader: 'th, [role=\"columnheader\"]',"
+"    navigation: 'nav, [role=\"navigation\"]',"
+"    main: 'main, [role=\"main\"]',"
+"    form: 'form, [role=\"form\"]',"
+"    region: 'section[aria-label], section[aria-labelledby], [role=\"region\"]',"
+"    dialog: 'dialog, [role=\"dialog\"]',"
+"    alert: '[role=\"alert\"]',"
+"    status: 'output, [role=\"status\"]',"
+"    article: 'article, [role=\"article\"]',"
+"    banner: 'header, [role=\"banner\"]',"
+"    complementary: 'aside, [role=\"complementary\"]',"
+"    contentinfo: 'footer, [role=\"contentinfo\"]',"
+"    paragraph: 'p, [role=\"paragraph\"]',"
+"    separator: 'hr, [role=\"separator\"]',"
+"  };"
+"  const matchCssHasText = (sc, expr) => {"
+"    const idx = expr.indexOf(':has-text(');"
+"    if (idx === -1) return [...sc.querySelectorAll(expr)];"
+"    let depth = 0, q = '', end = -1;"
+"    for (let i = idx + 10; i < expr.length; i++) {"
+"      const c = expr[i];"
+"      if (q) { if (c === q && expr[i - 1] !== '\\\\') q = ''; continue; }"
+"      if (c === '\"' || c === \"'\") { q = c; continue; }"
+"      if (c === '(') depth++;"
+"      else if (c === ')') { if (depth === 0) { end = i; break; } depth--; }"
+"    }"
+"    if (end === -1) return [];"
+"    const base = expr.slice(0, idx).trim() || '*';"
+"    let needle = expr.slice(idx + 10, end).trim();"
+"    if ((needle.startsWith('\"') && needle.endsWith('\"')) || (needle.startsWith(\"'\") && needle.endsWith(\"'\"))) needle = needle.slice(1, -1);"
+"    const nl = norm(needle).toLowerCase();"
+"    const rest = expr.slice(end + 1).trim();"
+"    const matched = [...sc.querySelectorAll(base)].filter(el => elemText(el).toLowerCase().includes(nl));"
+"    if (!rest) return matched;"
+"    const out = [];"
+"    for (const el of matched) for (const sub of matchCssHasText(el, rest)) out.push(sub);"
+"    return out;"
+"  };"
+"  const parts = splitChain(raw);"
 "  let scopes = [root];"
-"  for (let step of parts) {"
-"    step = step.trim();"
+"  for (const step of parts) {"
+"    if (step.startsWith('nth=')) {"
+"      const n = Number(step.slice(4));"
+"      const picked = Number.isInteger(n) ? scopes[n < 0 ? scopes.length + n : n] : undefined;"
+"      scopes = picked ? [picked] : [];"
+"      continue;"
+"    }"
+"    if (step === 'visible=true' || step === 'visible=false') {"
+"      const want = step === 'visible=true';"
+"      scopes = scopes.filter(el => {"
+"        if (!el || !el.getBoundingClientRect) return false;"
+"        const r = el.getBoundingClientRect();"
+"        return Boolean(r.width && r.height && getComputedStyle(el).visibility === 'visible') === want;"
+"      });"
+"      continue;"
+"    }"
 "    const next = [];"
 "    const seen = new Set();"
 "    const push = el => { if (el && !seen.has(el)) { seen.add(el); next.push(el); } };"
 "    for (const sc of scopes) {"
-"      if (step.startsWith('xpath=')) {"
-"        const xp = step.slice(6);"
+"      if (step.startsWith('xpath=') || step.startsWith('//') || step.startsWith('..')) {"
+"        const xp = step.startsWith('xpath=') ? step.slice(6) : step;"
 "        const it = document.evaluate(xp, sc, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);"
 "        for (let i = 0; i < it.snapshotLength; i++) push(it.snapshotItem(i));"
 "      } else if (step.startsWith('text=')) {"
 "        let q = step.slice(5).trim();"
 "        const exact = (q.startsWith('\"') && q.endsWith('\"')) || (q.startsWith(\"'\") && q.endsWith(\"'\"));"
 "        if (exact) q = q.slice(1, -1);"
-"        const ql = q.toLowerCase();"
-"        const all = sc.querySelectorAll('*');"
-"        for (const el of all) {"
+"        const qn = norm(q), ql = qn.toLowerCase();"
+"        for (const el of sc.querySelectorAll('*')) {"
 "          if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;"
-"          const t = (el.innerText ?? el.textContent ?? '').trim();"
-"          const hit = exact ? t === q : t.toLowerCase().includes(ql);"
+"          const t = elemText(el);"
+"          const hit = exact ? t === qn : t.toLowerCase().includes(ql);"
 "          if (hit) {"
 "            let childHit = false;"
 "            for (const c of el.children) {"
-"              const ct = (c.innerText ?? c.textContent ?? '').trim();"
-"              if (exact ? ct === q : ct.toLowerCase().includes(ql)) { childHit = true; break; }"
+"              const ct = elemText(c);"
+"              if (exact ? ct === qn : ct.toLowerCase().includes(ql)) { childHit = true; break; }"
 "            }"
 "            if (!childHit) push(el);"
 "          }"
 "        }"
 "      } else if (step.startsWith('role=')) {"
-"        const m = /^role=([a-z]+)(?:\\[name=(?:\"([^\"]*)\"|'([^']*)')\\])?/i.exec(step);"
+"        const m = /^role=([a-z]+)(?:\\[(.*)\\])?$/i.exec(step);"
 "        if (m) {"
 "          const wantRole = m[1].toLowerCase();"
-"          const wantName = m[2] ?? m[3];"
-"          const roleMap = {"
-"            button: 'button, [role=\"button\"], input[type=\"button\"], input[type=\"submit\"]',"
-"            link: 'a[href], [role=\"link\"]',"
-"            textbox: 'input:not([type]), input[type=\"text\"], input[type=\"search\"], input[type=\"email\"], input[type=\"url\"], input[type=\"tel\"], input[type=\"password\"], textarea, [role=\"textbox\"]',"
-"            checkbox: 'input[type=\"checkbox\"], [role=\"checkbox\"]',"
-"            combobox: 'select, [role=\"combobox\"]',"
-"            heading: 'h1, h2, h3, h4, h5, h6, [role=\"heading\"]',"
-"            tab: '[role=\"tab\"]',"
-"          };"
+"          const attrs = m[2] || '';"
+"          const nm = /name=(?:\"([^\"]*)\"|'([^']*)')/i.exec(attrs);"
+"          const wantName = nm ? norm(nm[1] ?? nm[2]) : undefined;"
+"          const exactName = /\\bexact=true\\b/i.test(attrs);"
 "          const cand = sc.querySelectorAll(roleMap[wantRole] || ('[role=\"' + wantRole + '\"]'));"
 "          for (const el of cand) {"
 "            if (wantName === undefined) { push(el); continue; }"
-"            const lbl = el.getAttribute('aria-label')"
-"              || (el.id && document.querySelector('label[for=\"' + CSS.escape(el.id) + '\"]')?.textContent)"
-"              || el.closest('label')?.textContent"
-"              || el.textContent || el.value || '';"
-"            if (lbl.trim().includes(wantName)) push(el);"
+"            const lbl = accName(el);"
+"            if (exactName ? lbl === wantName : lbl.toLowerCase().includes(wantName.toLowerCase())) push(el);"
 "          }"
 "        }"
 "      } else if (step.includes(':has-text(')) {"
-"        const hm = /^(.*?):has-text\\((?:\"([^\"]*)\"|'([^']*)')\\)$/.exec(step);"
-"        if (hm) {"
-"          const base = hm[1].trim() || '*';"
-"          const needle = (hm[2] ?? hm[3] ?? '').toLowerCase();"
-"          for (const el of sc.querySelectorAll(base)) {"
-"            if ((el.innerText ?? el.textContent ?? '').toLowerCase().includes(needle)) push(el);"
-"          }"
-"        }"
+"        for (const el of matchCssHasText(sc, step)) push(el);"
 "      } else {"
 "        const css = step.startsWith('css=') ? step.slice(4) : step;"
 "        for (const el of sc.querySelectorAll(css)) push(el);"
@@ -930,6 +1045,19 @@ static BwSession *engine_find(BwEngine *e, const char *name) {
 
 static void session_destroy(BwSession *s) {
     if (!s) return;
+    // For external cdpUrl browsers, dispose ONLY our created browserContext and never kill the browser!
+    if (!s->cdp.owns_process && s->cdp.connected && !s->cdp.disconnected &&
+        s->has_browser_ctx && s->browser_ctx_id[0]) {
+        BwBuf p;
+        bw_buf_init(&p, 192);
+        bw_buf_puts(&p, "{\"browserContextId\":");
+        bw_buf_put_json_cstr(&p, s->browser_ctx_id);
+        bw_buf_putc(&p, '}');
+        char dummy[128];
+        BwJson *r = bw_cdp_call(&s->cdp, NULL, "Target.disposeBrowserContext", p.data, 2000, dummy, sizeof(dummy));
+        if (r) bw_json_free(r);
+        bw_buf_free(&p);
+    }
     bw_cdp_close(&s->cdp);
     for (size_t i = 0; i < s->tab_count; i++) tab_free(s->tabs[i]);
     free(s->tabs);
@@ -1012,7 +1140,7 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     const char *wait_u = bw_json_str(bw_json_get(params, "waitUntil"), "load");
     int has_headless   = bw_json_has(params, "headless");
     int headless       = has_headless ? bw_json_bool(bw_json_get(params, "headless"), 1) : 1;
-    int low_mem        = bw_json_bool(bw_json_get(params, "lowMemory"), 0);
+    int low_mem        = bw_json_bool(bw_json_get(params, "lowMemory"), 1);
     int timeout_ms     = opt_timeout(params, 30000);
 
     BwSession *s = engine_find(e, sname);
@@ -1415,19 +1543,24 @@ static int do_eval(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     if (!expr) { snprintf(err, err_cap, "Missing expression"); return 0; }
     int timeout_ms = opt_timeout(params, 30000);
 
-    // Fast path: single-round-trip returnByValue: true
-    char err1[512] = {0};
-    BwJson *r = tab_eval_raw(s, t, expr, 1, 1, timeout_ms, err1, sizeof(err1));
-    if (r) {
-        const BwJson *res = bw_json_get(r, "result");
+    // Evaluate STRICTLY ONCE (never re-execute side-effecting expressions!).
+    // Primitives return directly in 1 RTT without objectId; objects serialize safely via callFunctionOn.
+    BwJson *r = tab_eval_raw(s, t, expr, 1, 0, timeout_ms, err, err_cap);
+    if (!r) return 0;
+    const BwJson *res = bw_json_get(r, "result");
+    const char *oid = bw_json_str(bw_json_get(res, "objectId"), NULL);
+
+    if (!oid || !oid[0]) {
         const BwJson *unser = bw_json_get(res, "unserializableValue");
         const BwJson *val = bw_json_get(res, "value");
-    const BwJson *rtype = bw_json_get(res, "type");
+        const BwJson *rtype = bw_json_get(res, "type");
         if (unser && unser->type == BW_J_STR) {
             bw_buf_puts(out, "{\"value\":");
             size_t ul = unser->u.str.len;
             if (ul > 1 && unser->u.str.s[ul - 1] == 'n') {
                 bw_buf_put_json_str(out, unser->u.str.s, ul - 1);
+            } else if (strcmp(unser->u.str.s, "-0") == 0) {
+                bw_buf_puts(out, "0");
             } else {
                 bw_buf_puts(out, "null");
             }
@@ -1445,36 +1578,9 @@ static int do_eval(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         return 1;
     }
 
-    // Check if circular / BigInt / couldn't be returned by value -> fallback!
-    if (!strstr(err1, "circular") && !strstr(err1, "Circular") &&
-        !strstr(err1, "Object reference chain") && !strstr(err1, "BigInt") &&
-        !strstr(err1, "couldn't be returned by value")) {
-        snprintf(err, err_cap, "%s", err1);
-        return 0;
-    }
-
-    BwJson *r2 = tab_eval_raw(s, t, expr, 1, 0, timeout_ms, err, err_cap);
-    if (!r2) return 0;
-    const BwJson *res2 = bw_json_get(r2, "result");
-    const char *oid = bw_json_str(bw_json_get(res2, "objectId"), NULL);
-    if (!oid || !oid[0]) {
-        const BwJson *unser = bw_json_get(res2, "unserializableValue");
-        const BwJson *val = bw_json_get(res2, "value");
-        bw_buf_puts(out, "{\"value\":");
-        if (unser && unser->type == BW_J_STR && unser->u.str.len > 1 && unser->u.str.s[unser->u.str.len - 1] == 'n') {
-            bw_buf_put_json_str(out, unser->u.str.s, unser->u.str.len - 1);
-        } else if (val) {
-            bw_json_serialize(val, out);
-        } else {
-            bw_buf_puts(out, "null");
-        }
-        bw_buf_putc(out, '}');
-        bw_json_free(r2);
-        return 1;
-    }
     char oid_copy[256];
     snprintf(oid_copy, sizeof(oid_copy), "%s", oid);
-    bw_json_free(r2);
+    bw_json_free(r);
 
     static const char *SER_FN =
         "function() {"
@@ -1498,7 +1604,7 @@ static int do_eval(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     BwJson *r3 = bw_cdp_call(&s->cdp, t->session_id, "Runtime.callFunctionOn", cp.data, timeout_ms, err, err_cap);
     bw_buf_free(&cp);
 
-    // Release objectId
+    // Fire-and-forget releaseObject
     BwBuf rel;
     bw_buf_init(&rel, 300);
     bw_buf_puts(&rel, "{\"objectId\":");
@@ -1512,13 +1618,13 @@ static int do_eval(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     if (!r3) return 0;
     if (check_eval_exception(r3, err, err_cap)) { bw_json_free(r3); return 0; }
     const BwJson *jv = bw_json_get(bw_json_get(r3, "result"), "value");
-    bw_buf_puts(out, "{\"value\":");
     if (jv && jv->type == BW_J_STR && jv->u.str.len > 0) {
+        bw_buf_puts(out, "{\"value\":");
         bw_buf_append(out, jv->u.str.s, jv->u.str.len);
+        bw_buf_putc(out, '}');
     } else {
-        bw_buf_puts(out, "null");
+        bw_buf_puts(out, "{}");
     }
-    bw_buf_putc(out, '}');
     bw_json_free(r3);
     return 1;
 }
@@ -1652,6 +1758,32 @@ static int do_reload(BwEngine *e, const BwJson *params, BwBuf *out, char *err, s
 static int do_tabs(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
     BwSession *s = engine_find(e, opt_session(params));
     if (!s || s->cdp.disconnected) { snprintf(err, err_cap, "No open session: %s", opt_session(params)); return 0; }
+    // Drain any pending Target.targetCreated / Target.targetInfoChanged events (e.g. window.open popups)
+    while (bw_cdp_poll(&s->cdp, 0) > 0) {}
+    // Also refresh from Target.getTargets so unattached popup tabs always have current URL & title!
+    char dummy[128];
+    BwJson *gt = bw_cdp_call(&s->cdp, NULL, "Target.getTargets", "{}", 5000, dummy, sizeof(dummy));
+    if (gt) {
+        const BwJson *infos = bw_json_get(gt, "targetInfos");
+        if (infos && infos->type == BW_J_ARR) {
+            for (size_t k = 0; k < infos->u.arr.len; k++) {
+                const BwJson *ti = infos->u.arr.items[k];
+                if (strcmp(bw_json_str(bw_json_get(ti, "type"), ""), "page") != 0) continue;
+                const char *tid = bw_json_str(bw_json_get(ti, "targetId"), "");
+                const char *bcid = bw_json_str(bw_json_get(ti, "browserContextId"), "");
+                if (!tid[0] || (s->has_browser_ctx && strcmp(bcid, s->browser_ctx_id) != 0)) continue;
+                BwTab *tab = session_add_tab(s, tid);
+                if (tab) {
+                    const char *tu = bw_json_str(bw_json_get(ti, "url"), "");
+                    const char *tt = bw_json_str(bw_json_get(ti, "title"), "");
+                    if (tu[0] && !tab->attached) snprintf(tab->url, sizeof(tab->url), "%s", tu);
+                    if (tt[0]) snprintf(tab->title, sizeof(tab->title), "%s", tt);
+                }
+            }
+        }
+        bw_json_free(gt);
+    }
+
     BwTab *active = session_active_tab(s);
     bw_buf_puts(out, "{\"session\":");
     bw_buf_put_json_cstr(out, s->name);
@@ -1660,6 +1792,7 @@ static int do_tabs(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         BwTab *t = s->tabs[i];
         char title[1024] = {0};
         if (t->attached) tab_get_title(s, t, title, sizeof(title), 5000);
+        else snprintf(title, sizeof(title), "%s", t->title);
         if (i > 0) bw_buf_putc(out, ',');
         bw_buf_puts(out, "{\"url\":");
         bw_buf_put_json_cstr(out, t->url);
@@ -1766,8 +1899,12 @@ static int do_wait(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
         if (ms < 0) { snprintf(err, err_cap, "Timeout must be non-negative"); return 0; }
         double until = bw_now_ms() + (double)ms;
         while (bw_now_ms() < until) {
+            if (e->cancel_cb && e->cancel_cb(e->cancel_ud, s->name)) {
+                snprintf(err, err_cap, "Session closed: %s", s->name);
+                return 0;
+            }
             double rem = until - bw_now_ms();
-            int sl = (rem > 50.0) ? 50 : (int)rem + 1;
+            int sl = (rem > 25.0) ? 25 : (int)rem + 1;
             bw_cdp_poll(&s->cdp, sl);
             if (s->cdp.disconnected) { snprintf(err, err_cap, "Browser disconnected"); return 0; }
         }

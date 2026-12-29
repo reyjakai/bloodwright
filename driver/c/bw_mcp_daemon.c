@@ -24,22 +24,44 @@
 #include <io.h>
 #include <sddl.h>
 #include <sys/stat.h>
+typedef CRITICAL_SECTION bw_mutex_t;
+typedef CONDITION_VARIABLE bw_cond_t;
+static void bw_mu_init(bw_mutex_t *m) { InitializeCriticalSection(m); }
+static void bw_mu_destroy(bw_mutex_t *m) { DeleteCriticalSection(m); }
+static void bw_mu_lock(bw_mutex_t *m) { EnterCriticalSection(m); }
+static void bw_mu_unlock(bw_mutex_t *m) { LeaveCriticalSection(m); }
+static void bw_cv_init(bw_cond_t *c) { InitializeConditionVariable(c); }
+static void bw_cv_destroy(bw_cond_t *c) { (void)c; }
+static void bw_cv_signal(bw_cond_t *c) { WakeConditionVariable(c); }
+static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { SleepConditionVariableCS(c, m, INFINITE); }
 #else
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #define _strdup strdup
+typedef pthread_mutex_t bw_mutex_t;
+typedef pthread_cond_t bw_cond_t;
+static void bw_mu_init(bw_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static void bw_mu_destroy(bw_mutex_t *m) { pthread_mutex_destroy(m); }
+static void bw_mu_lock(bw_mutex_t *m) { pthread_mutex_lock(m); }
+static void bw_mu_unlock(bw_mutex_t *m) { pthread_mutex_unlock(m); }
+static void bw_cv_init(bw_cond_t *c) { pthread_cond_init(c, NULL); }
+static void bw_cv_destroy(bw_cond_t *c) { pthread_cond_destroy(c); }
+static void bw_cv_signal(bw_cond_t *c) { pthread_cond_signal(c); }
+static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { pthread_cond_wait(c, m); }
 #endif
 
 #define BW_APP_VERSION "0.1.0-alpha.3"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
+#define BW_MAX_IN_FLIGHT  16
 
 static volatile sig_atomic_t g_stop_requested = 0;
 
@@ -181,13 +203,15 @@ static int validate_mcp_url(const char *val, const char *field, int allow_unsafe
         snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
         return 0;
     }
-    const char *colon = strchr(val, ':');
-    if (!colon || colon == val) {
-        snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
-        return 0;
+    // Reject any whitespace or ASCII control characters anywhere in URL
+    for (const unsigned char *p = (const unsigned char *)val; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7f) {
+            snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
+            return 0;
+        }
     }
-    // Validate scheme characters per RFC 3986
-    if (!isalpha((unsigned char)val[0])) {
+    const char *colon = strchr(val, ':');
+    if (!colon || colon == val || !isalpha((unsigned char)val[0])) {
         snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
         return 0;
     }
@@ -200,10 +224,60 @@ static int validate_mcp_url(const char *val, const char *field, int allow_unsafe
     int is_http = str_ieq_prefix(val, "http://") || str_ieq_prefix(val, "https://");
     int is_ws   = str_ieq_prefix(val, "ws://") || str_ieq_prefix(val, "wss://");
     if (is_http || is_ws) {
-        const char *host = strstr(val, "://") + 3;
-        if (!host[0] || host[0] == '/' || host[0] == '?' || host[0] == '#') {
+        const char *auth = strstr(val, "://") + 3;
+        const char *auth_end = auth;
+        while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') auth_end++;
+        if (auth_end == auth) {
             snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
             return 0;
+        }
+        // Strip optional userinfo@
+        const char *at = memchr(auth, '@', (size_t)(auth_end - auth));
+        const char *host = at ? at + 1 : auth;
+        if (host >= auth_end) {
+            snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
+            return 0;
+        }
+        const char *port_p = NULL;
+        if (*host == '[') {
+            const char *rb = memchr(host, ']', (size_t)(auth_end - host));
+            if (!rb || rb == host + 1) {
+                snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
+                return 0;
+            }
+            if (rb + 1 < auth_end) {
+                if (rb[1] != ':') { snprintf(err, err_cap, "Invalid URL for tool argument: %s", field); return 0; }
+                port_p = rb + 2;
+            }
+        } else {
+            const char *c = memchr(host, ':', (size_t)(auth_end - host));
+            const char *hend = c ? c : auth_end;
+            if (hend == host) { snprintf(err, err_cap, "Invalid URL for tool argument: %s", field); return 0; }
+            for (const char *p = host; p < hend; p++) {
+                if (!isalnum((unsigned char)*p) && *p != '-' && *p != '.' && *p != '_') {
+                    snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
+                    return 0;
+                }
+            }
+            if (c) port_p = c + 1;
+        }
+        if (port_p) {
+            if (port_p == auth_end) {
+                // empty port like http://example.com:/ is valid in WHATWG URL
+            } else {
+                long pv = 0;
+                for (const char *p = port_p; p < auth_end; p++) {
+                    if (!isdigit((unsigned char)*p)) {
+                        snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
+                        return 0;
+                    }
+                    pv = pv * 10 + (*p - '0');
+                    if (pv > 65535) {
+                        snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
+                        return 0;
+                    }
+                }
+            }
         }
     }
     if (allow_unsafe) return 1;
@@ -303,10 +377,28 @@ static int canonicalize_existing_or_parent(const char *path, char *out, size_t c
 #endif
 }
 
+static int is_win_reserved_device_seg(const char *seg) {
+    if (strcmp(seg, "con") == 0 || strcmp(seg, "prn") == 0 ||
+        strcmp(seg, "aux") == 0 || strcmp(seg, "nul") == 0) return 1;
+    if (strncmp(seg, "com", 3) == 0 || strncmp(seg, "lpt", 3) == 0) {
+        const unsigned char *s = (const unsigned char *)(seg + 3);
+        // ASCII 1..9
+        if (s[0] >= '1' && s[0] <= '9' && s[1] == '\0') return 1;
+        // UTF-8 superscripts ¹ (C2 B9), ² (C2 B2), ³ (C2 B3)
+        if (s[0] == 0xC2 && (s[1] == 0xB9 || s[1] == 0xB2 || s[1] == 0xB3) && s[2] == '\0') return 1;
+    }
+    return 0;
+}
+
 static int validate_screenshot_path(const char *raw_path, size_t raw_len, const char *root_dir,
                                     char *out_path, size_t out_cap, char *err, size_t err_cap) {
     static const char *MSG = "Screenshot path must be a file inside the MCP output directory";
     if (!raw_path || raw_len == 0 || memchr(raw_path, '\0', raw_len) != NULL) {
+        snprintf(err, err_cap, "%s", MSG);
+        return 0;
+    }
+    // Reject trailing directory slash
+    if (raw_path[raw_len - 1] == '/' || raw_path[raw_len - 1] == '\\') {
         snprintf(err, err_cap, "%s", MSG);
         return 0;
     }
@@ -335,10 +427,7 @@ static int validate_screenshot_path(const char *raw_path, size_t raw_len, const 
             seg[cl] = '\0';
             char *dot = strchr(seg, '.');
             if (dot) *dot = '\0';
-            if (strcmp(seg, "con") == 0 || strcmp(seg, "prn") == 0 || strcmp(seg, "aux") == 0 ||
-                strcmp(seg, "nul") == 0 ||
-                (strncmp(seg, "com", 3) == 0 && seg[3] >= '1' && seg[3] <= '9' && seg[4] == '\0') ||
-                (strncmp(seg, "lpt", 3) == 0 && seg[3] >= '1' && seg[3] <= '9' && seg[4] == '\0')) {
+            if (is_win_reserved_device_seg(seg)) {
                 snprintf(err, err_cap, "%s", MSG);
                 return 0;
             }
@@ -378,7 +467,7 @@ static int validate_screenshot_path(const char *raw_path, size_t raw_len, const 
     char *sep = strrchr(parent, '/');
     char *sep2 = strrchr(parent, '\\');
     if (sep2 && (!sep || sep2 > sep)) sep = sep2;
-    if (!sep) { snprintf(err, err_cap, "%s", MSG); return 0; }
+    if (!sep || !sep[1]) { snprintf(err, err_cap, "%s", MSG); return 0; }
     char base[256];
     snprintf(base, sizeof(base), "%s", sep + 1);
     *sep = '\0';
@@ -860,57 +949,262 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
     return 1;
 }
 
-static void mcp_write_line(const char *data, size_t len) {
+// ============================================================================
+// Concurrent MCP Runtime (non-blocking control calls, maxInFlight=16, close interrupts wait)
+// ============================================================================
+
+typedef struct {
+    char  **slots;
+    size_t  total;
+    size_t  remaining;
+} McpBatch;
+
+typedef struct McpWork {
+    BwJson         *req;        // owned single request JSON object (for tools/call)
+    McpBatch       *batch;      // optional shared batch aggregator
+    size_t          batch_slot;
+    int             is_close;
+    char            close_sess[256];
+    struct McpWork *next;
+} McpWork;
+
+typedef struct {
+    BwEngine    eng;
+    McpConfig   cfg;
+    bw_mutex_t  mu;
+    bw_mutex_t  out_mu;
+    bw_cond_t   cv;
+    McpWork    *q_head;
+    McpWork    *q_tail;
+    int         in_flight;
+    int         eof;
+    int         shutdown;
+    char        abort_sessions[32][256];
+    int         abort_count;
+} McpRuntime;
+
+static void mcp_write_line_sync(McpRuntime *rt, const char *data, size_t len) {
+    bw_mu_lock(&rt->out_mu);
     fwrite(data, 1, len, stdout);
     fputc('\n', stdout);
     fflush(stdout);
+    bw_mu_unlock(&rt->out_mu);
 }
 
-static void process_mcp_line(BwEngine *eng, const McpConfig *cfg, const char *line, size_t len) {
-    BwJson *parsed = bw_json_parse(line, len);
-    BwBuf out;
-    bw_buf_init(&out, 1024);
+static int mcp_cancel_check(void *ud, const char *session_name) {
+    McpRuntime *rt = (McpRuntime *)ud;
+    if (!rt) return 0;
+    int aborted = 0;
+    bw_mu_lock(&rt->mu);
+    if (rt->shutdown || g_stop_requested) {
+        aborted = 1;
+    } else if (session_name) {
+        for (int i = 0; i < rt->abort_count; i++) {
+            if (strcmp(rt->abort_sessions[i], session_name) == 0) { aborted = 1; break; }
+        }
+    }
+    bw_mu_unlock(&rt->mu);
+    return aborted;
+}
 
+static void mcp_clear_abort(McpRuntime *rt, const char *session_name) {
+    bw_mu_lock(&rt->mu);
+    for (int i = 0; i < rt->abort_count; ) {
+        if (strcmp(rt->abort_sessions[i], session_name) == 0) {
+            for (int j = i + 1; j < rt->abort_count; j++) {
+                memcpy(rt->abort_sessions[j - 1], rt->abort_sessions[j], 256);
+            }
+            rt->abort_count--;
+        } else {
+            i++;
+        }
+    }
+    bw_mu_unlock(&rt->mu);
+}
+
+static void mcp_batch_complete_slot(McpRuntime *rt, McpBatch *b, size_t slot, const char *data, size_t len) {
+    char *copy = NULL;
+    if (data && len > 0) {
+        copy = (char *)malloc(len + 1);
+        if (copy) { memcpy(copy, data, len); copy[len] = '\0'; }
+    }
+    int emit_now = 0;
+    bw_mu_lock(&rt->mu);
+    b->slots[slot] = copy;
+    b->remaining--;
+    if (b->remaining == 0) emit_now = 1;
+    bw_mu_unlock(&rt->mu);
+
+    if (emit_now) {
+        BwBuf out;
+        bw_buf_init(&out, 1024);
+        bw_buf_putc(&out, '[');
+        int emitted = 0;
+        for (size_t i = 0; i < b->total; i++) {
+            if (b->slots[i]) {
+                if (emitted > 0) bw_buf_putc(&out, ',');
+                bw_buf_puts(&out, b->slots[i]);
+                emitted++;
+                free(b->slots[i]);
+            }
+        }
+        bw_buf_putc(&out, ']');
+        if (emitted > 0) mcp_write_line_sync(rt, out.data, out.len);
+        bw_buf_free(&out);
+        free(b->slots);
+        free(b);
+    }
+}
+
+static int is_instant_mcp_request(const BwJson *req) {
+    if (!req || req->type != BW_J_OBJ) return 1;
+    const char *jrpc = bw_json_str(bw_json_get(req, "jsonrpc"), NULL);
+    const char *method = bw_json_str(bw_json_get(req, "method"), NULL);
+    int has_id = bw_json_has(req, "id");
+    const BwJson *id = bw_json_get(req, "id");
+    if (!jrpc || strcmp(jrpc, "2.0") != 0 || !method ||
+        (has_id && (!id || (id->type != BW_J_STR && id->type != BW_J_NUM)))) return 1;
+    if (!has_id) return 1;
+    return (strcmp(method, "tools/call") != 0);
+}
+
+static void submit_single_mcp_req(McpRuntime *rt, const BwJson *req, McpBatch *batch, size_t batch_slot) {
+    if (is_instant_mcp_request(req)) {
+        BwBuf out;
+        bw_buf_init(&out, 512);
+        int has_r = 0;
+        handle_mcp_request(&rt->eng, &rt->cfg, req, &out, &has_r);
+        if (batch) mcp_batch_complete_slot(rt, batch, batch_slot, has_r ? out.data : NULL, has_r ? out.len : 0);
+        else if (has_r) mcp_write_line_sync(rt, out.data, out.len);
+        bw_buf_free(&out);
+        return;
+    }
+
+    // Async tools/call: serialize standalone copy so worker owns it safely
+    BwBuf ser;
+    bw_buf_init(&ser, 512);
+    bw_json_serialize(req, &ser);
+    BwJson *cloned = bw_json_parse(ser.data, ser.len);
+    bw_buf_free(&ser);
+
+    const BwJson *params = bw_json_get(req, "params");
+    const char *tname = bw_json_str(bw_json_get(params, "name"), "");
+    int is_close = (strcmp(tname, "browser_close") == 0);
+    const char *sname = bw_json_str(bw_json_get(bw_json_get(params, "arguments"), "session"), NULL);
+    if (!sname || !sname[0]) sname = rt->cfg.def_session[0] ? rt->cfg.def_session : "default";
+
+    bw_mu_lock(&rt->mu);
+    if (rt->in_flight >= BW_MAX_IN_FLIGHT) {
+        bw_mu_unlock(&rt->mu);
+        bw_json_free(cloned);
+        BwBuf eb;
+        bw_buf_init(&eb, 192);
+        write_rpc_error(&eb, bw_json_get(req, "id"), -32000, "Too many concurrent requests");
+        if (batch) mcp_batch_complete_slot(rt, batch, batch_slot, eb.data, eb.len);
+        else mcp_write_line_sync(rt, eb.data, eb.len);
+        bw_buf_free(&eb);
+        return;
+    }
+
+    if (is_close && rt->abort_count < 32) {
+        snprintf(rt->abort_sessions[rt->abort_count++], 256, "%s", sname);
+    }
+
+    McpWork *w = (McpWork *)calloc(1, sizeof(McpWork));
+    w->req = cloned;
+    w->batch = batch;
+    w->batch_slot = batch_slot;
+    w->is_close = is_close;
+    snprintf(w->close_sess, sizeof(w->close_sess), "%s", sname);
+    if (rt->q_tail) { rt->q_tail->next = w; rt->q_tail = w; }
+    else { rt->q_head = rt->q_tail = w; }
+    rt->in_flight++;
+    bw_cv_signal(&rt->cv);
+    bw_mu_unlock(&rt->mu);
+}
+
+static void process_mcp_line_rt(McpRuntime *rt, const char *line, size_t len) {
+    BwJson *parsed = bw_json_parse(line, len);
     if (!parsed) {
+        BwBuf out;
+        bw_buf_init(&out, 128);
         write_rpc_error(&out, NULL, -32700, "Parse error");
-        mcp_write_line(out.data, out.len);
+        mcp_write_line_sync(rt, out.data, out.len);
         bw_buf_free(&out);
         return;
     }
 
     if (parsed->type == BW_J_ARR) {
         if (parsed->u.arr.len == 0) {
+            BwBuf out;
+            bw_buf_init(&out, 128);
             write_rpc_error(&out, NULL, -32600, "Invalid Request");
-            mcp_write_line(out.data, out.len);
+            mcp_write_line_sync(rt, out.data, out.len);
+            bw_buf_free(&out);
         } else if (parsed->u.arr.len > BW_MAX_BATCH_SIZE) {
+            BwBuf out;
+            bw_buf_init(&out, 128);
             write_rpc_error(&out, NULL, -32600, "Batch exceeds 32 requests");
-            mcp_write_line(out.data, out.len);
+            mcp_write_line_sync(rt, out.data, out.len);
+            bw_buf_free(&out);
         } else {
-            bw_buf_putc(&out, '[');
-            int emitted = 0;
+            McpBatch *b = (McpBatch *)calloc(1, sizeof(McpBatch));
+            b->total = parsed->u.arr.len;
+            b->remaining = parsed->u.arr.len;
+            b->slots = (char **)calloc(b->total, sizeof(char *));
             for (size_t i = 0; i < parsed->u.arr.len; i++) {
-                BwBuf item;
-                bw_buf_init(&item, 512);
-                int has_r = 0;
-                handle_mcp_request(eng, cfg, parsed->u.arr.items[i], &item, &has_r);
-                if (has_r) {
-                    if (emitted > 0) bw_buf_putc(&out, ',');
-                    bw_buf_append(&out, item.data, item.len);
-                    emitted++;
-                }
-                bw_buf_free(&item);
+                submit_single_mcp_req(rt, parsed->u.arr.items[i], b, i);
             }
-            bw_buf_putc(&out, ']');
-            if (emitted > 0) mcp_write_line(out.data, out.len);
         }
     } else {
-        int has_r = 0;
-        handle_mcp_request(eng, cfg, parsed, &out, &has_r);
-        if (has_r) mcp_write_line(out.data, out.len);
+        submit_single_mcp_req(rt, parsed, NULL, 0);
     }
 
     bw_json_free(parsed);
-    bw_buf_free(&out);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI mcp_worker_main(LPVOID arg)
+#else
+static void *mcp_worker_main(void *arg)
+#endif
+{
+    McpRuntime *rt = (McpRuntime *)arg;
+    for (;;) {
+        bw_mu_lock(&rt->mu);
+        while (!rt->q_head && !rt->eof && !rt->shutdown && !g_stop_requested) {
+            bw_cv_wait(&rt->cv, &rt->mu);
+        }
+        if (!rt->q_head && (rt->eof || rt->shutdown || g_stop_requested)) {
+            bw_mu_unlock(&rt->mu);
+            break;
+        }
+        McpWork *w = rt->q_head;
+        rt->q_head = w->next;
+        if (!rt->q_head) rt->q_tail = NULL;
+        bw_mu_unlock(&rt->mu);
+
+        if (w->is_close) mcp_clear_abort(rt, w->close_sess);
+        BwBuf out;
+        bw_buf_init(&out, 1024);
+        int has_r = 0;
+        handle_mcp_request(&rt->eng, &rt->cfg, w->req, &out, &has_r);
+        if (w->batch) mcp_batch_complete_slot(rt, w->batch, w->batch_slot, has_r ? out.data : NULL, has_r ? out.len : 0);
+        else if (has_r) mcp_write_line_sync(rt, out.data, out.len);
+        bw_buf_free(&out);
+        bw_json_free(w->req);
+        free(w);
+
+        bw_mu_lock(&rt->mu);
+        rt->in_flight--;
+        bw_mu_unlock(&rt->mu);
+    }
+    bw_engine_close_all(&rt->eng);
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
 }
 
 int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
@@ -924,43 +1218,65 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
     signal(SIGINT, on_term_signal);
     signal(SIGTERM, on_term_signal);
 
-    McpConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
+    McpRuntime *rt = (McpRuntime *)calloc(1, sizeof(McpRuntime));
+    if (!rt) return 1;
+    bw_mu_init(&rt->mu);
+    bw_mu_init(&rt->out_mu);
+    bw_cv_init(&rt->cv);
+
     if (session && session_len) {
-        size_t n = session_len < sizeof(cfg.def_session) - 1 ? session_len : sizeof(cfg.def_session) - 1;
-        memcpy(cfg.def_session, session, n);
+        size_t n = session_len < sizeof(rt->cfg.def_session) - 1 ? session_len : sizeof(rt->cfg.def_session) - 1;
+        memcpy(rt->cfg.def_session, session, n);
     }
     if (engine && engine_len) {
-        size_t n = engine_len < sizeof(cfg.def_engine) - 1 ? engine_len : sizeof(cfg.def_engine) - 1;
-        memcpy(cfg.def_engine, engine, n);
+        size_t n = engine_len < sizeof(rt->cfg.def_engine) - 1 ? engine_len : sizeof(rt->cfg.def_engine) - 1;
+        memcpy(rt->cfg.def_engine, engine, n);
     }
     if (cdp_url && cdp_len) {
-        size_t n = cdp_len < sizeof(cfg.def_cdp_url) - 1 ? cdp_len : sizeof(cfg.def_cdp_url) - 1;
-        memcpy(cfg.def_cdp_url, cdp_url, n);
+        size_t n = cdp_len < sizeof(rt->cfg.def_cdp_url) - 1 ? cdp_len : sizeof(rt->cfg.def_cdp_url) - 1;
+        memcpy(rt->cfg.def_cdp_url, cdp_url, n);
     }
-    if (headed) { cfg.has_def_headless = 1; cfg.def_headless = 0; }
-    cfg.def_timeout = timeout_ms;
+    if (headed) { rt->cfg.has_def_headless = 1; rt->cfg.def_headless = 0; }
+    rt->cfg.def_timeout = timeout_ms;
     const char *allow = getenv("BLOODWRIGHT_MCP_ALLOW_UNSAFE_URLS");
-    cfg.allow_unsafe_urls = (allow && strcmp(allow, "1") == 0);
+    rt->cfg.allow_unsafe_urls = (allow && strcmp(allow, "1") == 0);
 
     const char *out_env = getenv("BLOODWRIGHT_MCP_OUTPUT_DIR");
     if (out_env && out_env[0]) {
         uint8_t rb[1024];
         int32_t rn = bw_resolve_path((const uint8_t *)out_env, strlen(out_env), rb, sizeof(rb) - 1);
-        if (rn > 0) { memcpy(cfg.output_dir, rb, (size_t)rn); cfg.output_dir[rn] = '\0'; }
+        if (rn > 0) { memcpy(rt->cfg.output_dir, rb, (size_t)rn); rt->cfg.output_dir[rn] = '\0'; }
     } else {
 #ifdef _WIN32
-        _getcwd(cfg.output_dir, (int)sizeof(cfg.output_dir));
+        _getcwd(rt->cfg.output_dir, (int)sizeof(rt->cfg.output_dir));
 #else
-        if (!getcwd(cfg.output_dir, sizeof(cfg.output_dir))) strcpy(cfg.output_dir, "/tmp");
+        if (!getcwd(rt->cfg.output_dir, sizeof(rt->cfg.output_dir))) strcpy(rt->cfg.output_dir, "/tmp");
 #endif
     }
 
-    BwEngine eng;
-    bw_engine_init(&eng, NULL);
+    bw_engine_init(&rt->eng, NULL);
+    rt->eng.cancel_cb = mcp_cancel_check;
+    rt->eng.cancel_ud = rt;
+
+#ifdef _WIN32
+    HANDLE worker = CreateThread(NULL, 0, mcp_worker_main, rt, 0, NULL);
+#else
+    pthread_t worker;
+    pthread_create(&worker, NULL, mcp_worker_main, rt);
+#endif
 
     char *line_buf = (char *)malloc(BW_MAX_LINE_BYTES + 1);
-    if (!line_buf) return 1;
+    if (!line_buf) {
+        bw_mu_lock(&rt->mu); rt->shutdown = 1; bw_cv_signal(&rt->cv); bw_mu_unlock(&rt->mu);
+#ifdef _WIN32
+        if (worker) { WaitForSingleObject(worker, INFINITE); CloseHandle(worker); }
+#else
+        pthread_join(worker, NULL);
+#endif
+        bw_mu_destroy(&rt->mu); bw_mu_destroy(&rt->out_mu); bw_cv_destroy(&rt->cv);
+        free(rt);
+        return 1;
+    }
     size_t buffered = 0;
     int discarding = 0;
     int after_cr = 0;
@@ -986,7 +1302,7 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
                 if (!(after_cr && b == '\n')) {
                     if (!discarding) {
                         line_buf[buffered] = '\0';
-                        process_mcp_line(&eng, &cfg, line_buf, buffered);
+                        process_mcp_line_rt(rt, line_buf, buffered);
                     }
                     buffered = 0;
                     discarding = 0;
@@ -1002,7 +1318,7 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
                 BwBuf eb;
                 bw_buf_init(&eb, 128);
                 write_rpc_error(&eb, NULL, -32600, "JSON-RPC line exceeds 1 MiB");
-                mcp_write_line(eb.data, eb.len);
+                mcp_write_line_sync(rt, eb.data, eb.len);
                 bw_buf_free(&eb);
                 continue;
             }
@@ -1012,11 +1328,25 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
 
     if (buffered > 0 && !discarding && !g_stop_requested) {
         line_buf[buffered] = '\0';
-        process_mcp_line(&eng, &cfg, line_buf, buffered);
+        process_mcp_line_rt(rt, line_buf, buffered);
     }
 
     free(line_buf);
-    bw_engine_close_all(&eng);
+    bw_mu_lock(&rt->mu);
+    rt->eof = 1;
+    rt->shutdown = 1;
+    bw_cv_signal(&rt->cv);
+    bw_mu_unlock(&rt->mu);
+
+#ifdef _WIN32
+    if (worker) { WaitForSingleObject(worker, INFINITE); CloseHandle(worker); }
+#else
+    pthread_join(worker, NULL);
+#endif
+    bw_mu_destroy(&rt->mu);
+    bw_mu_destroy(&rt->out_mu);
+    bw_cv_destroy(&rt->cv);
+    free(rt);
     return 0;
 }
 
@@ -1129,6 +1459,135 @@ static int send_all_sock(bw_sock_t s, const char *buf, size_t len) {
     return 1;
 }
 
+typedef struct {
+    bw_sock_t sock;
+    BwBuf     rbuf;
+    int       active;
+} DaemonClient;
+
+typedef struct {
+    bw_sock_t sock;
+    double    deadline_ms;
+} DaemonCancelCtx;
+
+static int daemon_cancel_check(void *ud, const char *session_name) {
+    (void)session_name;
+    DaemonCancelCtx *ctx = (DaemonCancelCtx *)ud;
+    if (!ctx) return 0;
+    if (g_stop_requested) return 1;
+    if (ctx->deadline_ms > 0.0 && bw_now_ms() >= ctx->deadline_ms) return 1;
+    // Non-blocking peek to detect client disconnect
+    if (ctx->sock != BW_BAD_SOCK) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(ctx->sock, &rfds);
+        struct timeval tv = {0, 0};
+#ifdef _WIN32
+        int sel = select(0, &rfds, NULL, NULL, &tv);
+#else
+        int sel = select(ctx->sock + 1, &rfds, NULL, NULL, &tv);
+#endif
+        if (sel > 0) {
+            char b = 0;
+#ifdef _WIN32
+            int r = recv(ctx->sock, &b, 1, MSG_PEEK);
+#else
+            ssize_t r = recv(ctx->sock, &b, 1, MSG_PEEK);
+#endif
+            if (r == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static int acquire_daemon_claim(const char *dir, const char *pid_file, int my_pid) {
+    char lock_dir[1080], owner[64], cand[1120], cand_own[1180];
+    char rnd[17];
+    bw_random_hex(rnd, 8);
+    snprintf(owner, sizeof(owner), "%d-%s", my_pid, rnd);
+#ifdef _WIN32
+    snprintf(lock_dir, sizeof(lock_dir), "%s\\daemon.claim", dir);
+    snprintf(cand, sizeof(cand), "%s\\daemon.claim-%s", dir, owner);
+    snprintf(cand_own, sizeof(cand_own), "%s\\%s", cand, owner);
+    if (_mkdir(cand) != 0) return 0;
+    _mkdir(cand_own);
+#else
+    snprintf(lock_dir, sizeof(lock_dir), "%s/daemon.claim", dir);
+    snprintf(cand, sizeof(cand), "%s/daemon.claim-%s", dir, owner);
+    snprintf(cand_own, sizeof(cand_own), "%s/%s", cand, owner);
+    if (mkdir(cand, 0700) != 0) return 0;
+    mkdir(cand_own, 0700);
+#endif
+
+    double deadline = bw_now_ms() + 3000.0;
+    int claimed = 0;
+    while (bw_now_ms() < deadline) {
+        if (rename(cand, lock_dir) == 0) { claimed = 1; break; }
+        // Recover stale lock if owner PID is dead
+#ifdef _WIN32
+        char pat[1100];
+        snprintf(pat, sizeof(pat), "%s\\*", lock_dir);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            int stale = 1;
+            do {
+                if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+                int opid = atoi(fd.cFileName);
+                if (opid > 0 && daemon_pid_alive(opid)) { stale = 0; break; }
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+            if (stale) bw_rmdir_rf(lock_dir);
+        }
+#else
+        DIR *d = opendir(lock_dir);
+        if (d) {
+            int stale = 1;
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL) {
+                if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+                int opid = atoi(e->d_name);
+                if (opid > 0 && daemon_pid_alive(opid)) { stale = 0; break; }
+            }
+            closedir(d);
+            if (stale) bw_rmdir_rf(lock_dir);
+        }
+#endif
+        bw_sleep_ms(15);
+    }
+    if (!claimed) {
+        bw_rmdir_rf(cand);
+        return 0;
+    }
+
+    int ok = 1;
+    FILE *pf = fopen(pid_file, "rb");
+    if (pf) {
+        char pbuf[32] = {0};
+        fread(pbuf, 1, sizeof(pbuf) - 1, pf);
+        fclose(pf);
+        int old_pid = atoi(pbuf);
+        if (old_pid > 0 && daemon_pid_alive(old_pid)) ok = 0;
+    }
+    if (ok) {
+#ifdef _WIN32
+        FILE *wp = fopen(pid_file, "wb");
+        if (wp) { fprintf(wp, "%d", my_pid); fclose(wp); }
+        else ok = 0;
+#else
+        int pfd = open(pid_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (pfd >= 0) {
+            char ps[32];
+            int pn = snprintf(ps, sizeof(ps), "%d", my_pid);
+            (void)write(pfd, ps, (size_t)pn);
+            close(pfd);
+        } else ok = 0;
+#endif
+    }
+    bw_rmdir_rf(lock_dir);
+    return ok;
+}
+
 int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_timeout_ms) {
     signal(SIGINT, on_term_signal);
     signal(SIGTERM, on_term_signal);
@@ -1146,7 +1605,9 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     if (idle_timeout_ms < 0) idle_timeout_ms = 900000;
 
     char profile_dir[1050], pid_file[1050], meta_file[1050], sock_path[1050];
+    int my_pid = 0;
 #ifdef _WIN32
+    my_pid = (int)GetCurrentProcessId();
     snprintf(profile_dir, sizeof(profile_dir), "%s\\profiles", dir);
     snprintf(pid_file, sizeof(pid_file), "%s\\daemon.pid", dir);
     snprintf(meta_file, sizeof(meta_file), "%s\\daemon.json", dir);
@@ -1158,30 +1619,24 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         return 1;
     }
 #else
+    my_pid = (int)getpid();
     snprintf(profile_dir, sizeof(profile_dir), "%s/profiles", dir);
     snprintf(pid_file, sizeof(pid_file), "%s/daemon.pid", dir);
     snprintf(sock_path, sizeof(sock_path), "%s/daemon.sock", dir);
     meta_file[0] = '\0';
     bw_mkdir_p(dir);
     bw_mkdir_p(profile_dir);
-    struct stat st;
-    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077)) {
+    struct stat st, pst;
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
+        lstat(profile_dir, &pst) != 0 || !S_ISDIR(pst.st_mode) || pst.st_uid != getuid() || (pst.st_mode & 0077)) {
         fprintf(stderr, "Daemon directory must be a private directory owned by the current user: %s\n", dir);
         return 1;
     }
 #endif
 
-    // Check if another daemon PID is already alive
-    FILE *pf = fopen(pid_file, "rb");
-    if (pf) {
-        char pbuf[32] = {0};
-        fread(pbuf, 1, sizeof(pbuf) - 1, pf);
-        fclose(pf);
-        int old_pid = atoi(pbuf);
-        if (old_pid > 0 && daemon_pid_alive(old_pid)) {
-            fprintf(stderr, "Daemon already running in %s\n", dir);
-            return 1;
-        }
+    if (!acquire_daemon_claim(dir, pid_file, my_pid)) {
+        fprintf(stderr, "Daemon already running in %s\n", dir);
+        return 1;
     }
 
     cleanup_orphaned_profiles(profile_dir);
@@ -1189,13 +1644,11 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     // Bind listening socket
     bw_sock_t srv = BW_BAD_SOCK;
     char token[64] = {0};
-    int my_pid = 0;
 #ifdef _WIN32
-    my_pid = (int)GetCurrentProcessId();
     WSADATA wd;
-    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return 1;
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) { DeleteFileA(pid_file); return 1; }
     srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (srv == BW_BAD_SOCK) return 1;
+    if (srv == BW_BAD_SOCK) { DeleteFileA(pid_file); return 1; }
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -1203,6 +1656,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     addr.sin_port = 0;
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 64) != 0) {
         closesocket(srv);
+        DeleteFileA(pid_file);
         return 1;
     }
     int alen = sizeof(addr);
@@ -1210,49 +1664,42 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     int port = (int)ntohs(addr.sin_port);
     bw_random_hex(token, 16);
 
-    // Write daemon.pid
-    FILE *wp = fopen(pid_file, "wb");
-    if (wp) { fprintf(wp, "%d", my_pid); fclose(wp); }
-
-    // Write daemon-<rand>.json, lock ACL to current user only, atomic rename -> daemon.json
     char rnd[17], pending[1080];
     bw_random_hex(rnd, 8);
     snprintf(pending, sizeof(pending), "%s\\daemon-%s.json", dir, rnd);
     FILE *mf = fopen(pending, "wb");
-    if (!mf) { closesocket(srv); return 1; }
+    if (!mf) { closesocket(srv); DeleteFileA(pid_file); return 1; }
     fprintf(mf, "{\"port\":%d,\"token\":\"%s\"}", port, token);
     fclose(mf);
     if (!restrict_windows_acl_native(pending, 0)) {
         DeleteFileA(pending);
         closesocket(srv);
+        DeleteFileA(pid_file);
         return 1;
     }
     MoveFileExA(pending, meta_file, MOVEFILE_REPLACE_EXISTING);
 #else
-    my_pid = (int)getpid();
     unlink(sock_path);
     srv = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (srv < 0) return 1;
+    if (srv < 0) { unlink(pid_file); return 1; }
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 64) != 0) {
         close(srv);
+        unlink(pid_file);
         return 1;
     }
     chmod(sock_path, 0600);
-    int pfd = open(pid_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (pfd >= 0) {
-        char ps[32];
-        int pn = snprintf(ps, sizeof(ps), "%d", my_pid);
-        (void)write(pfd, ps, (size_t)pn);
-        close(pfd);
-    }
 #endif
 
     BwEngine eng;
     bw_engine_init(&eng, profile_dir);
+
+    DaemonClient clients[64];
+    memset(clients, 0, sizeof(clients));
+    for (int i = 0; i < 64; i++) clients[i].sock = BW_BAD_SOCK;
 
     double last_activity = bw_now_ms();
     int stopping = 0;
@@ -1261,13 +1708,22 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(srv, &rfds);
+        bw_sock_t max_fd = srv;
+        for (int i = 0; i < 64; i++) {
+            if (clients[i].active) {
+                FD_SET(clients[i].sock, &rfds);
+#ifndef _WIN32
+                if (clients[i].sock > max_fd) max_fd = clients[i].sock;
+#endif
+            }
+        }
         struct timeval tv;
         tv.tv_sec = 0;
-        tv.tv_usec = 200000; // 200ms tick for idle timeout & signal responsiveness
+        tv.tv_usec = 100000;
 #ifdef _WIN32
         int sel = select(0, &rfds, NULL, NULL, &tv);
 #else
-        int sel = select(srv + 1, &rfds, NULL, NULL, &tv);
+        int sel = select(max_fd + 1, &rfds, NULL, NULL, &tv);
 #endif
         if (sel < 0) {
 #ifndef _WIN32
@@ -1280,36 +1736,63 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
             continue;
         }
 
-        bw_sock_t cli = accept(srv, NULL, NULL);
-        if (cli == BW_BAD_SOCK) continue;
-        last_activity = bw_now_ms();
+        // Accept new client (non-blocking w.r.t. other clients!)
+        if (FD_ISSET(srv, &rfds)) {
+            bw_sock_t cli = accept(srv, NULL, NULL);
+            if (cli != BW_BAD_SOCK) {
+                last_activity = bw_now_ms();
 #ifdef _WIN32
-        int one = 1;
-        setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+                int one = 1;
+                setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
 #endif
-        // Read newline-delimited JSON requests from client until EOF or daemonStop
-        BwBuf rbuf;
-        bw_buf_init(&rbuf, 4096);
-        char tmp[8192];
-        int cli_open = 1;
-        while (cli_open && !stopping && !g_stop_requested) {
+                int slot = -1;
+                for (int i = 0; i < 64; i++) {
+                    if (!clients[i].active) { slot = i; break; }
+                }
+                if (slot >= 0) {
+                    clients[slot].sock = cli;
+                    clients[slot].active = 1;
+                    bw_buf_init(&clients[slot].rbuf, 4096);
+                } else {
 #ifdef _WIN32
-            int r = recv(cli, tmp, sizeof(tmp), 0);
+                    closesocket(cli);
 #else
-            ssize_t r = recv(cli, tmp, sizeof(tmp), 0);
+                    close(cli);
 #endif
-            if (r <= 0) break;
-            if (rbuf.len + (size_t)r > BW_MAX_LINE_BYTES) break;
-            bw_buf_append(&rbuf, tmp, (size_t)r);
+                }
+            }
+        }
+
+        // Service readable clients
+        for (int i = 0; i < 64 && !stopping && !g_stop_requested; i++) {
+            if (!clients[i].active || !FD_ISSET(clients[i].sock, &rfds)) continue;
+            char tmp[8192];
+#ifdef _WIN32
+            int r = recv(clients[i].sock, tmp, sizeof(tmp), 0);
+#else
+            ssize_t r = recv(clients[i].sock, tmp, sizeof(tmp), 0);
+#endif
+            if (r <= 0 || clients[i].rbuf.len + (size_t)r > BW_MAX_LINE_BYTES) {
+                bw_buf_free(&clients[i].rbuf);
+#ifdef _WIN32
+                closesocket(clients[i].sock);
+#else
+                close(clients[i].sock);
+#endif
+                clients[i].sock = BW_BAD_SOCK;
+                clients[i].active = 0;
+                continue;
+            }
+            bw_buf_append(&clients[i].rbuf, tmp, (size_t)r);
 
             char *nl;
-            while ((nl = (char *)memchr(rbuf.data, '\n', rbuf.len)) != NULL) {
-                size_t llen = (size_t)(nl - rbuf.data);
-                BwJson *req = bw_json_parse(rbuf.data, llen);
-                size_t rem = rbuf.len - (llen + 1);
-                if (rem > 0) memmove(rbuf.data, nl + 1, rem);
-                rbuf.len = rem;
-                rbuf.data[rem] = '\0';
+            while ((nl = (char *)memchr(clients[i].rbuf.data, '\n', clients[i].rbuf.len)) != NULL) {
+                size_t llen = (size_t)(nl - clients[i].rbuf.data);
+                BwJson *req = bw_json_parse(clients[i].rbuf.data, llen);
+                size_t rem = clients[i].rbuf.len - (llen + 1);
+                if (rem > 0) memmove(clients[i].rbuf.data, nl + 1, rem);
+                clients[i].rbuf.len = rem;
+                clients[i].rbuf.data[rem] = '\0';
 
                 BwBuf resp;
                 bw_buf_init(&resp, 1024);
@@ -1344,6 +1827,14 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
                     bw_buf_puts(&resp, ",\"result\":{\"running\":false}}\n");
                     stopping = 1;
                 } else {
+                    // Honor top-level request timeout + client disconnect cancellation!
+                    int64_t req_to = bw_json_i64(bw_json_get(req, "timeout"), 0);
+                    DaemonCancelCtx cctx;
+                    cctx.sock = clients[i].sock;
+                    cctx.deadline_ms = (req_to > 0) ? (bw_now_ms() + (double)req_to) : 0.0;
+                    eng.cancel_cb = daemon_cancel_check;
+                    eng.cancel_ud = &cctx;
+
                     BwJson *empty_p = NULL;
                     if (!params) { empty_p = bw_json_parse("{}", 2); params = empty_p; }
                     BwBuf res_json;
@@ -1351,6 +1842,8 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
                     int has_res = 0;
                     char err[1024] = {0};
                     int ok = bw_engine_dispatch(&eng, method, params, &res_json, &has_res, err, sizeof(err));
+                    eng.cancel_cb = NULL;
+                    eng.cancel_ud = NULL;
                     if (empty_p) bw_json_free(empty_p);
 
                     bw_buf_puts(&resp, "{\"id\":");
@@ -1368,21 +1861,36 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
                     bw_buf_free(&res_json);
                 }
 
-                if (!send_all_sock(cli, resp.data, resp.len)) cli_open = 0;
+                int wok = send_all_sock(clients[i].sock, resp.data, resp.len);
                 bw_buf_free(&resp);
                 if (req) bw_json_free(req);
                 last_activity = bw_now_ms();
+                if (!wok) {
+                    bw_buf_free(&clients[i].rbuf);
+#ifdef _WIN32
+                    closesocket(clients[i].sock);
+#else
+                    close(clients[i].sock);
+#endif
+                    clients[i].sock = BW_BAD_SOCK;
+                    clients[i].active = 0;
+                    break;
+                }
                 if (stopping) break;
             }
         }
-        bw_buf_free(&rbuf);
-#ifdef _WIN32
-        closesocket(cli);
-#else
-        close(cli);
-#endif
     }
 
+    for (int i = 0; i < 64; i++) {
+        if (clients[i].active) {
+            bw_buf_free(&clients[i].rbuf);
+#ifdef _WIN32
+            closesocket(clients[i].sock);
+#else
+            close(clients[i].sock);
+#endif
+        }
+    }
     bw_engine_close_all(&eng);
 #ifdef _WIN32
     closesocket(srv);

@@ -396,13 +396,120 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.equal(JSON.parse(stOut.stdout).running, true);
 
       await runCli('close');
-      await runCli('daemon', 'stop');
+      const stopOut = await runCli('daemon', 'stop', '--json');
+      assert.deepEqual(JSON.parse(stopOut.stdout), { stopped: true });
       const stAfter = await runCli('daemon', 'status', '--json');
       assert.equal(JSON.parse(stAfter.stdout).running, false);
+
+      // CLI strict validation regressions (tab index injection, invalid engine, invalid flags)
+      await assert.rejects(() => runCli('tab', 'switch', '0,"session":"victim"'));
+      await assert.rejects(() => runCli('open', srv.url + '/', '--engine', 'bogus'));
+      await assert.rejects(() => runCli('status', '--diff'));
+      await assert.rejects(() => runCli('open', srv.url + '/', '--timeout', 'abc'));
     } finally {
       await runCli('daemon', 'stop').catch(() => {});
       await srv.close();
       await rm(ddir, { recursive: true, force: true });
+    }
+  });
+
+  it('passes adversarial audit regressions (concurrency, eval once & -0, selectors, popup tabs, idle daemon client, URL/path)', async () => {
+    const srv = createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/popup') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><head><title>Popup Target</title></head><body><h1>Popup</h1></body></html>');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>Audit Regressions</title></head><body>
+        <p>&nbsp;</p>
+        <div id="box"><button id="casebtn">Save Changes</button></div>
+        <label><input type="radio" name="r" id="r1"> Option One</label>
+        <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Company Logo" width="10" height="10">
+        <input type="submit" id="sub" value="Go Now">
+        <button id="pop" onclick="window.open('/popup', '_blank')">Open Popup</button>
+      </body></html>`);
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const outDir = await mkdtemp(join(tmpdir(), 'bw-audit-reg-'));
+    const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir }, ['--engine', 'chromium']);
+    try {
+      await mcp.rpc('initialize', { protocolVersion: '2024-11-05' });
+      await mcp.callTool('browser_open', { url: base + '/' });
+
+      // 1. NBSP-only paragraph matches JS snapshot.js (no stray "\u00a0")
+      const snap = await mcp.callTool('browser_snapshot', {});
+      assert.doesNotMatch(snap.content[0].text, /\\u00a0|\u00a0/);
+
+      // 2. Single-execution eval on circular/BigInt + eval('-0') -> 0 + eval('undefined') -> {}
+      const evOnce = JSON.parse((await mcp.callTool('browser_eval', {
+        expression: '(() => { window.__c = (window.__c || 0) + 1; const o = { c: window.__c, n: 1n }; o.self = o; return o; })()',
+      })).content[0].text);
+      assert.equal(evOnce.value.c, 1);
+      const countAfter = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__c' })).content[0].text);
+      assert.equal(countAfter.value, 1, 'Circular/BigInt eval must execute strictly once');
+
+      const negZero = JSON.parse((await mcp.callTool('browser_eval', { expression: '-0' })).content[0].text);
+      assert.equal(negZero.value, 0);
+      const undefRes = JSON.parse((await mcp.callTool('browser_eval', { expression: 'undefined' })).content[0].text);
+      assert.deepEqual(undefRes, {});
+
+      // 3. Expanded Playwright selectors
+      assert.equal((await mcp.callTool('browser_text', { target: 'role=button[name="save changes"]' })).content[0].text, 'Save Changes');
+      assert.equal((await mcp.callTool('browser_click', { target: 'role=radio[name="Option One"]' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_wait', { target: 'role=img[name="Company Logo"]' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_text', { target: 'button:has-text(Save Changes)' })).content[0].text, 'Save Changes');
+      assert.equal((await mcp.callTool('browser_wait', { target: 'text=Go Now' })).content[0].text, 'OK');
+      assert.equal((await mcp.callTool('browser_text', { target: '//button[@id="casebtn"]' })).content[0].text, 'Save Changes');
+
+      // 4. Popup tab opened via window.open reports live URL & title
+      await mcp.callTool('browser_click', { target: '#pop' });
+      await mcp.callTool('browser_wait', { target: 300 });
+      const tabs = JSON.parse((await mcp.callTool('browser_tabs', {})).content[0].text).tabs;
+      assert.equal(tabs.length, 2);
+      assert.ok(tabs[1].url.endsWith('/popup'), 'Popup URL: ' + tabs[1].url);
+      assert.equal(tabs[1].title, 'Popup Target');
+
+      // 5. Malformed URLs & trailing-slash / superscript screenshot paths rejected pre-dispatch
+      for (const badU of ['http://foo bar', 'http://example.com:notaport/']) {
+        const r = await mcp.callTool('browser_open', { url: badU });
+        assert.equal(r.isError, true);
+        assert.match(r.content[0].text, /Invalid URL/);
+      }
+      const trailRes = await mcp.callTool('browser_screenshot', { path: 'subdir/' });
+      assert.equal(trailRes.isError, true);
+      assert.match(trailRes.content[0].text, /MCP output directory/);
+      if (process.platform === 'win32') {
+        const supRes = await mcp.callTool('browser_screenshot', { path: 'com\u00b9.png' });
+        assert.equal(supRes.isError, true);
+        assert.match(supRes.content[0].text, /MCP output directory/);
+      }
+
+      // 6. Non-blocking ping during 30s browser_wait AND browser_close interrupts active wait!
+      const waitId = 9001;
+      const pingId = 9002;
+      const closeId = 9003;
+      mcp.rawWrite(JSON.stringify({ jsonrpc: '2.0', id: waitId, method: 'tools/call', params: { name: 'browser_wait', arguments: { target: 30000 } } }) + '\n');
+      const tPing = performance.now();
+      mcp.rawWrite(JSON.stringify({ jsonrpc: '2.0', id: pingId, method: 'ping' }) + '\n');
+      const pingReply = await mcp.nextMsg(2000);
+      assert.equal(pingReply.id, pingId, 'ping must reply immediately without waiting for 30s browser_wait');
+      assert.ok(performance.now() - tPing < 1500);
+
+      // Now send browser_close to interrupt the 30s wait quickly!
+      const tClose = performance.now();
+      mcp.rawWrite(JSON.stringify({ jsonrpc: '2.0', id: closeId, method: 'tools/call', params: { name: 'browser_close', arguments: {} } }) + '\n');
+      const rA = await mcp.nextMsg(5000);
+      const rB = await mcp.nextMsg(5000);
+      const ids = [rA.id, rB.id].sort((a, b) => a - b);
+      assert.deepEqual(ids, [waitId, closeId]);
+      assert.ok(performance.now() - tClose < 3000, 'browser_close must interrupt active 30s browser_wait');
+    } finally {
+      await mcp.stop();
+      await new Promise(r => srv.close(r));
+      await rm(outDir, { recursive: true, force: true });
     }
   });
 });

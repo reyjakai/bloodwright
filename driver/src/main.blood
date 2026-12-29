@@ -354,6 +354,17 @@ priv fn passthrough_args(all: [str]) -> u8 needs { BwIpc } {
     if rc < 0 { 1u8 } else { (rc & 255).to_u8() }
 }
 
+priv fn is_nonneg_int_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
 priv fn build_params(
     method: str,
     pos: [str],
@@ -529,6 +540,7 @@ pub fn main() -> u8
         let want_help: bool = false
         let want_ver: bool = false
         let no_sandbox: bool = false
+        let has_timeout: bool = false
         let timeout_ms: i32 = 30000
 
         let i: u64 = 0u64
@@ -542,20 +554,45 @@ pub fn main() -> u8
             else if a == "--interactive" || a == "-i" { interactive = true }
             else if a == "--full-page" { full_page = true }
             else if a == "--no-sandbox" { no_sandbox = true }
-            else if (a == "--session" || a == "-s") && i + 1u64 < raw_args.len() {
+            else if a == "--session" || a == "-s" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --session\n"); return 1u8 }
                 i += 1u64; session = raw_args[i].clone()
-            } else if a == "--daemon-dir" && i + 1u64 < raw_args.len() {
+            } else if a == "--daemon-dir" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --daemon-dir\n"); return 1u8 }
                 i += 1u64; daemon_dir = raw_args[i].clone()
-            } else if a == "--engine" && i + 1u64 < raw_args.len() {
+            } else if a == "--engine" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --engine\n"); return 1u8 }
                 i += 1u64; engine = raw_args[i].clone()
-            } else if a == "--wait-until" && i + 1u64 < raw_args.len() {
+                if engine != "auto" && engine != "chromium" && engine != "blood" {
+                    write_err("bloodwright: Invalid --engine value: ${engine} (expected auto, chromium, or blood)\n")
+                    return 1u8
+                }
+            } else if a == "--wait-until" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --wait-until\n"); return 1u8 }
                 i += 1u64; wait_until = raw_args[i].clone()
-            } else if a == "--cdp-url" && i + 1u64 < raw_args.len() {
+                if wait_until != "load" && wait_until != "domcontentloaded" && wait_until != "commit" {
+                    write_err("bloodwright: Invalid --wait-until value: ${wait_until}\n")
+                    return 1u8
+                }
+            } else if a == "--cdp-url" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --cdp-url\n"); return 1u8 }
                 i += 1u64; cdp_url = raw_args[i].clone()
-            } else if a == "--timeout" && i + 1u64 < raw_args.len() {
+            } else if a == "--timeout" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --timeout\n"); return 1u8 }
                 i += 1u64
+                if !is_nonneg_int_str(raw_args[i]) {
+                    write_err("bloodwright: Invalid --timeout value: ${raw_args[i]}\n")
+                    return 1u8
+                }
                 let tv = std.num.parse_u64(raw_args[i]) ?? 30000u64
                 timeout_ms = tv.to_i32()
+                has_timeout = true
+            } else if a.starts_with("-") && pos.is_empty() {
+                write_err("bloodwright: Unknown option: ${a}\n")
+                return 1u8
+            } else if a.starts_with("--") {
+                write_err("bloodwright: Unknown option: ${a}\n")
+                return 1u8
             } else {
                 pos.push(a.clone())
             }
@@ -588,6 +625,11 @@ pub fn main() -> u8
             return passthrough_args(raw_args.view_of())
         }
 
+        if (verb == "tab" || verb == "daemon") && pos.len() < 2u64 {
+            write_err("bloodwright: Missing subcommand for ${verb}\n")
+            return 1u8
+        }
+
         let cmd_args: Vec<str> = []
         let method: str = verb.clone()
         let start_idx: u64 = 1u64
@@ -600,13 +642,57 @@ pub fn main() -> u8
             else if verb == "daemon" && sub == "start" { method = "daemonStart" }
             else if verb == "daemon" && sub == "stop" { method = "daemonStop" }
             else if verb == "daemon" && sub == "status" { method = "daemonStatus" }
-            else { method = "${verb} ${sub}" }
+            else {
+                write_err("bloodwright: Unknown subcommand: ${verb} ${sub}\n")
+                return 1u8
+            }
         } else if verb == "sessions" {
             method = "listSessions"
         }
         while start_idx < pos.len() {
             cmd_args.push(pos[start_idx].clone())
             start_idx += 1u64
+        }
+
+        // Strict per-command flag & argument validation (prevents JSON injection and matches cli.js!)
+        if (diff || interactive) && method != "snapshot" {
+            write_err("bloodwright: --diff and --interactive are only valid for snapshot\n")
+            return 1u8
+        }
+        if full_page && method != "screenshot" {
+            write_err("bloodwright: --full-page is only valid for screenshot\n")
+            return 1u8
+        }
+        if (headed || !engine.is_empty() || !cdp_url.is_empty()) && method != "open" {
+            write_err("bloodwright: --engine, --headed, and --cdp-url are only valid for open or mcp\n")
+            return 1u8
+        }
+        if !wait_until.is_empty() && method != "open" && method != "reload" {
+            write_err("bloodwright: --wait-until is only valid for open or reload\n")
+            return 1u8
+        }
+        if method == "switchTab" {
+            if cmd_args.len() != 1u64 || !is_nonneg_int_str(cmd_args[0u64]) {
+                write_err("bloodwright: Tab index must be a non-negative integer\n")
+                return 1u8
+            }
+        } else if method == "closeTab" {
+            if cmd_args.len() > 1u64 || (cmd_args.len() == 1u64 && !is_nonneg_int_str(cmd_args[0u64])) {
+                write_err("bloodwright: Tab index must be a non-negative integer\n")
+                return 1u8
+            }
+        } else if (method == "open" || method == "click" || method == "hover" || method == "eval" || method == "wait") && cmd_args.len() != 1u64 {
+            write_err("bloodwright: ${method} requires exactly 1 argument\n")
+            return 1u8
+        } else if (method == "fill" || method == "type" || method == "select") && cmd_args.len() != 2u64 {
+            write_err("bloodwright: ${method} requires exactly 2 arguments\n")
+            return 1u8
+        } else if method == "press" && (cmd_args.len() < 1u64 || cmd_args.len() > 2u64) {
+            write_err("bloodwright: press requires 1 or 2 arguments\n")
+            return 1u8
+        } else if (method == "snapshot" || method == "tabs" || method == "back" || method == "forward" || method == "reload" || method == "status" || method == "listSessions" || method == "close" || method == "daemonStart" || method == "daemonStop" || method == "daemonStatus") && !cmd_args.is_empty() {
+            write_err("bloodwright: ${method} does not accept positional arguments\n")
+            return 1u8
         }
 
         let ddir: str = if !daemon_dir.is_empty() {
@@ -619,11 +705,20 @@ pub fn main() -> u8
 
         let rpc_method: str = if method == "daemonStart" { "daemonStatus" } else { method.clone() }
         let auto_start: i32 = if method == "daemonStop" || method == "daemonStatus" { 0 } else { 1 }
-        let req_timeout: i32 = if method == "daemonStatus" { 1000 } else if timeout_ms > 0 { timeout_ms + 1000 } else { 0 }
+        let is_numeric_wait: bool = method == "wait" && cmd_args.len() == 1u64 && is_nonneg_int_str(cmd_args[0u64])
+        let req_timeout: i32 = if method == "daemonStatus" {
+            1000
+        } else if is_numeric_wait && !has_timeout {
+            0
+        } else if timeout_ms > 0 {
+            timeout_ms + 1000
+        } else {
+            0
+        }
         let params: str = if method == "daemonStart" || method == "daemonStop" || method == "daemonStatus" {
             "{}"
         } else {
-            build_params(rpc_method, cmd_args.view_of(), session, engine, wait_until, headed, cdp_url, diff, interactive, full_page, timeout_ms)
+            build_params(rpc_method, cmd_args.view_of(), session, engine, wait_until, headed, cdp_url, diff, interactive, full_page, if is_numeric_wait && !has_timeout { 0 } else { timeout_ms })
         }
 
         let db = std.bytes.of_str(ddir)
@@ -657,8 +752,12 @@ pub fn main() -> u8
         }
 
         if json_out {
-            let raw = extract_result_raw(resp)
-            write_out("${raw}\n")
+            if method == "daemonStop" {
+                write_out("{\"stopped\":true}\n")
+            } else {
+                let raw = extract_result_raw(resp)
+                write_out("${raw}\n")
+            }
         } else {
             let line = format_human(rpc_method, resp)
             write_out("${line}\n")

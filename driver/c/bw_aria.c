@@ -28,10 +28,43 @@ static int is_structural_role(const char *r) {
     return strcmp(r, "none") == 0 || strcmp(r, "presentation") == 0 || strcmp(r, "InlineTextBox") == 0;
 }
 
+// Decodes one UTF-8 codepoint and returns whether it matches JS RegExp `\s` (Unicode whitespace).
+static int utf8_js_space_len(const unsigned char *p, int *is_nl) {
+    if (is_nl) *is_nl = 0;
+    unsigned char b0 = p[0];
+    if (b0 < 0x80) {
+        if (b0 == '\n') { if (is_nl) *is_nl = 1; return 1; }
+        if (b0 == ' ' || b0 == '\t' || b0 == '\r' || b0 == '\v' || b0 == '\f') return 1;
+        return 0;
+    }
+    // 2-byte UTF-8: U+00A0 (NBSP: C2 A0)
+    if (b0 == 0xC2 && p[1] == 0xA0) return 2;
+    // 3-byte UTF-8: U+1680 (E1 9A 80), U+2000..U+200A (E2 80 80..8A),
+    // U+2028/U+2029 (E2 80 A8..A9), U+202F (E2 80 AF), U+205F (E2 81 9F),
+    // U+3000 (E3 80 80), U+FEFF (EF BB BF)
+    if (b0 == 0xE1 && p[1] == 0x9A && p[2] == 0x80) return 3;
+    if (b0 == 0xE2 && p[1] == 0x80) {
+        unsigned char b2 = p[2];
+        if ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF) {
+            if ((b2 == 0xA8 || b2 == 0xA9) && is_nl) *is_nl = 1;
+            return 3;
+        }
+    }
+    if (b0 == 0xE2 && p[1] == 0x81 && p[2] == 0x9F) return 3;
+    if (b0 == 0xE3 && p[1] == 0x80 && p[2] == 0x80) return 3;
+    if (b0 == 0xEF && p[1] == 0xBB && p[2] == 0xBF) return 3;
+    return 0;
+}
+
 static int has_non_space_or_nl(const char *s) {
     if (!s) return 0;
-    for (; *s; s++) {
-        if (*s == '\n' || !isspace((unsigned char)*s)) return 1;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        int is_nl = 0;
+        int sl = utf8_js_space_len(p, &is_nl);
+        if (sl == 0) return 1; // non-whitespace character
+        if (is_nl) return 1;   // newline counts as content matching snapshot.js
+        p += sl;
     }
     return 0;
 }
@@ -43,11 +76,14 @@ static char *normalize_text_alloc(const char *s) {
     if (!out) return NULL;
     size_t o = 0;
     int in_sp = 1;
-    for (size_t i = 0; i < n; i++) {
-        if (isspace((unsigned char)s[i])) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        int sl = utf8_js_space_len(p, NULL);
+        if (sl > 0) {
             if (!in_sp) { out[o++] = ' '; in_sp = 1; }
+            p += sl;
         } else {
-            out[o++] = s[i];
+            out[o++] = (char)*p++;
             in_sp = 0;
         }
     }

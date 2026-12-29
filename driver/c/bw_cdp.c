@@ -15,6 +15,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <direct.h>
 #include <io.h>
 #else
@@ -31,6 +32,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char **environ;
 #define _strdup strdup
 #endif
 
@@ -64,41 +66,52 @@ void bw_sleep_ms(int ms) {
 #endif
 }
 
-static uint64_t g_rng_state = 0;
+// Cryptographically secure OS random bytes (BCryptGenRandom on Windows, /dev/urandom on POSIX)
+static int bw_csprng_bytes(uint8_t *out, size_t n) {
+    if (!out || n == 0) return 1;
+#ifdef _WIN32
+    if (BCryptGenRandom(NULL, out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) return 1;
+    return 0;
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return 0;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, out + got, n - got);
+        if (r <= 0) { close(fd); return 0; }
+        got += (size_t)r;
+    }
+    close(fd);
+    return 1;
+#endif
+}
 
 static uint32_t bw_rand_u32(void) {
-    if (g_rng_state == 0) {
-        uint64_t seed = (uint64_t)time(NULL) ^ ((uint64_t)(uintptr_t)&g_rng_state << 13);
-#ifdef _WIN32
-        seed ^= (uint64_t)GetCurrentProcessId() * 2654435761ULL;
-        seed ^= (uint64_t)GetTickCount64() << 17;
-#else
-        int fd = open("/dev/urandom", O_RDONLY);
-        if (fd >= 0) {
-            uint64_t u = 0;
-            if (read(fd, &u, sizeof(u)) == (ssize_t)sizeof(u)) seed ^= u;
-            close(fd);
-        }
-        seed ^= (uint64_t)getpid() * 2654435761ULL;
-#endif
-        g_rng_state = seed ? seed : 0x9e3779b97f4a7c15ULL;
-    }
-    uint64_t x = g_rng_state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    g_rng_state = x;
-    return (uint32_t)((x * 0x2545F4914F6CDD1DULL) >> 32);
+    uint32_t v = 0;
+    if (bw_csprng_bytes((uint8_t *)&v, sizeof(v))) return v;
+    // Unreachable fallback if OS CSPRNG unavailable
+    return (uint32_t)time(NULL) ^ (uint32_t)(uintptr_t)&v;
 }
 
 void bw_random_hex(char *out, size_t n_bytes) {
     static const char hex[] = "0123456789abcdef";
+    uint8_t *raw = (uint8_t *)malloc(n_bytes ? n_bytes : 1);
+    if (!raw || !bw_csprng_bytes(raw, n_bytes)) {
+        free(raw);
+        for (size_t i = 0; i < n_bytes; i++) {
+            uint8_t b = (uint8_t)(bw_rand_u32() & 0xff);
+            out[i * 2]     = hex[b >> 4];
+            out[i * 2 + 1] = hex[b & 0xf];
+        }
+        out[n_bytes * 2] = '\0';
+        return;
+    }
     for (size_t i = 0; i < n_bytes; i++) {
-        uint8_t b = (uint8_t)(bw_rand_u32() & 0xff);
-        out[i * 2]     = hex[b >> 4];
-        out[i * 2 + 1] = hex[b & 0xf];
+        out[i * 2]     = hex[raw[i] >> 4];
+        out[i * 2 + 1] = hex[raw[i] & 0xf];
     }
     out[n_bytes * 2] = '\0';
+    free(raw);
 }
 
 void bw_mkdir_p(const char *path) {
@@ -343,6 +356,9 @@ int bw_discover_browser(const char *engine, const char *exec_override,
                         char *out_path, size_t out_cap, int *out_is_blood) {
     if (out_is_blood) *out_is_blood = 0;
     const char *eng = (engine && engine[0]) ? engine : "auto";
+    if (strcmp(eng, "auto") != 0 && strcmp(eng, "chromium") != 0 && strcmp(eng, "blood") != 0) {
+        return 0;
+    }
     if (exec_override && exec_override[0]) {
         if (is_exec_file(exec_override) || find_in_path(exec_override, out_path, out_cap)) {
             if (is_exec_file(exec_override)) snprintf(out_path, out_cap, "%s", exec_override);
@@ -493,21 +509,95 @@ static int parse_url_parts(const char *url, char *scheme, size_t sc,
     return (*port > 0 && *port <= 65535);
 }
 
-static int resolve_http_cdp_url(const char *http_url, char *out_ws, size_t out_cap, int timeout_ms) {
+static int decode_chunked_body(const char *in, size_t in_len, BwBuf *out) {
+    size_t pos = 0;
+    while (pos < in_len) {
+        // Parse hex chunk size
+        size_t line_end = pos;
+        while (line_end + 1 < in_len && !(in[line_end] == '\r' && in[line_end + 1] == '\n')) line_end++;
+        if (line_end + 1 >= in_len) return 0;
+        size_t chunk_sz = 0;
+        int any = 0;
+        for (size_t i = pos; i < line_end; i++) {
+            char c = in[i];
+            if (c == ';') break;
+            if (c == ' ' || c == '\t') continue;
+            int d = -1;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+            else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+            else return 0;
+            chunk_sz = (chunk_sz << 4) | (size_t)d;
+            any = 1;
+            if (chunk_sz > 65536) return 0;
+        }
+        if (!any) return 0;
+        pos = line_end + 2;
+        if (chunk_sz == 0) return 1;
+        if (pos + chunk_sz + 2 > in_len) return 0;
+        if (out->len + chunk_sz > 65536) return 0;
+        bw_buf_append(out, in + pos, chunk_sz);
+        pos += chunk_sz + 2;
+    }
+    return 1;
+}
+
+static int str_contains_ci(const char *hay, size_t hlen, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || nlen > hlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t k = 0;
+        while (k < nlen && tolower((unsigned char)hay[i + k]) == tolower((unsigned char)needle[k])) k++;
+        if (k == nlen) return 1;
+    }
+    return 0;
+}
+
+static int host_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static int resolve_http_cdp_url(const char *http_url, char *out_ws, size_t out_cap,
+                                int timeout_ms, char *err_buf, size_t err_cap) {
     char scheme[16], host[256], path[512];
     int port = 0;
-    if (!parse_url_parts(http_url, scheme, sizeof(scheme), host, sizeof(host), &port, path, sizeof(path)))
+    if (!parse_url_parts(http_url, scheme, sizeof(scheme), host, sizeof(host), &port, path, sizeof(path))) {
+        snprintf(err_buf, err_cap, "Invalid CDP URL: %s", http_url);
         return 0;
+    }
+    if (strcmp(scheme, "https") == 0) {
+        snprintf(err_buf, err_cap, "TLS https:// cdpUrl is not supported by native driver; use http:// or ws://");
+        return 0;
+    }
     bw_sock_t s = tcp_connect_host(host, port, timeout_ms);
-    if (s == BW_BAD_SOCK) return 0;
-    char req[512];
+    if (s == BW_BAD_SOCK) {
+        snprintf(err_buf, err_cap, "Failed to connect to CDP endpoint %s:%d", host, port);
+        return 0;
+    }
+    // Preserve custom base path prefix if present
+    char ver_path[600];
+    size_t plen = strlen(path);
+    while (plen > 0 && path[plen - 1] == '/') plen--;
+    if (plen == 0) snprintf(ver_path, sizeof(ver_path), "/json/version");
+    else snprintf(ver_path, sizeof(ver_path), "%.*s/json/version", (int)plen, path);
+
+    char req[1024];
     int rn = snprintf(req, sizeof(req),
-                      "GET /json/version HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
-                      host, port);
-    if (!sock_send_all(s, (const uint8_t *)req, (size_t)rn)) { sock_close(s); return 0; }
+                      "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+                      ver_path, host, port);
+    if (!sock_send_all(s, (const uint8_t *)req, (size_t)rn)) {
+        sock_close(s);
+        snprintf(err_buf, err_cap, "Failed sending /json/version request");
+        return 0;
+    }
     BwBuf resp;
     bw_buf_init(&resp, 4096);
     char chunk[2048];
+    int oversized = 0;
     for (;;) {
 #ifdef _WIN32
         int n = recv(s, chunk, sizeof(chunk), 0);
@@ -515,24 +605,70 @@ static int resolve_http_cdp_url(const char *http_url, char *out_ws, size_t out_c
         ssize_t n = recv(s, chunk, sizeof(chunk), 0);
 #endif
         if (n <= 0) break;
+        if (resp.len + (size_t)n > 81920) { oversized = 1; break; }
         bw_buf_append(&resp, chunk, (size_t)n);
-        if (resp.len > 65536) break;
     }
     sock_close(s);
+    if (oversized) {
+        bw_buf_free(&resp);
+        snprintf(err_buf, err_cap, "CDP /json/version response exceeds 64 KiB limit");
+        return 0;
+    }
     char *hdr_end = strstr(resp.data, "\r\n\r\n");
+    if (!hdr_end || (strncmp(resp.data, "HTTP/1.1 200", 12) != 0 && strncmp(resp.data, "HTTP/1.0 200", 12) != 0)) {
+        bw_buf_free(&resp);
+        snprintf(err_buf, err_cap, "CDP /json/version returned non-200 HTTP response");
+        return 0;
+    }
+    size_t hlen = (size_t)(hdr_end - resp.data);
+    const char *raw_body = hdr_end + 4;
+    size_t raw_blen = resp.len - (size_t)(raw_body - resp.data);
+
+    BwBuf decoded;
+    bw_buf_init(&decoded, 1024);
+    const char *body = raw_body;
+    size_t blen = raw_blen;
+    if (str_contains_ci(resp.data, hlen, "transfer-encoding:") && str_contains_ci(resp.data, hlen, "chunked")) {
+        if (!decode_chunked_body(raw_body, raw_blen, &decoded)) {
+            bw_buf_free(&decoded);
+            bw_buf_free(&resp);
+            snprintf(err_buf, err_cap, "Invalid chunked CDP /json/version body");
+            return 0;
+        }
+        body = decoded.data;
+        blen = decoded.len;
+    }
+    if (blen > 65536) {
+        bw_buf_free(&decoded);
+        bw_buf_free(&resp);
+        snprintf(err_buf, err_cap, "CDP /json/version body exceeds 64 KiB");
+        return 0;
+    }
+
     int ok = 0;
-    if (hdr_end) {
-        const char *body = hdr_end + 4;
-        BwJson *j = bw_json_parse(body, resp.len - (size_t)(body - resp.data));
-        if (j) {
-            const char *ws = bw_json_str(bw_json_get(j, "webSocketDebuggerUrl"), NULL);
-            if (ws && ws[0]) {
+    BwJson *j = bw_json_parse(body, blen);
+    if (j) {
+        const char *ws = bw_json_str(bw_json_get(j, "webSocketDebuggerUrl"), NULL);
+        if (ws && ws[0]) {
+            // Authority (SSRF) verification: returned WS URL must match requested host & port!
+            char ws_sc[16], ws_host[256], ws_path[512];
+            int ws_port = 0;
+            if (parse_url_parts(ws, ws_sc, sizeof(ws_sc), ws_host, sizeof(ws_host), &ws_port, ws_path, sizeof(ws_path)) &&
+                (strcmp(ws_sc, "ws") == 0 || strcmp(ws_sc, "wss") == 0) &&
+                host_eq_ci(ws_host, host) && ws_port == port) {
                 snprintf(out_ws, out_cap, "%s", ws);
                 ok = 1;
+            } else {
+                snprintf(err_buf, err_cap, "CDP webSocketDebuggerUrl authority does not match %s:%d", host, port);
             }
-            bw_json_free(j);
+        } else {
+            snprintf(err_buf, err_cap, "CDP /json/version missing webSocketDebuggerUrl");
         }
+        bw_json_free(j);
+    } else {
+        snprintf(err_buf, err_cap, "Invalid JSON in CDP /json/version response");
     }
+    bw_buf_free(&decoded);
     bw_buf_free(&resp);
     return ok;
 }
@@ -542,6 +678,10 @@ static int ws_connect_url(BwCdp *c, const char *ws_url, int timeout_ms, char *er
     int port = 0;
     if (!parse_url_parts(ws_url, scheme, sizeof(scheme), host, sizeof(host), &port, path, sizeof(path))) {
         snprintf(err_buf, err_cap, "Invalid WebSocket URL: %s", ws_url);
+        return 0;
+    }
+    if (strcmp(scheme, "wss") == 0) {
+        snprintf(err_buf, err_cap, "TLS wss:// cdpUrl is not supported by native driver; use ws://");
         return 0;
     }
     bw_sock_t s = tcp_connect_host(host, port, timeout_ms);
@@ -877,7 +1017,73 @@ static int env_truthy(const char *name) {
     return (v && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0));
 }
 
+// Matches launcher.js sensitiveEnv regex:
+// /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|PRIVATE|COOKIE|SESSION_ID)(?:$|_)|^(?:AWS_|OPENAI_|ANTHROPIC_|GEMINI_|GITHUB_|PYPI_|DATABASE_URL$)/i
+static int is_sensitive_env_name(const char *name, size_t len) {
+    char up[256];
+    if (len == 0) return 0;
+    size_t cl = len < sizeof(up) - 1 ? len : sizeof(up) - 1;
+    for (size_t i = 0; i < cl; i++) up[i] = (char)toupper((unsigned char)name[i]);
+    up[cl] = '\0';
+
+    if (strncmp(up, "AWS_", 4) == 0 || strncmp(up, "OPENAI_", 7) == 0 ||
+        strncmp(up, "ANTHROPIC_", 10) == 0 || strncmp(up, "GEMINI_", 7) == 0 ||
+        strncmp(up, "GITHUB_", 7) == 0 || strncmp(up, "PYPI_", 5) == 0 ||
+        strcmp(up, "DATABASE_URL") == 0) {
+        return 1;
+    }
+
+    static const char *const kTokens[] = {
+        "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
+        "CREDENTIAL", "CREDENTIALS", "AUTH", "PRIVATE", "COOKIE", "SESSION_ID"
+    };
+    for (size_t t = 0; t < sizeof(kTokens) / sizeof(kTokens[0]); t++) {
+        const char *tok = kTokens[t];
+        size_t tl = strlen(tok);
+        const char *p = up;
+        while ((p = strstr(p, tok)) != NULL) {
+            int left_ok = (p == up || p[-1] == '_');
+            int right_ok = (p[tl] == '\0' || p[tl] == '_');
+            if (left_ok && right_ok) return 1;
+            p += 1;
+        }
+    }
+    return 0;
+}
+
+static const char *const kChromiumDisableFeatures =
+    "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,"
+    "HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,"
+    "SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,"
+    "AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying,"
+    "AimEnabled,PreconnectToSearch,TcpPortRandomizationWin,msForceBrowserSignIn,"
+    "msEdgeUpdateLaunchServicesPreferredVersion,WebUIOmniboxPopup,WebUIOmniboxAimPopup,"
+    "Translate,BackForwardCache,AcceptCHFrame";
+
 #ifdef _WIN32
+static char *build_sanitized_win_env(void) {
+    LPCH raw = GetEnvironmentStringsA();
+    if (!raw) return NULL;
+    BwBuf out;
+    bw_buf_init(&out, 4096);
+    const char *p = raw;
+    while (*p) {
+        size_t elen = strlen(p);
+        const char *eq = strchr(p, '=');
+        int drop = 0;
+        if (eq && eq > p) {
+            drop = is_sensitive_env_name(p, (size_t)(eq - p));
+        }
+        if (!drop) {
+            bw_buf_append(&out, p, elen + 1);
+        }
+        p += elen + 1;
+    }
+    FreeEnvironmentStringsA(raw);
+    bw_buf_putc(&out, '\0');
+    return out.data; // caller frees
+}
+
 static void append_win_arg(BwBuf *cmd, const char *arg) {
     if (cmd->len > 0) bw_buf_putc(cmd, ' ');
     int need_q = (arg[0] == '\0' || strchr(arg, ' ') || strchr(arg, '\t') || strchr(arg, '"'));
@@ -888,6 +1094,24 @@ static void append_win_arg(BwBuf *cmd, const char *arg) {
         else bw_buf_putc(cmd, *p);
     }
     bw_buf_putc(cmd, '"');
+}
+#else
+static char **build_sanitized_posix_env(void) {
+    size_t count = 0;
+    if (environ) {
+        while (environ[count]) count++;
+    }
+    char **out = (char **)malloc((count + 1) * sizeof(char *));
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *entry = environ[i];
+        const char *eq = strchr(entry, '=');
+        if (eq && eq > entry && is_sensitive_env_name(entry, (size_t)(eq - entry))) continue;
+        out[o++] = (char *)entry;
+    }
+    out[o] = NULL;
+    return out;
 }
 #endif
 
@@ -911,8 +1135,8 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     bw_mkdir_p(c->profile_dir);
     c->owns_profile = 1;
 
-    // Build argv
-    const char *args[64];
+    // Build argv with full Playwright Chromium automation & headless parity switches
+    const char *args[96];
     int argc = 0;
     char ud_arg[1100];
     snprintf(ud_arg, sizeof(ud_arg), "--user-data-dir=%s", c->profile_dir);
@@ -932,31 +1156,43 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         args[argc++] = ud_arg;
         args[argc++] = "--no-first-run";
         args[argc++] = "--no-default-browser-check";
-        args[argc++] = "--disable-background-networking";
-        args[argc++] = "--disable-sync";
-        args[argc++] = "--disable-extensions";
-        args[argc++] = "--disable-component-update";
-        args[argc++] = "--disable-default-apps";
-        args[argc++] = "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints";
+        args[argc++] = "--disable-background-timer-throttling";
+        args[argc++] = "--disable-backgrounding-occluded-windows";
+        args[argc++] = "--disable-renderer-backgrounding";
+        args[argc++] = "--disable-ipc-flooding-protection";
         args[argc++] = "--disable-hang-monitor";
+        args[argc++] = "--disable-breakpad";
+        args[argc++] = "--disable-default-apps";
+        args[argc++] = "--disable-extensions";
         args[argc++] = "--disable-popup-blocking";
         args[argc++] = "--disable-prompt-on-repost";
-        args[argc++] = "--disable-ipc-flooding-protection";
+        args[argc++] = "--disable-search-engine-choice-screen";
+        args[argc++] = "--disable-infobars";
+        args[argc++] = "--allow-pre-commit-input";
+        args[argc++] = "--force-color-profile=srgb";
         args[argc++] = "--metrics-recording-only";
         args[argc++] = "--password-store=basic";
         args[argc++] = "--use-mock-keychain";
+        args[argc++] = "--no-service-autorun";
         args[argc++] = "--mute-audio";
         args[argc++] = "--no-pings";
         args[argc++] = "--disable-crash-reporter";
         args[argc++] = "--disable-domain-reliability";
+        args[argc++] = kChromiumDisableFeatures;
         args[argc++] = "--window-size=1280,720";
         if (headless) {
             args[argc++] = "--disable-gpu";
             args[argc++] = "--disable-software-rasterizer";
+            args[argc++] = "--hide-scrollbars";
+            args[argc++] = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
         }
         if (low_memory) {
-            args[argc++] = "--disable-dev-shm-usage";
-            args[argc++] = "--js-flags=--max-old-space-size=256";
+            args[argc++] = "--disable-background-networking";
+            args[argc++] = "--disable-component-update";
+            args[argc++] = "--disable-sync";
+            args[argc++] = "--disable-component-extensions-with-background-pages";
+            args[argc++] = "--disable-field-trial-config";
+            args[argc++] = "--disable-back-forward-cache";
         }
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) args[argc++] = "--no-sandbox";
         args[argc++] = (initial_url && initial_url[0]) ? initial_url : "about:blank";
@@ -991,9 +1227,11 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     si.hStdOutput = h_nul;
     si.hStdError = w_err;
 
+    char *clean_env = build_sanitized_win_env();
     BOOL ok = CreateProcessA(NULL, cmd.data, NULL, NULL, TRUE,
                              CREATE_NO_WINDOW | CREATE_SUSPENDED,
-                             NULL, NULL, &si, &pi);
+                             clean_env, NULL, &si, &pi);
+    free(clean_env);
     bw_buf_free(&cmd);
     CloseHandle(w_err);
     if (h_nul != INVALID_HANDLE_VALUE) CloseHandle(h_nul);
@@ -1123,7 +1361,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
 
     char ud_arg[1100];
     snprintf(ud_arg, sizeof(ud_arg), "--user-data-dir=%s", c->profile_dir);
-    const char *argv[64];
+    const char *argv[96];
     int argc = 0;
     argv[argc++] = exe;
     if (is_blood) {
@@ -1140,39 +1378,54 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         argv[argc++] = ud_arg;
         argv[argc++] = "--no-first-run";
         argv[argc++] = "--no-default-browser-check";
-        argv[argc++] = "--disable-background-networking";
-        argv[argc++] = "--disable-sync";
-        argv[argc++] = "--disable-extensions";
-        argv[argc++] = "--disable-component-update";
-        argv[argc++] = "--disable-default-apps";
-        argv[argc++] = "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints";
+        argv[argc++] = "--disable-background-timer-throttling";
+        argv[argc++] = "--disable-backgrounding-occluded-windows";
+        argv[argc++] = "--disable-renderer-backgrounding";
+        argv[argc++] = "--disable-ipc-flooding-protection";
         argv[argc++] = "--disable-hang-monitor";
+        argv[argc++] = "--disable-breakpad";
+        argv[argc++] = "--disable-default-apps";
+        argv[argc++] = "--disable-extensions";
         argv[argc++] = "--disable-popup-blocking";
         argv[argc++] = "--disable-prompt-on-repost";
-        argv[argc++] = "--disable-ipc-flooding-protection";
+        argv[argc++] = "--disable-search-engine-choice-screen";
+        argv[argc++] = "--disable-infobars";
+        argv[argc++] = "--allow-pre-commit-input";
+        argv[argc++] = "--force-color-profile=srgb";
         argv[argc++] = "--metrics-recording-only";
         argv[argc++] = "--password-store=basic";
         argv[argc++] = "--use-mock-keychain";
+        argv[argc++] = "--no-service-autorun";
         argv[argc++] = "--mute-audio";
         argv[argc++] = "--no-pings";
         argv[argc++] = "--disable-crash-reporter";
         argv[argc++] = "--disable-domain-reliability";
+        argv[argc++] = kChromiumDisableFeatures;
         argv[argc++] = "--window-size=1280,720";
         if (headless) {
             argv[argc++] = "--disable-gpu";
             argv[argc++] = "--disable-software-rasterizer";
+            argv[argc++] = "--hide-scrollbars";
+            argv[argc++] = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
         }
         if (low_memory) {
-            argv[argc++] = "--disable-dev-shm-usage";
-            argv[argc++] = "--js-flags=--max-old-space-size=256";
+            argv[argc++] = "--disable-background-networking";
+            argv[argc++] = "--disable-component-update";
+            argv[argc++] = "--disable-sync";
+            argv[argc++] = "--disable-component-extensions-with-background-pages";
+            argv[argc++] = "--disable-field-trial-config";
+            argv[argc++] = "--disable-back-forward-cache";
+            argv[argc++] = "--enable-features=NetworkServiceInProcess2";
         }
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) argv[argc++] = "--no-sandbox";
         argv[argc++] = (initial_url && initial_url[0]) ? initial_url : "about:blank";
     }
     argv[argc] = NULL;
+    char **clean_env = build_sanitized_posix_env();
 
     pid_t pid = fork();
     if (pid < 0) {
+        free(clean_env);
         if (use_pipe) {
             close(p_to_browser[0]); close(p_to_browser[1]);
             close(p_from_browser[0]); close(p_from_browser[1]);
@@ -1210,9 +1463,11 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
             close(p_err[0]);
             close(p_err[1]);
         }
-        execv(exe, (char *const *)argv);
+        if (clean_env) execve(exe, (char *const *)argv, clean_env);
+        else execv(exe, (char *const *)argv);
         _exit(127);
     }
+    free(clean_env);
 
     c->owns_process = 1;
     c->pid = (int)pid;
@@ -1324,8 +1579,8 @@ int bw_cdp_launch(BwCdp *c,
     if (cdp_url && cdp_url[0]) {
         char ws_url[1024];
         if (strncmp(cdp_url, "http://", 7) == 0 || strncmp(cdp_url, "https://", 8) == 0) {
-            if (!resolve_http_cdp_url(cdp_url, ws_url, sizeof(ws_url), timeout_ms > 0 ? timeout_ms : 10000)) {
-                snprintf(err_buf, err_cap, "Failed to resolve CDP /json/version from %s", cdp_url);
+            if (!resolve_http_cdp_url(cdp_url, ws_url, sizeof(ws_url),
+                                      timeout_ms > 0 ? timeout_ms : 10000, err_buf, err_cap)) {
                 return 0;
             }
         } else {
@@ -1336,8 +1591,13 @@ int bw_cdp_launch(BwCdp *c,
 
     char exe[1024];
     int is_blood = 0;
-    if (!bw_discover_browser(engine, exec_override, exe, sizeof(exe), &is_blood)) {
-        snprintf(err_buf, err_cap, "No browser executable found for engine '%s'", (engine && engine[0]) ? engine : "auto");
+    const char *eng = (engine && engine[0]) ? engine : "auto";
+    if (strcmp(eng, "auto") != 0 && strcmp(eng, "chromium") != 0 && strcmp(eng, "blood") != 0) {
+        snprintf(err_buf, err_cap, "Unknown engine: %s (expected auto, chromium, or blood)", eng);
+        return 0;
+    }
+    if (!bw_discover_browser(eng, exec_override, exe, sizeof(exe), &is_blood)) {
+        snprintf(err_buf, err_cap, "No browser executable found for engine '%s'", eng);
         return 0;
     }
     return launch_local_browser(c, exe, is_blood, headless, low_memory,
@@ -1346,8 +1606,9 @@ int bw_cdp_launch(BwCdp *c,
 
 void bw_cdp_close(BwCdp *c) {
     if (!c) return;
-    if (c->connected && !c->disconnected) {
-        // Best-effort Browser.close
+    // CRITICAL: Only send Browser.close if WE spawned the browser!
+    // Never terminate an external user browser attached via cdpUrl!
+    if (c->owns_process && c->connected && !c->disconnected) {
         char dummy[64];
         int64_t bid = bw_cdp_send_async(c, NULL, "Browser.close", "{}", dummy, sizeof(dummy));
         if (bid > 0) bw_cdp_forget_id(c, bid);

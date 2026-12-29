@@ -11,6 +11,7 @@ typedef struct {
     char            session_id[128];
     char            frame_id[128];
     char            url[4096];
+    char            title[1024];
     int             attached;
     int             closed;
     BwAriaSnapshot  last_snap;
@@ -51,11 +52,15 @@ typedef struct {
     char            nav_last_loader[128];
 } BwSession;
 
+typedef int (*BwCancelCheckFn)(void *ud, const char *session_name);
+
 typedef struct {
     BwSession     **sessions;
     size_t          count;
     size_t          cap;
     char            profile_dir[1024];
+    BwCancelCheckFn cancel_cb;
+    void           *cancel_ud;
 } BwEngine;
 
 void bw_engine_init(BwEngine *e, const char *profile_dir);
