@@ -1043,15 +1043,9 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         snprintf(s->opt_cdp_url, sizeof(s->opt_cdp_url), "%s", cdp_u ? cdp_u : "");
         s->opt_headless = headless;
 
-        // Startup-URL overlap for fresh ephemeral local launches on http(s) URLs!
-        const char *init_u = NULL;
-        if ((!cdp_u || !cdp_u[0]) && (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0)) {
-            init_u = url;
-        }
-
         if (!bw_cdp_launch(&s->cdp, s->opt_engine, exec_p, cdp_u, headless, low_mem,
                            e->profile_dir[0] ? e->profile_dir : NULL,
-                           init_u, timeout_ms, err, err_cap)) {
+                           NULL, timeout_ms, err, err_cap)) {
             free(s);
             return 0;
         }
@@ -1071,7 +1065,8 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
                                      "{\"discover\":true}", timeout_ms, err, err_cap);
             if (dt) bw_json_free(dt);
         } else {
-            // Fresh isolated temp profile: enable target discovery & grab initial page target!
+            // Fresh isolated temp profile: enable target discovery & reuse initial about:blank page target
+            // so we avoid an extra createTarget RTT while still performing exactly one clean Page.navigate!
             int64_t id_disc = bw_cdp_send_async(&s->cdp, NULL, "Target.setDiscoverTargets",
                                                 "{\"discover\":true}", err, err_cap);
             int64_t id_get  = bw_cdp_send_async(&s->cdp, NULL, "Target.getTargets", "{}", err, err_cap);
@@ -1088,7 +1083,6 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
                             if (tid[0]) {
                                 BwTab *t = session_add_tab(s, tid);
                                 if (t && !s->active_tab) s->active_tab = t;
-                                if (init_u) used_initial_url = 1;
                                 break;
                             }
                         }
@@ -1428,22 +1422,25 @@ static int do_eval(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         const BwJson *res = bw_json_get(r, "result");
         const BwJson *unser = bw_json_get(res, "unserializableValue");
         const BwJson *val = bw_json_get(res, "value");
-        bw_buf_puts(out, "{\"value\":");
+    const BwJson *rtype = bw_json_get(res, "type");
         if (unser && unser->type == BW_J_STR) {
+            bw_buf_puts(out, "{\"value\":");
             size_t ul = unser->u.str.len;
             if (ul > 1 && unser->u.str.s[ul - 1] == 'n') {
-                // BigInt -> string matching session.js / daemon.js serializeResponse!
                 bw_buf_put_json_str(out, unser->u.str.s, ul - 1);
             } else {
-                // NaN / Infinity / -Infinity -> JSON null
                 bw_buf_puts(out, "null");
             }
+            bw_buf_putc(out, '}');
         } else if (val) {
+            bw_buf_puts(out, "{\"value\":");
             bw_json_serialize(val, out);
+            bw_buf_putc(out, '}');
+        } else if (rtype && rtype->type == BW_J_STR && strcmp(rtype->u.str.s, "undefined") == 0) {
+            bw_buf_puts(out, "{}");
         } else {
-            bw_buf_puts(out, "null");
+            bw_buf_puts(out, "{\"value\":null}");
         }
-        bw_buf_putc(out, '}');
         bw_json_free(r);
         return 1;
     }

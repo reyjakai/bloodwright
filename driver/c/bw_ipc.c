@@ -285,6 +285,12 @@ static int64_t try_single_rpc(const char *dir, const char *req_id, const char *m
         return -1;
     }
 #else
+    struct stat dst;
+    if (lstat(dir, &dst) != 0) return -1;
+    if (!S_ISDIR(dst.st_mode) || dst.st_uid != getuid() || (dst.st_mode & 0077)) {
+        set_err("Daemon directory must be a private directory owned by the current user");
+        return -2;
+    }
     char sock_path[1024];
     snprintf(sock_path, sizeof(sock_path), "%s/daemon.sock", dir);
     bw_sock_t s = socket(AF_UNIX, SOCK_STREAM, 0);
