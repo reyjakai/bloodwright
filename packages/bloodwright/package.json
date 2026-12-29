@@ -75,6 +75,7 @@
     "direct-session.js",
     "runner.js",
     "runner.d.ts",
+    "runner-aria.js",
     "runner-loader.js",
     "runner-page.js",
     "playwright-peer.js",

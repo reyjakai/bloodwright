@@ -19,17 +19,26 @@ const npmPath = process.env.npm_execpath;
 const npm = (cwd, ...args) => npmPath
   ? exec(process.execPath, [npmPath, ...args], { cwd, timeout: 30_000 })
   : exec('npm', args, { cwd, timeout: 30_000 });
+const depNames = Object.keys(lockfile.packages[''].dependencies ?? {});
 let root;
 let tarball;
+let depTarballs = [];
 let without;
+
+async function packLocal(dir, dest) {
+  const { stdout } = await npm(dir, 'pack', '--json', '--ignore-scripts', '--pack-destination', dest);
+  const packed = JSON.parse(stdout);
+  const info = Array.isArray(packed) ? packed[0] : Object.values(packed)[0];
+  return join(dest, info.filename);
+}
 
 before(async () => {
   root = await mkdtemp(join(tmpdir(), 'bloodwright-install-'));
-  const { stdout } = await npm(packageDir, 'pack', '--json', '--ignore-scripts', '--pack-destination', root);
-  tarball = join(root, JSON.parse(stdout)[0].filename);
+  tarball = await packLocal(packageDir, root);
+  depTarballs = await Promise.all(depNames.map(name => packLocal(join(packageDir, 'node_modules', name), root)));
   without = join(root, 'without-playwright');
   await mkdir(without);
-  await npm(without, 'install', '--offline', '--ignore-scripts', '--no-audit', tarball);
+  await npm(without, 'install', '--offline', '--ignore-scripts', '--no-audit', tarball, ...depTarballs);
 });
 after(async () => { if (root) await rm(root, { recursive: true, force: true }); });
 
@@ -92,9 +101,9 @@ test('installs with no Playwright packages and gives adapter install instruction
 test('packed adapters retain all named exports with their Playwright peers installed', async () => {
   const withPeers = join(root, 'with-playwright');
   await mkdir(withPeers);
-  const peers = ['playwright', 'playwright-core', '@playwright/test']
-    .map(name => lockfile.packages['node_modules/' + name].resolved);
-  await npm(withPeers, 'install', '--offline', '--ignore-scripts', '--no-audit', tarball, ...peers);
+  const peers = await Promise.all(['playwright', 'playwright-core', '@playwright/test']
+    .map(name => packLocal(join(packageDir, 'node_modules', name), root)));
+  await npm(withPeers, 'install', '--offline', '--ignore-scripts', '--no-audit', tarball, ...depTarballs, ...peers);
   await evaluate(withPeers, `
     import assert from 'node:assert/strict';
     for (const [entry, peer] of [['bloodwright-core', 'playwright'], ['bloodwright-core/test', '@playwright/test']]) {
