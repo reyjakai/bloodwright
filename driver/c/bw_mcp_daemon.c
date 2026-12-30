@@ -61,7 +61,7 @@ static void bw_cv_broadcast(bw_cond_t *c) { pthread_cond_broadcast(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { pthread_cond_wait(c, m); }
 #endif
 
-#define BW_APP_VERSION "0.6.0"
+#define BW_APP_VERSION "0.7.0"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16

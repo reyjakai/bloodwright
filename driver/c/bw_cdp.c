@@ -1949,6 +1949,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         args[argc++] = "--window-size=1280,720";
         if (headless) {
             args[argc++] = "--disable-gpu";
+            args[argc++] = "--disable-renderer-accessibility";
             args[argc++] = "--hide-scrollbars";
             args[argc++] = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
         }
@@ -2326,6 +2327,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         argv[argc++] = "--window-size=1280,720";
         if (headless) {
             argv[argc++] = "--disable-gpu";
+            argv[argc++] = "--disable-renderer-accessibility";
             argv[argc++] = "--hide-scrollbars";
             argv[argc++] = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
         }

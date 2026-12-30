@@ -490,12 +490,25 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
     return launchDirect({ ...launchOptions, timeout: launchTimeout }, shutdown.signal);
   })();
   if (eagerBrowser && !shutdown.signal.aborted) void getBrowser().catch(() => {});
-  function wrapContext(client, browserContextId, pageOptions = {}) {
+  function samePageOptions(a, b) {
+    if (!a || !b) return false;
+    if (a.timeout !== b.timeout || a.baseURL !== b.baseURL || a.colorScheme !== b.colorScheme || a.reducedMotion !== b.reducedMotion) return false;
+    if (a.viewport === b.viewport) return true;
+    if (!a.viewport || !b.viewport) return false;
+    return a.viewport.width === b.viewport.width && a.viewport.height === b.viewport.height;
+  }
+  function wrapContext(client, browserContextId, pageOptions = {}, prewarmedPage = null) {
     const pages = new Set();
+    let readyPage = prewarmedPage;
     let closing;
     const context = {
       browser: () => browserValue,
       async newPage() {
+        if (readyPage) {
+          const page = readyPage;
+          readyPage = null;
+          return page;
+        }
         const page = await Page.create(
           client, browserContextId, {
             timeout, sharedBrowser: !!sharedBrowser,
@@ -509,11 +522,16 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
       },
       close() {
         return closing ??= (async () => {
+          readyPage = null;
           for (const page of pages) page.dispose();
           await client.send('Target.disposeBrowserContext', { browserContextId });
         })();
       },
     };
+    if (readyPage) {
+      pages.add(readyPage);
+      readyPage.context = () => context;
+    }
     return context;
   }
   const browserValue = {
@@ -539,12 +557,27 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
     pendingDisposals.add(p);
     if (gate) await gate;
   }
-  function startPrewarmContext() {
+  function startPrewarmContext(nextPageOptions = null) {
     if (!browser || prewarmedCtx || closingBrowser || shutdown.signal.aborted) return;
+    const allowPage = launchOptions.headless !== false && Boolean(nextPageOptions);
     const promise = (async () => {
       const client = await getBrowser();
       const { browserContextId } = await client.send('Target.createBrowserContext', { disposeOnDetach: true });
-      return { client, browserContextId };
+      if (!allowPage || closingBrowser || shutdown.signal.aborted) {
+        return { client, browserContextId, page: null, pageOptions: null };
+      }
+      try {
+        const page = await Page.create(
+          client, browserContextId, {
+            timeout, sharedBrowser: !!sharedBrowser,
+            engine: launchOptions.engine, executablePath: launchOptions.executablePath,
+            ...nextPageOptions,
+          }, () => runtime.getStore(),
+        );
+        return { client, browserContextId, page, pageOptions: nextPageOptions };
+      } catch {
+        return { client, browserContextId, page: null, pageOptions: null };
+      }
     })();
     promise.catch(() => {});
     prewarmedCtx = promise;
@@ -553,7 +586,16 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
     if (!prewarmedCtx) return null;
     const promise = prewarmedCtx;
     prewarmedCtx = null;
-    return promise.then(({ client, browserContextId }) => wrapContext(client, browserContextId, pageOptions));
+    return promise.then(async ({ client, browserContextId, page, pageOptions: warmOpts }) => {
+      if (page && samePageOptions(warmOpts, pageOptions)) {
+        return wrapContext(client, browserContextId, pageOptions, page);
+      }
+      if (page) {
+        page.dispose();
+        await client.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+      }
+      return wrapContext(client, browserContextId, pageOptions, null);
+    });
   }
   async function drainPrewarmAndDisposals() {
     closingBrowser = true;
@@ -562,7 +604,8 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
         const promise = prewarmedCtx;
         prewarmedCtx = null;
         try {
-          const { client, browserContextId } = await promise;
+          const { client, browserContextId, page } = await promise;
+          page?.dispose();
           await client.send('Target.disposeBrowserContext', { browserContextId });
         } catch {
           // Ignore speculative prewarm failure if the spare context was never used.
@@ -596,7 +639,7 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
     }
   }
 
-  function testScope(entry, info, canPrewarmNext = false, syncDispose = false) {
+  function testScope(entry, info, canPrewarmNext = false, syncDispose = false, nextPageOptions = null) {
     const cache = new Map();
     const instances = [];
     let context, opening, page;
@@ -609,12 +652,12 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
           const hit = takePrewarmedContext(pageOptions);
           if (hit) {
             context = await hit;
-            if (canPrewarmNext) startPrewarmContext();
+            if (canPrewarmNext) startPrewarmContext(nextPageOptions);
             return context;
           }
         }
         context = await browserFixture.newContext(pageOptions);
-        if (canPrewarm && canPrewarmNext) startPrewarmContext();
+        if (canPrewarm && canPrewarmNext) startPrewarmContext(nextPageOptions);
         return context;
       }));
     }
@@ -722,9 +765,9 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
     checkErrors(errors);
   }
 
-  async function run(entry, info, canPrewarmNext = false, syncDispose = false) {
+  async function run(entry, info, canPrewarmNext = false, syncDispose = false, nextPageOptions = null) {
     const { groups, body, name } = entry;
-    const scope = testScope(entry, info, canPrewarmNext, syncDispose);
+    const scope = testScope(entry, info, canPrewarmNext, syncDispose, nextPageOptions);
     await withTimeout(async () => {
       await scope.auto('worker');
       for (const group of groups) {
@@ -779,6 +822,16 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
         shutdown.signal.throwIfAborted();
         const nextEntry = cases[i + 1];
         const canPrewarmNext = nextEntry ? entryNeedsBrowser(nextEntry) : Boolean(cases.hasMore);
+        let nextPageOptions = null;
+        if (canPrewarmNext && launchOptions.headless !== false) {
+          if (nextEntry) {
+            if (!nextEntry.fixtures.has('browser') && !nextEntry.fixtures.has('context')) {
+              nextPageOptions = Object.assign({ timeout }, ...nextEntry.groups.map(group => group.options));
+            }
+          } else if (cases.hasMore && !entry.fixtures.has('browser') && !entry.fixtures.has('context')) {
+            nextPageOptions = Object.assign({ timeout }, ...entry.groups.map(group => group.options));
+          }
+        }
         const willRunAfterAll = entry.groups.some(group => remaining.get(group) === 1 && group.hooks.afterAll.length > 0);
         const info = {
           workerIndex, parallelIndex: workerIndex, title: entry.title, titlePath: [...entry.titlePath],
@@ -786,7 +839,7 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
         };
         let result;
         const began = performance.now();
-        try { await run(entry, info, canPrewarmNext, willRunAfterAll); result = { name: entry.name, status: 'passed' }; }
+        try { await run(entry, info, canPrewarmNext, willRunAfterAll, nextPageOptions); result = { name: entry.name, status: 'passed' }; }
         catch (error) { result = failure(entry.name, error); }
         const duration = Math.round(performance.now() - began);
         for (const group of [...entry.groups].reverse()) {

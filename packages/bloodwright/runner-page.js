@@ -123,7 +123,11 @@ function buildMotionTrackerSource(ev) {
       return _apply.call(_ci, this == null ? window : this, arguments);
     };
   }
-  window.addEventListener('scroll', () => { lastScrollAt = _now(); }, { capture: true, passive: true });
+  window.addEventListener('scroll', ev => {
+    const t = ev && ev.target;
+    if (t && t.nodeType === 1 && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
+    lastScrollAt = _now();
+  }, { capture: true, passive: true });
   document.addEventListener(${ei}, () => { internalDepth++; });
   document.addEventListener(${eo}, () => { if (internalDepth > 0) internalDepth--; });
   document.addEventListener(${p}, ev => { _pd.call(ev); });
@@ -489,57 +493,57 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     }
     return sawTracked ? 1 : 0;
   };
+  const finishStability = stable => {
+    if (!el.isConnected) return { count: 0 };
+    if (!stable) return blocked('element position not stable');
+    if (!visible(el)) return blocked('element not visible');
+    if (operation !== 'hover' && !enabled(el)) return blocked('element disabled');
+    return { ...hitTest(clickPoint(stable)), box: stable };
+  };
   const animBefore = hasAnim(el);
   const treeMotion = probeTreeMotion(el);
-  let stable;
   if (!scrolled && !animBefore && treeMotion === 1) {
-    stable = box();
-  } else {
-    const enterInt = () => { if (motionEv) document.dispatchEvent(new Event(motionEv + '_i')); };
-    const exitInt = () => { if (motionEv) document.dispatchEvent(new Event(motionEv + '_o')); };
-    const internalRaf = cb => { enterInt(); try { return requestAnimationFrame(cb); } finally { exitInt(); } };
-    const internalSt = (cb, ms) => { enterInt(); try { return setTimeout(cb, ms); } finally { exitInt(); } };
-    stable = await new Promise(resolve => {
-      // When motion tracker proved active motion (treeMotion === -1), always require 2 full rAFs
-      // (catches setTimeout(12ms) / rAF / setInterval animations). When tracker is absent (treeMotion === 0,
-      // e.g. setContent without goto), preserve the 1-rAF initialBox path.
-      const initialBox = (!scrolled && !animBefore && treeMotion === 0) ? box() : undefined;
-      const timer = remaining === undefined ? undefined : internalSt(() => {
-        cancelAnimationFrame(frame);
-        resolve();
-      }, Math.max(0, remaining));
-      const compare = first => {
-        const second = box();
-        if (!sameBox(first, second)) {
-          clearTimeout(timer);
-          resolve(undefined);
-          return;
-        }
-        if (initialBox && hasAnim(el)) {
-          frame = internalRaf(() => {
-            clearTimeout(timer);
-            const third = box();
-            resolve(sameBox(second, third) ? third : undefined);
-          });
-          return;
-        }
-        clearTimeout(timer);
-        resolve(second);
-      };
-      let frame = internalRaf(() => {
-        if (initialBox) compare(initialBox);
-        else {
-          const first = box();
-          frame = internalRaf(() => compare(first));
-        }
-      });
-    });
+    return finishStability(box());
   }
-  if (!el.isConnected) return { count: 0 };
-  if (!stable) return blocked('element position not stable');
-  if (!visible(el)) return blocked('element not visible');
-  if (operation !== 'hover' && !enabled(el)) return blocked('element disabled');
-  return { ...hitTest(clickPoint(stable)), box: stable };
+  const enterInt = () => { if (motionEv) document.dispatchEvent(new Event(motionEv + '_i')); };
+  const exitInt = () => { if (motionEv) document.dispatchEvent(new Event(motionEv + '_o')); };
+  const internalRaf = cb => { enterInt(); try { return requestAnimationFrame(cb); } finally { exitInt(); } };
+  const internalSt = (cb, ms) => { enterInt(); try { return setTimeout(cb, ms); } finally { exitInt(); } };
+  return new Promise(resolve => {
+    // When motion tracker proved active motion (treeMotion === -1), always require 2 full rAFs
+    // (catches setTimeout(12ms) / rAF / setInterval animations). When tracker is absent (treeMotion === 0,
+    // e.g. setContent without goto), preserve the 1-rAF initialBox path.
+    const initialBox = (!scrolled && !animBefore && treeMotion === 0) ? box() : undefined;
+    const timer = remaining === undefined ? undefined : internalSt(() => {
+      cancelAnimationFrame(frame);
+      resolve();
+    }, Math.max(0, remaining));
+    const compare = first => {
+      const second = box();
+      if (!sameBox(first, second)) {
+        clearTimeout(timer);
+        resolve(undefined);
+        return;
+      }
+      if (initialBox && hasAnim(el)) {
+        frame = internalRaf(() => {
+          clearTimeout(timer);
+          const third = box();
+          resolve(sameBox(second, third) ? third : undefined);
+        });
+        return;
+      }
+      clearTimeout(timer);
+      resolve(second);
+    };
+    let frame = internalRaf(() => {
+      if (initialBox) compare(initialBox);
+      else {
+        const first = box();
+        frame = internalRaf(() => compare(first));
+      }
+    });
+  }).then(finishStability);
 }
 
 function textQuery(value, exact = false) {
@@ -582,6 +586,19 @@ class Mouse {
   }
 
   async click(x, y, { button, clickCount = 1, delay: hold = 0 } = {}) {
+    const btn = button === undefined ? 'left' : button;
+    if (!hold && clickCount === 1 && Object.hasOwn(buttonBits, btn)) {
+      const moveBtn = Object.keys(buttonBits).find(name => this.#buttons & buttonBits[name]) ?? 'none';
+      this.#x = x;
+      this.#y = y;
+      const p1 = this.#dispatch('mouseMoved', { button: moveBtn });
+      this.#buttons |= buttonBits[btn];
+      const p2 = this.#dispatch('mousePressed', { button: btn, clickCount: 1 });
+      this.#buttons &= ~buttonBits[btn];
+      const p3 = this.#dispatch('mouseReleased', { button: btn, clickCount: 1 });
+      await Promise.all([p1, p2, p3]);
+      return;
+    }
     await this.move(x, y);
     for (let count = 1; count <= clickCount; count++) {
       await this.down({ button, clickCount: count });
@@ -696,6 +713,7 @@ export class Page extends DirectPage {
       return page;
     } catch (error) {
       page.dispose();
+      await client.send('Target.closeTarget', { targetId }).catch(() => {});
       throw error;
     }
   }

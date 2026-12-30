@@ -1397,8 +1397,67 @@ test('v0.6.0 runner supports page.route, dialog events, locator.setInputFiles, a
       await assert.rejects(() => page.locator('#up').setInputFiles([f1, f2]), /Non-multiple/);
       await assert.rejects(() => page.locator('#go').setInputFiles(f1), /not an HTMLInputElement of type file/);
       await assert.rejects(() => page.locator('#up').setInputFiles(''), TypeError);
+
+      // v0.7.0: <input> horizontal scroll preserves zero-rAF static fast path (0 rAFs observed)
+      await page.evaluate(() => {
+        const inp = document.createElement('input');
+        inp.id = 'tiny-in'; inp.style.width = '30px';
+        document.body.appendChild(inp);
+        const orig = window.requestAnimationFrame;
+        window.__v7Rafs = 0;
+        window.requestAnimationFrame = cb => { window.__v7Rafs++; return orig(cb); };
+      });
+      await page.locator('#tiny-in').type('0123456789abcdefghijklmnopqrstuvwxyz0123456789');
+      await page.evaluate(() => { window.__v7Rafs = 0; });
+      await page.locator('#go').click();
+      assert.equal(await page.evaluate('window.__go'), 2);
+      assert.equal(await page.evaluate('window.__v7Rafs'), 0);
+
+      // v0.7.0: Mouse.click pipelined fast path preserves exact event order, button validation & dialog handling
+      await page.evaluate(() => {
+        const b = document.getElementById('go');
+        window.__mEvs = [];
+        for (const t of ['mousemove', 'mousedown', 'mouseup', 'click']) {
+          b.addEventListener(t, e => window.__mEvs.push(t + ':' + e.button));
+        }
+      });
+      const box = await page.evaluate(() => {
+        const r = document.getElementById('go').getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      });
+      await page.mouse.click(box.x, box.y);
+      assert.deepEqual(await page.evaluate('window.__mEvs'), ['mousemove:0', 'mousedown:0', 'mouseup:0', 'click:0']);
+      await assert.rejects(() => page.mouse.click(box.x, box.y, { button: null }), /Invalid parameters/i);
+    });
+
+    test.describe('v0.7.0 prewarm option mismatch & context lifecycle', () => {
+      test.use({ viewport: { width: 640, height: 480 }, colorScheme: 'dark' });
+      test('applies dark 640x480 despite previous default prewarm', async ({ page }) => {
+        await page.goto(${JSON.stringify(url)});
+        const vp = await page.evaluate(() => ({
+          w: window.innerWidth, h: window.innerHeight,
+          dark: window.matchMedia('(prefers-color-scheme: dark)').matches,
+        }));
+        assert.deepEqual(vp, { w: 640, h: 480, dark: true });
+      });
+    });
+
+    test.describe('v0.7.0 viewport null & multi-page context lifecycle', () => {
+      test.use({ viewport: null });
+      test('handles viewport:null and context.newPage() called twice', async ({ context }) => {
+        const p1 = await context.newPage();
+        const p2 = await context.newPage();
+        assert.notEqual(p1, p2);
+        await p1.goto(${JSON.stringify(url)});
+        await p2.goto(${JSON.stringify(url)});
+        await expect(p1.locator('#go')).toHaveText('Go');
+        await expect(p2.locator('#go')).toHaveText('Go');
+      });
+      test('handles context.close() without calling newPage()', async ({ context }) => {
+        await context.close();
+      });
     });
   `, 'v060.spec.ts');
   const res = await run(path, '--executable-path', executablePath);
-  assert.match(res.stdout, /1 passed, 0 failed, 0 skipped/);
+  assert.match(res.stdout, /4 passed, 0 failed, 0 skipped/);
 });

@@ -1130,7 +1130,9 @@ static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_na
     snprintf(t->session_id, sizeof(t->session_id), "%s", sid);
     bw_json_free(r);
 
-    // Build addScriptToEvaluateOnNewDocument params JSON with per-session random motion event token
+    // Build addScriptToEvaluateOnNewDocument params JSON with per-session random motion event token.
+    // Pre-registering __bw_rt in Chromium's browser process avoids per-navigation WS transfer and
+    // Page.createIsolatedWorld RTT on the first snapshot/action!
     session_ensure_motion_ev(s);
     char *rt_src = bw_dup_with_motion_ev(BW_RUNTIME_JS, s->motion_ev);
     char *mt_src = bw_dup_with_motion_ev(BW_MOTION_TRACKER_JS, s->motion_ev);
@@ -2509,20 +2511,22 @@ static BwJson *frame_rt_eval_ensure(BwSession *s, BwTab *t, const BwFrameTarget 
             session_ensure_motion_ev(s);
             char *rt_src = bw_dup_with_motion_ev(BW_RUNTIME_JS, s->motion_ev);
             if (!rt_src) { snprintf(err, err_cap, "Out of memory"); return NULL; }
-            BwJson *inj = sid_eval_ctx(s, ft->session_id, rt_src, cid, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
+            BwBuf fused;
+            bw_buf_init(&fused, strlen(rt_src) + strlen(call_expr) + 16);
+            int fok = (fused.data != NULL) &&
+                      bw_buf_puts(&fused, "((") &&
+                      bw_buf_puts(&fused, rt_src) &&
+                      bw_buf_puts(&fused, "),(") &&
+                      bw_buf_puts(&fused, call_expr) &&
+                      bw_buf_puts(&fused, "))");
             free(rt_src);
-            if (!inj) {
-                if (attempt < 2 && !t->closed && !s->cdp.disconnected &&
-                    (strstr(err, "Cannot find context") || strstr(err, "Execution context was destroyed"))) {
-                    frame_set_rt_cid(t, ft, 0);
-                    err[0] = '\0';
-                    bw_cdp_poll(&s->cdp, 10);
-                    continue;
-                }
+            if (!fok || !fused.data) {
+                bw_buf_free(&fused);
+                snprintf(err, err_cap, "Out of memory");
                 return NULL;
             }
-            bw_json_free(inj);
-            r = sid_eval_ctx(s, ft->session_id, call_expr, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
+            r = sid_eval_ctx(s, ft->session_id, fused.data, cid, await_promise, 1, rem_timeout_ms(until, timeout_ms), err, err_cap);
+            bw_buf_free(&fused);
             if (!r && attempt < 2 && !t->closed && !s->cdp.disconnected &&
                 (strstr(err, "Cannot find context") || strstr(err, "Execution context was destroyed"))) {
                 frame_set_rt_cid(t, ft, 0);
@@ -2648,6 +2652,8 @@ static void session_destroy(BwSession *s) {
     free(s);
 }
 
+static void bw_warm_pool_nudge(BwWarmPool *pool);
+
 static int engine_retire(BwEngine *e, const char *name) {
     for (size_t i = 0; i < e->count; i++) {
         if (strcmp(e->sessions[i]->name, name) == 0) {
@@ -2655,6 +2661,7 @@ static int engine_retire(BwEngine *e, const char *name) {
             for (size_t j = i + 1; j < e->count; j++) e->sessions[j - 1] = e->sessions[j];
             e->count--;
             session_destroy(dead);
+            if (e->warm_pool) bw_warm_pool_nudge(e->warm_pool);
             return 1;
         }
     }
@@ -2735,6 +2742,8 @@ struct BwWarmPool {
     char       engine_hint[32];
     BwSession *standby;
     int        warming;
+    int        need_now;
+    double     refill_after_ms;
     int        shutdown;
 #ifdef _WIN32
     CRITICAL_SECTION   mu;
@@ -2747,6 +2756,27 @@ struct BwWarmPool {
     int                has_thread;
 #endif
 };
+
+static void bw_warm_pool_nudge(BwWarmPool *pool) {
+    if (!pool) return;
+#ifdef _WIN32
+    EnterCriticalSection(&pool->mu);
+    if (!pool->shutdown && !pool->standby && !pool->warming && pool->refill_after_ms > 0.0) {
+        pool->need_now = 1;
+        pool->refill_after_ms = 0.0;
+        WakeAllConditionVariable(&pool->cv);
+    }
+    LeaveCriticalSection(&pool->mu);
+#else
+    pthread_mutex_lock(&pool->mu);
+    if (!pool->shutdown && !pool->standby && !pool->warming && pool->refill_after_ms > 0.0) {
+        pool->need_now = 1;
+        pool->refill_after_ms = 0.0;
+        pthread_cond_broadcast(&pool->cv);
+    }
+    pthread_mutex_unlock(&pool->mu);
+#endif
+}
 
 static int warm_pool_cancel_cb(void *ud) {
     BwWarmPool *p = (BwWarmPool *)ud;
@@ -2816,6 +2846,42 @@ static BwSession *warm_launch_one(BwWarmPool *pool) {
         session_destroy(s);
         return NULL;
     }
+    // Pre-warm Blink's per-process DirectWrite/FreeType FontCache + LayoutNG + form control
+    // theme in standby WITHOUT navigating away from untouched about:blank (zero origin lock,
+    // zero leftover DOM nodes, saves ~7-10ms on the very first real HTTP page load!).
+    if (!s->cdp.is_blood) {
+        static const char *kWarmRendererJs =
+            "(() => {"
+            "  try {"
+            "    if (typeof OffscreenCanvas === 'function') {"
+            "      const c = new OffscreenCanvas(16, 16).getContext('2d');"
+            "      if (c) {"
+            "        for (const f of ['16px serif','700 24px serif','14px sans-serif','700 14px sans-serif',"
+            "'14px monospace','14px system-ui','700 14px system-ui','14px \"Segoe UI\"','700 14px \"Segoe UI\"',"
+            "'14px Arial','700 14px Arial','16px \"Times New Roman\"','700 16px \"Times New Roman\"']) {"
+            "          c.font = f; c.measureText('Hello World 0123456789');"
+            "        }"
+            "      }"
+            "    }"
+            "    if (document && document.body) {"
+            "      const d = document.createElement('div');"
+            "      d.innerHTML = '<h1>H</h1><p>p<b>b</b><code>c</code></p><form><input value=\"x\"><input type=\"checkbox\"><button>B</button><select><option>O</option></select></form><table><tr><th>H</th><td>D</td></tr></table>';"
+            "      document.body.appendChild(d);"
+            "      void d.offsetHeight;"
+            "      d.remove();"
+            "    }"
+            "  } catch {}"
+            "  return 1;"
+            "})()";
+        char werr[128] = {0};
+        BwJson *wr = tab_eval_raw(s, t, kWarmRendererJs, 0, 1, 5000, werr, sizeof(werr));
+        if (!wr || s->cdp.disconnected || t->closed) {
+            if (wr) bw_json_free(wr);
+            session_destroy(s);
+            return NULL;
+        }
+        bw_json_free(wr);
+    }
     return s;
 }
 
@@ -2829,19 +2895,58 @@ static void *warm_pool_thread_main(void *arg)
     for (;;) {
 #ifdef _WIN32
         EnterCriticalSection(&pool->mu);
-        while (!pool->shutdown && pool->standby != NULL) {
-            SleepConditionVariableCS(&pool->cv, &pool->mu, INFINITE);
+        for (;;) {
+            if (pool->shutdown) break;
+            if (pool->standby != NULL) {
+                SleepConditionVariableCS(&pool->cv, &pool->mu, INFINITE);
+                continue;
+            }
+            if (!pool->need_now && pool->refill_after_ms > 0.0) {
+                double rem = pool->refill_after_ms - bw_now_ms();
+                if (rem > 0.0) {
+                    DWORD sl = (rem > 5000.0) ? 5000 : (DWORD)ceil(rem);
+                    SleepConditionVariableCS(&pool->cv, &pool->mu, sl);
+                    continue;
+                }
+            }
+            break;
         }
         if (pool->shutdown) { LeaveCriticalSection(&pool->mu); break; }
         pool->warming = 1;
+        pool->need_now = 0;
+        pool->refill_after_ms = 0.0;
         LeaveCriticalSection(&pool->mu);
 #else
         pthread_mutex_lock(&pool->mu);
-        while (!pool->shutdown && pool->standby != NULL) {
-            pthread_cond_wait(&pool->cv, &pool->mu);
+        for (;;) {
+            if (pool->shutdown) break;
+            if (pool->standby != NULL) {
+                pthread_cond_wait(&pool->cv, &pool->mu);
+                continue;
+            }
+            if (!pool->need_now && pool->refill_after_ms > 0.0) {
+                double rem = pool->refill_after_ms - bw_now_ms();
+                if (rem > 0.0) {
+                    long ms = (rem > 5000.0) ? 5000 : (long)ceil(rem);
+                    struct timespec ts;
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+                    clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+                    ts.tv_sec += ms / 1000;
+                    ts.tv_nsec += (ms % 1000) * 1000000L;
+                    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+                    pthread_cond_timedwait(&pool->cv, &pool->mu, &ts);
+                    continue;
+                }
+            }
+            break;
         }
         if (pool->shutdown) { pthread_mutex_unlock(&pool->mu); break; }
         pool->warming = 1;
+        pool->need_now = 0;
+        pool->refill_after_ms = 0.0;
         pthread_mutex_unlock(&pool->mu);
 #endif
 
@@ -2850,6 +2955,7 @@ static void *warm_pool_thread_main(void *arg)
 #ifdef _WIN32
         EnterCriticalSection(&pool->mu);
         pool->warming = 0;
+        pool->need_now = 0;
         if (pool->shutdown || pool->standby != NULL) {
             int stop = pool->shutdown;
             LeaveCriticalSection(&pool->mu);
@@ -2870,6 +2976,7 @@ static void *warm_pool_thread_main(void *arg)
 #else
         pthread_mutex_lock(&pool->mu);
         pool->warming = 0;
+        pool->need_now = 0;
         if (pool->shutdown || pool->standby != NULL) {
             int stop = pool->shutdown;
             pthread_mutex_unlock(&pool->mu);
@@ -2884,7 +2991,11 @@ static void *warm_pool_thread_main(void *arg)
         } else {
             pthread_cond_broadcast(&pool->cv);
             struct timespec ts;
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
             clock_gettime(CLOCK_REALTIME, &ts);
+#endif
             ts.tv_sec += 3;
             pthread_cond_timedwait(&pool->cv, &pool->mu, &ts);
             pthread_mutex_unlock(&pool->mu);
@@ -2915,7 +3026,15 @@ BwWarmPool *bw_warm_pool_create(const char *profile_dir, const char *engine_hint
     }
 #else
     pthread_mutex_init(&pool->mu, NULL);
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&pool->cv, &cattr);
+    pthread_condattr_destroy(&cattr);
+#else
     pthread_cond_init(&pool->cv, NULL);
+#endif
     if (pthread_create(&pool->thread, NULL, warm_pool_thread_main, pool) != 0) {
         pthread_cond_destroy(&pool->cv);
         pthread_mutex_destroy(&pool->mu);
@@ -2963,11 +3082,20 @@ static BwSession *bw_warm_pool_take(BwWarmPool *pool, const char *sname, BwEngin
             }
             s = pool->standby;
             pool->standby = NULL;
+            // Defer standby refill by 350ms so spawning a replacement Chrome never steals
+            // CPU/disk from the newly claimed session's navigation & action burst!
+            pool->need_now = 0;
+            pool->refill_after_ms = bw_now_ms() + 350.0;
             WakeAllConditionVariable(&pool->cv);
             LeaveCriticalSection(&pool->mu);
             break;
         }
-        if (!pool->warming || rem <= 0.0) { LeaveCriticalSection(&pool->mu); break; }
+        if (!pool->warming && pool->refill_after_ms > 0.0 && rem > 0.0) {
+            pool->need_now = 1;
+            pool->refill_after_ms = 0.0;
+            WakeAllConditionVariable(&pool->cv);
+        }
+        if ((!pool->warming && !pool->need_now) || rem <= 0.0) { LeaveCriticalSection(&pool->mu); break; }
         DWORD sl = (rem > 25.0) ? 25 : (DWORD)rem + 1;
         SleepConditionVariableCS(&pool->cv, &pool->mu, sl);
         LeaveCriticalSection(&pool->mu);
@@ -2981,14 +3109,27 @@ static BwSession *bw_warm_pool_take(BwWarmPool *pool, const char *sname, BwEngin
             }
             s = pool->standby;
             pool->standby = NULL;
+            // Defer standby refill by 350ms so spawning a replacement Chrome never steals
+            // CPU/disk from the newly claimed session's navigation & action burst!
+            pool->need_now = 0;
+            pool->refill_after_ms = bw_now_ms() + 350.0;
             pthread_cond_broadcast(&pool->cv);
             pthread_mutex_unlock(&pool->mu);
             break;
         }
-        if (!pool->warming || rem <= 0.0) { pthread_mutex_unlock(&pool->mu); break; }
+        if (!pool->warming && pool->refill_after_ms > 0.0 && rem > 0.0) {
+            pool->need_now = 1;
+            pool->refill_after_ms = 0.0;
+            pthread_cond_broadcast(&pool->cv);
+        }
+        if ((!pool->warming && !pool->need_now) || rem <= 0.0) { pthread_mutex_unlock(&pool->mu); break; }
         long ms = (rem > 25.0) ? 25 : (long)rem + 1;
         struct timespec ts;
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
         clock_gettime(CLOCK_REALTIME, &ts);
+#endif
         ts.tv_nsec += ms * 1000000L;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += ts.tv_nsec / 1000000000L; ts.tv_nsec %= 1000000000L; }
         pthread_cond_timedwait(&pool->cv, &pool->mu, &ts);
@@ -5229,32 +5370,60 @@ static int do_upload(BwEngine *e, const BwJson *params, BwBuf *out, char *err, s
         return 0;
     }
     int64_t ctx_id = s->cdp.is_blood ? 0 : frame_get_rt_cid(t, &ft);
-    BwJson *chk = sid_eval_ctx(s, ft.session_id, "Boolean(globalThis.__bw_rt_v3)", ctx_id, 0, 1,
-                               rem_timeout_ms(until, timeout_ms), err, err_cap);
-    if (!chk) { bw_buf_free(&files_json); tab_unref(t); return 0; }
-    int has_rt = bw_json_bool(bw_json_get(bw_json_get(chk, "result"), "value"), 0);
-    bw_json_free(chk);
-    if (!has_rt) {
+    BwBuf call_part;
+    bw_buf_init(&call_part, strlen(target) + 96);
+    int cok = (call_part.data != NULL) &&
+              bw_buf_puts(&call_part, "globalThis.__bw_rt_v3.resolveFileInput(") &&
+              bw_buf_put_i64(&call_part, ref_num) &&
+              bw_buf_putc(&call_part, ',') &&
+              bw_buf_put_json_cstr(&call_part, target) &&
+              bw_buf_putc(&call_part, ',') &&
+              bw_buf_puts(&call_part, is_plain_css(target) ? "true)" : "false)");
+    if (!cok || !call_part.data) {
+        bw_buf_free(&call_part); bw_buf_free(&files_json); tab_unref(t);
+        snprintf(err, err_cap, "Out of memory");
+        return 0;
+    }
+    // Single-RTT fast path: if __bw_rt_v3 already exists (pre-injected by addScriptToEvaluateOnNewDocument),
+    // call resolveFileInput directly; only fall back to fused injection if __bw_rt_v3 is missing!
+    BwBuf probe;
+    bw_buf_init(&probe, call_part.len + 48);
+    int pok = (probe.data != NULL) &&
+              bw_buf_puts(&probe, "globalThis.__bw_rt_v3?") &&
+              bw_buf_append(&probe, call_part.data, call_part.len) &&
+              bw_buf_puts(&probe, ":null");
+    if (!pok || !probe.data) {
+        bw_buf_free(&probe); bw_buf_free(&call_part); bw_buf_free(&files_json); tab_unref(t);
+        snprintf(err, err_cap, "Out of memory");
+        return 0;
+    }
+    BwJson *er = sid_eval_ctx(s, ft.session_id, probe.data, ctx_id, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
+    bw_buf_free(&probe);
+    if (!er) { bw_buf_free(&call_part); bw_buf_free(&files_json); tab_unref(t); return 0; }
+    if (!bw_json_str(bw_json_get(bw_json_get(er, "result"), "objectId"), "")[0]) {
+        bw_json_free(er);
         session_ensure_motion_ev(s);
         char *rt_src = bw_dup_with_motion_ev(BW_RUNTIME_JS, s->motion_ev);
-        if (!rt_src) { bw_buf_free(&files_json); tab_unref(t); snprintf(err, err_cap, "Out of memory"); return 0; }
-        BwJson *inj = sid_eval_ctx(s, ft.session_id, rt_src, ctx_id, 0, 0,
-                                   rem_timeout_ms(until, timeout_ms), err, err_cap);
+        if (!rt_src) { bw_buf_free(&call_part); bw_buf_free(&files_json); tab_unref(t); snprintf(err, err_cap, "Out of memory"); return 0; }
+        BwBuf fused;
+        bw_buf_init(&fused, strlen(rt_src) + call_part.len + 16);
+        int fok = (fused.data != NULL) &&
+                  bw_buf_puts(&fused, "((") &&
+                  bw_buf_puts(&fused, rt_src) &&
+                  bw_buf_puts(&fused, "),(") &&
+                  bw_buf_append(&fused, call_part.data, call_part.len) &&
+                  bw_buf_puts(&fused, "))");
         free(rt_src);
-        if (!inj) { bw_buf_free(&files_json); tab_unref(t); return 0; }
-        bw_json_free(inj);
+        if (!fok || !fused.data) {
+            bw_buf_free(&fused); bw_buf_free(&call_part); bw_buf_free(&files_json); tab_unref(t);
+            snprintf(err, err_cap, "Out of memory");
+            return 0;
+        }
+        er = sid_eval_ctx(s, ft.session_id, fused.data, ctx_id, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
+        bw_buf_free(&fused);
+        if (!er) { bw_buf_free(&call_part); bw_buf_free(&files_json); tab_unref(t); return 0; }
     }
-    BwBuf expr;
-    bw_buf_init(&expr, strlen(target) + 128);
-    bw_buf_puts(&expr, "globalThis.__bw_rt_v3.resolveFileInput(");
-    bw_buf_put_i64(&expr, ref_num);
-    bw_buf_putc(&expr, ',');
-    bw_buf_put_json_cstr(&expr, target);
-    bw_buf_putc(&expr, ',');
-    bw_buf_puts(&expr, is_plain_css(target) ? "true)" : "false)");
-    BwJson *er = sid_eval_ctx(s, ft.session_id, expr.data, ctx_id, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
-    bw_buf_free(&expr);
-    if (!er) { bw_buf_free(&files_json); tab_unref(t); return 0; }
+    bw_buf_free(&call_part);
     const char *oid = bw_json_str(bw_json_get(bw_json_get(er, "result"), "objectId"), "");
     if (!oid[0]) {
         bw_json_free(er); bw_buf_free(&files_json); tab_unref(t);

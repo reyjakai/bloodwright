@@ -601,7 +601,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
       const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
       assert.equal(i1.result.protocolVersion, '2025-11-25');
-      assert.equal(i1.result.serverInfo.version, '0.6.0');
+      assert.equal(i1.result.serverInfo.version, '0.7.0');
       const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
       assert.equal(i2.result.protocolVersion, '2025-06-18');
       const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
@@ -821,7 +821,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir, BLOODWRIGHT_WARM: '1' });
       try {
         const init = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
-        assert.equal(init.result.serverInfo.version, '0.6.0');
+        assert.equal(init.result.serverInfo.version, '0.7.0');
         // Allow standby Chromium to finish pre-warming
         await new Promise(r => setTimeout(r, 600));
 
@@ -1777,6 +1777,52 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.deepEqual([...pngBytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
       const residue = JSON.parse((await mcp.callTool('browser_eval', { expression: 'Boolean(document.getElementById("__bw_som_overlay"))' })).content[0].text).value;
       assert.equal(residue, false);
+
+      // 7. v0.7.0 regressions: O(1) allRoots cache invalidation on dynamic attachShadow, direct setHTMLUnsafe,
+      //    cross-realm iframe attachShadow, O(N) label forSet parity, and <input> scroll zero-rAF verification.
+      await mcp.callTool('browser_eval', { expression: `(() => {
+        const l = document.createElement('label'); l.setAttribute('for', 'ext-lbl-btn'); l.textContent = 'External Label';
+        const b = document.createElement('button'); b.id = 'ext-lbl-btn';
+        document.body.append(l, b);
+        const inp = document.createElement('input'); inp.id = 'narrow-in'; inp.style.width = '40px';
+        document.body.append(inp);
+        const host = document.createElement('div'); host.id = 'late-shadow-host';
+        document.body.append(host);
+        const sr = host.attachShadow({ mode: 'open' });
+        sr.innerHTML = '<label for="sh-btn">Shadow Labeled</label><button id="sh-btn" onclick="window.__shClicked=true"></button>';
+        if (typeof Element.prototype.setHTMLUnsafe === 'function') {
+          const directHost = document.createElement('div'); directHost.id = 'direct-sethtml-host';
+          document.body.append(directHost);
+          directHost.setHTMLUnsafe('<template shadowrootmode="open"><button id="direct-decl-btn" onclick="window.__directDeclClicked=true">DirectDecl</button></template>');
+        }
+        const ifr = document.createElement('iframe');
+        document.body.append(ifr);
+        const xrHost = document.createElement('div'); xrHost.id = 'xr-host';
+        document.body.append(xrHost);
+        const xsr = ifr.contentWindow.Element.prototype.attachShadow.call(xrHost, { mode: 'open' });
+        xsr.innerHTML = '<button id="xr-btn" onclick="window.__xrClicked=true">XR</button>';
+        const nativeRaf = window.requestAnimationFrame;
+        window.__rafCount = 0;
+        window.requestAnimationFrame = function(cb) { window.__rafCount++; return nativeRaf.call(window, cb); };
+      })()` });
+      const snapV7 = (await mcp.callTool('browser_snapshot', {})).content[0].text;
+      assert.match(snapV7, /button "External Label"/);
+      assert.match(snapV7, /button "Shadow Labeled"/);
+      assert.equal((await mcp.callTool('browser_click', { target: '#sh-btn' })).content[0].text, 'OK');
+      assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__shClicked' })).content[0].text).value, true);
+      assert.equal((await mcp.callTool('browser_click', { target: '#xr-btn' })).content[0].text, 'OK');
+      assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__xrClicked' })).content[0].text).value, true);
+      const hasDirectShadow = JSON.parse((await mcp.callTool('browser_eval', { expression: 'Boolean(document.getElementById("direct-sethtml-host")?.shadowRoot)' })).content[0].text).value;
+      if (hasDirectShadow) {
+        assert.equal((await mcp.callTool('browser_click', { target: '#direct-decl-btn' })).content[0].text, 'OK');
+        assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__directDeclClicked' })).content[0].text).value, true);
+      }
+      // Typing long string in narrow <input> triggers internal scroll WITHOUT tripping 2-rAF wait on #static-btn
+      await mcp.callTool('browser_type', { target: '#narrow-in', text: 'abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz' });
+      await mcp.callTool('browser_eval', { expression: 'window.__rafCount = 0' });
+      assert.equal((await mcp.callTool('browser_click', { target: '#static-btn' })).content[0].text, 'OK');
+      assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__staticClicks' })).content[0].text).value, 2);
+      assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__rafCount' })).content[0].text).value, 0);
 
       await mcp.callTool('browser_close', {});
     } finally {
