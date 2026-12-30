@@ -868,21 +868,22 @@ async function runTimedRunner(cmd, args, cwd, env) {
   let peakMb = 0;
   let peakChromes = 0;
   let alive = true;
+  const stopSample = new AbortController();
   const sampler = (async () => {
     while (alive) {
       const s = isWin ? await sampleTreeMemWin(child.pid) : await sampleTreeMemLinux(child.pid);
       if (s.mb > peakMb) peakMb = s.mb;
       if (s.chromes > peakChromes) peakChromes = s.chromes;
-      await delay(isWin ? 250 : 100);
+      await delay(isWin ? 250 : 100, undefined, { signal: stopSample.signal }).catch(() => {});
     }
   })();
 
   const code = await new Promise((res, rej) => {
     child.on('error', rej);
-    child.on('exit', c => { alive = false; res(c); });
+    child.on('exit', c => { alive = false; stopSample.abort(); res(c); });
   });
-  await sampler;
   const ms = performance.now() - t0;
+  await sampler;
   return { code, ms, peakMb, peakChromes, out, err };
 }
 
