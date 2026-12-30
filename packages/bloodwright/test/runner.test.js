@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -1986,4 +1987,124 @@ test('v0.10.0 runner --threads mode executes in worker_threads with Chrome isola
   assert.equal(isoMatches.length, 2);
   assert.notEqual(isoMatches[0][2], isoMatches[1][2], '--threads without --share-browser must isolate browsers');
   assert.match(isolated.stdout, /2 passed, 0 failed, 0 skipped/);
+});
+
+test('v0.11.0 runner --in-process executes concurrently in one Node process over a single shared Chrome with full isolation', live, async (t) => {
+  const { root } = await spec(t, `
+    import { isMainThread, threadId } from 'node:worker_threads';
+    import { test, expect } from '@playwright/test';
+    test('inproc a', async ({ page }) => {
+      expect(isMainThread).toBe(true);
+      expect(threadId).toBe(0);
+      await page.setContent('<div id="a">InProc-A</div>');
+      await page.evaluate(() => { window.name = 'from-inproc-a'; });
+      console.log('node:' + process.pid + ' chrome:' + page.client.pid);
+      await expect(page.locator('#a')).toHaveText('InProc-A');
+    });
+    test('inproc a2', async ({ page }) => {
+      await page.setContent('<button id="b" onclick="this.textContent=\\'done\\'">go</button>');
+      expect(await page.evaluate(() => window.name)).toBe('');
+      await page.locator('#b').click();
+      await expect(page.locator('#b')).toHaveText('done');
+    });
+  `, 'ip-a.spec.ts');
+  await writeFile(join(root, 'ip-b.spec.ts'), `
+    import { isMainThread, threadId } from 'node:worker_threads';
+    import { test, expect } from '@playwright/test';
+    test.describe.serial('serial group', () => {
+      let seq = 0;
+      test.beforeAll(() => { seq = 10; });
+      test('inproc b1', async ({ page }) => {
+        expect(isMainThread).toBe(true);
+        expect(threadId).toBe(0);
+        seq += 1;
+        expect(seq).toBe(11);
+        await page.setContent('<div id="b">InProc-B</div>');
+        expect(await page.evaluate(() => window.name)).toBe('');
+        console.log('node:' + process.pid + ' chrome:' + page.client.pid);
+        await expect(page.locator('#b')).toHaveText('InProc-B');
+      });
+      test('inproc b2', () => {
+        seq += 1;
+        expect(seq).toBe(12);
+      });
+    });
+  `);
+
+  // 1. --in-process shares one Node PID and one Chrome PID while isolating BrowserContexts & serial suites
+  const res = await run(root, '--workers', '2', '--in-process', '--executable-path', executablePath);
+  assert.match(res.stdout, /4 passed, 0 failed, 0 skipped/);
+  const matches = [...res.stdout.matchAll(/^node:(\d+) chrome:(\d+)$/gm)];
+  assert.equal(matches.length, 2);
+  assert.equal(matches[0][1], matches[1][1], '--in-process must stay in one Node process');
+  assert.equal(matches[0][2], matches[1][2], '--in-process must share one Chrome by default');
+
+  // 2. --in-process --isolate-browsers launches separate Chrome instances per slot
+  const iso = await run(root, '--workers', '2', '--in-process', '--isolate-browsers', '--executable-path', executablePath);
+  assert.match(iso.stdout, /4 passed, 0 failed, 0 skipped/);
+  const isoMatches = [...iso.stdout.matchAll(/^node:(\d+) chrome:(\d+)$/gm)];
+  assert.equal(isoMatches.length, 2);
+  assert.equal(isoMatches[0][1], isoMatches[1][1]);
+  assert.notEqual(isoMatches[0][2], isoMatches[1][2], '--in-process --isolate-browsers must isolate Chrome processes');
+
+  // 3. CLI rejects v0.11.0 test-only flags on non-test commands
+  for (const flag of ['--in-process', '--daemon', '--daemon-stop', '--daemon-status']) {
+    const bad = await exec(process.execPath, [cli, 'open', 'https://example.com', flag]).catch(e => e);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, new RegExp(flag + ' is not valid for open'));
+  }
+});
+
+test('v0.11.0 runner --daemon keeps Node & Chrome warm across runs, cache-busts edited specs/helpers, isolates storage, and stops cleanly', live, async (t) => {
+  const daemonDir = await mkdtemp(join(tmpdir(), 'bw-v011-td-'));
+  t.after(async () => {
+    await exec(process.execPath, [cli, '--daemon-dir', daemonDir, 'test', '--daemon-stop']).catch(() => {});
+    await rm(daemonDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const srv = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><body><h1 id="t">DaemonPage</h1><button id="btn" onclick="localStorage.setItem(\'k\',\'dirty\');this.textContent=\'clicked\'">click</button></body></html>');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const base = `http://127.0.0.1:${srv.address().port}`;
+
+  const { root } = await spec(t, `
+    import { test, expect } from '@playwright/test';
+    import { label } from './helper.ts';
+    test('daemon run', async ({ page }) => {
+      await page.goto(${JSON.stringify(base)});
+      expect(await page.evaluate(() => localStorage.getItem('k'))).toBeNull();
+      await page.locator('#btn').click();
+      await expect(page.locator('#btn')).toHaveText('clicked');
+      console.log('HELPER:' + label + ' CHROME:' + page.client.pid);
+    });
+  `, 'daemon-a.spec.ts');
+  await writeFile(join(root, 'helper.ts'), 'export const label: string = "v1";\n');
+
+  // 1. First run boots the warm test daemon
+  const run1 = await exec(process.execPath, [cli, '--daemon-dir', daemonDir, 'test', root, '--workers', '2', '--daemon', '--executable-path', executablePath]);
+  assert.match(run1.stdout, /1 passed, 0 failed, 0 skipped/);
+  assert.match(run1.stdout, /HELPER:v1 CHROME:(\d+)/);
+  const chrome1 = /CHROME:(\d+)/.exec(run1.stdout)[1];
+
+  // 2. --daemon-status reports running daemon with runsServed=1
+  const st1 = JSON.parse((await exec(process.execPath, [cli, '--daemon-dir', daemonDir, '--json', 'test', '--daemon-status'])).stdout);
+  assert.equal(st1.running, true);
+  assert.equal(st1.runsServed, 1);
+
+  // 3. Edit relative helper.ts between runs -> cache-busting reloads helper.ts AND reuses the SAME warm Chrome PID with ZERO leaked localStorage!
+  await writeFile(join(root, 'helper.ts'), 'export const label: string = "v2";\n');
+  const run2 = await exec(process.execPath, [cli, '--daemon-dir', daemonDir, 'test', root, '--workers', '2', '--daemon', '--executable-path', executablePath]);
+  assert.match(run2.stdout, /1 passed, 0 failed, 0 skipped/);
+  assert.match(run2.stdout, /HELPER:v2 CHROME:(\d+)/);
+  const chrome2 = /CHROME:(\d+)/.exec(run2.stdout)[1];
+  assert.equal(chrome2, chrome1, '--daemon must reuse the warm Chrome process across runs');
+
+  // 4. --daemon-stop shuts down cleanly and --daemon-status reports running=false
+  const stopped = JSON.parse((await exec(process.execPath, [cli, '--daemon-dir', daemonDir, '--json', 'test', '--daemon-stop'])).stdout);
+  assert.equal(stopped.stopped, true);
+  const stAfter = JSON.parse((await exec(process.execPath, [cli, '--daemon-dir', daemonDir, '--json', 'test', '--daemon-status'])).stdout);
+  assert.equal(stAfter.running, false);
 });

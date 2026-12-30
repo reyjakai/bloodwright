@@ -706,7 +706,7 @@ static void on_cdp_event(void *ud, const char *session_id,
             return;
         }
         if (strcmp(type, "page") == 0 && tid[0] && !session_is_target_closed(s, tid)) {
-            if (!s->has_browser_ctx || strcmp(bcid, s->browser_ctx_id) == 0) {
+            if (!s->pending_browser_ctx && (!s->has_browser_ctx || strcmp(bcid, s->browser_ctx_id) == 0)) {
                 BwTab *tab = (strcmp(method, "Target.targetCreated") == 0)
                     ? session_add_tab(s, tid)
                     : session_find_tab_by_target(s, tid);
@@ -2846,6 +2846,44 @@ static int warm_pool_cancel_cb(void *ud) {
     return stop;
 }
 
+static int warm_render_blank(BwSession *s, BwTab *t) {
+    if (!s || !t || s->cdp.is_blood) return 1;
+    // Pre-warm Blink's per-process DirectWrite/FreeType FontCache + LayoutNG + form control
+    // theme in standby WITHOUT navigating away from untouched about:blank (zero origin lock,
+    // zero leftover DOM nodes, saves ~7-10ms on the very first real HTTP page load!).
+    static const char *kWarmRendererJs =
+        "(() => {"
+        "  try {"
+        "    if (typeof OffscreenCanvas === 'function') {"
+        "      const c = new OffscreenCanvas(16, 16).getContext('2d');"
+        "      if (c) {"
+        "        for (const f of ['16px serif','700 24px serif','14px sans-serif','700 14px sans-serif',"
+        "'14px monospace','14px system-ui','700 14px system-ui','14px \"Segoe UI\"','700 14px \"Segoe UI\"',"
+        "'14px Arial','700 14px Arial','16px \"Times New Roman\"','700 16px \"Times New Roman\"']) {"
+        "          c.font = f; c.measureText('Hello World 0123456789');"
+        "        }"
+        "      }"
+        "    }"
+        "    if (document && document.body) {"
+        "      const d = document.createElement('div');"
+        "      d.innerHTML = '<h1>H</h1><p>p<b>b</b><code>c</code></p><form><input value=\"x\"><input type=\"checkbox\"><button>B</button><select><option>O</option></select></form><table><tr><th>H</th><td>D</td></tr></table>';"
+        "      document.body.appendChild(d);"
+        "      void d.offsetHeight;"
+        "      d.remove();"
+        "    }"
+        "  } catch {}"
+        "  return 1;"
+        "})()";
+    char werr[128] = {0};
+    BwJson *wr = tab_eval_raw(s, t, kWarmRendererJs, 0, 1, 5000, werr, sizeof(werr));
+    if (!wr || s->cdp.disconnected || t->closed) {
+        if (wr) bw_json_free(wr);
+        return 0;
+    }
+    bw_json_free(wr);
+    return 1;
+}
+
 static BwSession *warm_launch_one(BwWarmPool *pool) {
     BwSession *s = (BwSession *)calloc(1, sizeof(BwSession));
     if (!s) return NULL;
@@ -2870,6 +2908,7 @@ static BwSession *warm_launch_one(BwWarmPool *pool) {
     s->cdp.cancel_cb = warm_pool_cancel_cb;
     s->cdp.cancel_ud = pool;
 
+    s->pending_browser_ctx = 1;
     bw_cdp_batch_begin(&s->cdp);
     int64_t id_bc   = bw_cdp_send_async(&s->cdp, NULL, "Target.createBrowserContext",
                                         "{\"disposeOnDetach\":true}", err, sizeof(err));
@@ -2884,13 +2923,14 @@ static BwSession *warm_launch_one(BwWarmPool *pool) {
     }
     BwJson *bc = bw_cdp_wait_id(&s->cdp, id_bc, 15000, err, sizeof(err));
     if (!bc) { bw_cdp_forget_id(&s->cdp, id_disc); session_destroy(s); return NULL; }
-    BwJson *dt = bw_cdp_wait_id(&s->cdp, id_disc, 15000, err, sizeof(err));
-    if (dt) bw_json_free(dt);
-    else { bw_json_free(bc); session_destroy(s); return NULL; }
     const char *bcid = bw_json_str(bw_json_get(bc, "browserContextId"), "");
     snprintf(s->browser_ctx_id, sizeof(s->browser_ctx_id), "%s", bcid);
     s->has_browser_ctx = (bcid[0] != '\0');
+    s->pending_browser_ctx = 0;
     bw_json_free(bc);
+    BwJson *dt = bw_cdp_wait_id(&s->cdp, id_disc, 15000, err, sizeof(err));
+    if (dt) bw_json_free(dt);
+    else { session_destroy(s); return NULL; }
 
     BwTab *t = session_create_tab(s, "about:blank", 15000, err, sizeof(err));
     if (!t) { session_destroy(s); return NULL; }
@@ -2899,41 +2939,9 @@ static BwSession *warm_launch_one(BwWarmPool *pool) {
         session_destroy(s);
         return NULL;
     }
-    // Pre-warm Blink's per-process DirectWrite/FreeType FontCache + LayoutNG + form control
-    // theme in standby WITHOUT navigating away from untouched about:blank (zero origin lock,
-    // zero leftover DOM nodes, saves ~7-10ms on the very first real HTTP page load!).
-    if (!s->cdp.is_blood) {
-        static const char *kWarmRendererJs =
-            "(() => {"
-            "  try {"
-            "    if (typeof OffscreenCanvas === 'function') {"
-            "      const c = new OffscreenCanvas(16, 16).getContext('2d');"
-            "      if (c) {"
-            "        for (const f of ['16px serif','700 24px serif','14px sans-serif','700 14px sans-serif',"
-            "'14px monospace','14px system-ui','700 14px system-ui','14px \"Segoe UI\"','700 14px \"Segoe UI\"',"
-            "'14px Arial','700 14px Arial','16px \"Times New Roman\"','700 16px \"Times New Roman\"']) {"
-            "          c.font = f; c.measureText('Hello World 0123456789');"
-            "        }"
-            "      }"
-            "    }"
-            "    if (document && document.body) {"
-            "      const d = document.createElement('div');"
-            "      d.innerHTML = '<h1>H</h1><p>p<b>b</b><code>c</code></p><form><input value=\"x\"><input type=\"checkbox\"><button>B</button><select><option>O</option></select></form><table><tr><th>H</th><td>D</td></tr></table>';"
-            "      document.body.appendChild(d);"
-            "      void d.offsetHeight;"
-            "      d.remove();"
-            "    }"
-            "  } catch {}"
-            "  return 1;"
-            "})()";
-        char werr[128] = {0};
-        BwJson *wr = tab_eval_raw(s, t, kWarmRendererJs, 0, 1, 5000, werr, sizeof(werr));
-        if (!wr || s->cdp.disconnected || t->closed) {
-            if (wr) bw_json_free(wr);
-            session_destroy(s);
-            return NULL;
-        }
-        bw_json_free(wr);
+    if (!warm_render_blank(s, t)) {
+        session_destroy(s);
+        return NULL;
     }
     return s;
 }
@@ -3246,18 +3254,24 @@ void bw_warm_pool_destroy(BwWarmPool *pool) {
 // independent per-session WebSockets. Shuts down Chrome cleanly at refcount==0.
 // ============================================================================
 
+#define BW_SHARED_STANDBY_CAP 2
+
 struct BwSharedBrowser {
-    char   exe_path[4096];
-    int    low_memory;
-    char   ws_url[8192];
-    BwCdp  host_cdp;
-    int    refcount;
-    int    launching;
-    int    failed;
-    int    timed_out;
-    int    dead;
-    double idle_since_ms;
-    char   launch_err[512];
+    char       exe_path[4096];
+    int        low_memory;
+    char       ws_url[8192];
+    BwCdp      host_cdp;
+    int        refcount;
+    int        launching;
+    int        failed;
+    int        timed_out;
+    int        dead;
+    double     idle_since_ms;
+    char       launch_err[512];
+    BwSession *standby_sess[BW_SHARED_STANDBY_CAP]; // pre-connected WS + BrowserContext + attached about:blank tab (shared_browser == NULL while parked)
+    int        standby_count;
+    int        standby_warming;      // 1 while pool's standby thread is currently building a standby session for this host
+    double     standby_retry_after;  // backoff / post-claim grace timestamp
 };
 
 typedef struct {
@@ -3275,12 +3289,15 @@ struct BwSharedBrowserPool {
     size_t            profile_cap;
     int               keep_alive_ms;
     int               shutdown;
+    int               has_standby_thread;
 #ifdef _WIN32
     CRITICAL_SECTION   mu;
     CONDITION_VARIABLE cv;
+    HANDLE             standby_thread;
 #else
     pthread_mutex_t    mu;
     pthread_cond_t     cv;
+    pthread_t          standby_thread;
 #endif
 };
 
@@ -3366,20 +3383,224 @@ BwSharedBrowserPool *bw_shared_pool_create(const char *profile_dir) {
     return p;
 }
 
+static int shared_host_launch_cancel_cb(void *ud);
+
+static void standby_destroy_fast(BwSession *st) {
+    if (!st) return;
+    // Host is being torn down immediately (disposeOnDetach:true is set), so skip 1000ms disposeBrowserContext wait!
+    st->has_browser_ctx = 0;
+    session_destroy(st);
+}
+
+typedef struct {
+    BwSharedBrowserPool *p;
+    BwSharedBrowser     *sb;
+} BwStandbyCancelCtx;
+
+static int sp_standby_cancel_cb(void *ud) {
+    BwStandbyCancelCtx *ctx = (BwStandbyCancelCtx *)ud;
+    if (!ctx || !ctx->p || !ctx->sb) return 0;
+    sp_lock(ctx->p);
+    int stop = (ctx->p->shutdown || ctx->p->keep_alive_ms <= 0 || ctx->sb->dead || ctx->sb->failed);
+    sp_unlock(ctx->p);
+    return stop;
+}
+
+static BwSession *sp_build_standby_session(BwSharedBrowserPool *p, BwSharedBrowser *sb, const char *ws_url, int low_memory) {
+    BwSession *s = (BwSession *)calloc(1, sizeof(BwSession));
+    if (!s) return NULL;
+    snprintf(s->name, sizeof(s->name), "__standby__");
+    snprintf(s->opt_engine, sizeof(s->opt_engine), "chromium");
+    s->opt_headless = 1;
+    BwStandbyCancelCtx cancel_ctx = { p, sb };
+    s->cdp.cancel_cb = sp_standby_cancel_cb;
+    s->cdp.cancel_ud = &cancel_ctx;
+
+    char err[256] = {0};
+    if (!bw_cdp_launch(&s->cdp, "chromium", NULL, ws_url, 1, low_memory, NULL, NULL, NULL, 5000, err, sizeof(err))) {
+        free(s);
+        return NULL;
+    }
+    s->cdp.on_event = on_cdp_event;
+    s->cdp.event_ud = s;
+
+    s->pending_browser_ctx = 1;
+    bw_cdp_batch_begin(&s->cdp);
+    int64_t id_bc   = bw_cdp_send_async(&s->cdp, NULL, "Target.createBrowserContext", "{\"disposeOnDetach\":true}", err, sizeof(err));
+    int64_t id_disc = id_bc ? bw_cdp_send_async(&s->cdp, NULL, "Target.setDiscoverTargets", "{\"discover\":true}", err, sizeof(err)) : 0;
+    if (!id_bc || !id_disc || !bw_cdp_batch_flush(&s->cdp, err, sizeof(err))) {
+        if (!id_bc || !id_disc) bw_cdp_batch_abort(&s->cdp);
+        if (id_bc > 0) bw_cdp_forget_id(&s->cdp, id_bc);
+        if (id_disc > 0) bw_cdp_forget_id(&s->cdp, id_disc);
+        s->cdp.cancel_cb = NULL;
+        s->cdp.cancel_ud = NULL;
+        session_destroy(s);
+        return NULL;
+    }
+    BwJson *bc = bw_cdp_wait_id(&s->cdp, id_bc, 5000, err, sizeof(err));
+    if (!bc) {
+        bw_cdp_forget_id(&s->cdp, id_disc);
+        s->cdp.cancel_cb = NULL;
+        s->cdp.cancel_ud = NULL;
+        session_destroy(s);
+        return NULL;
+    }
+    const char *bcid = bw_json_str(bw_json_get(bc, "browserContextId"), "");
+    snprintf(s->browser_ctx_id, sizeof(s->browser_ctx_id), "%s", bcid);
+    s->has_browser_ctx = (bcid[0] != '\0');
+    bw_json_free(bc);
+    if (!s->has_browser_ctx) {
+        bw_cdp_forget_id(&s->cdp, id_disc);
+        s->cdp.cancel_cb = NULL;
+        s->cdp.cancel_ud = NULL;
+        session_destroy(s);
+        return NULL;
+    }
+    s->pending_browser_ctx = 0;
+    BwJson *dt = bw_cdp_wait_id(&s->cdp, id_disc, 5000, err, sizeof(err));
+    if (dt) bw_json_free(dt);
+    else {
+        s->cdp.cancel_cb = NULL;
+        s->cdp.cancel_ud = NULL;
+        standby_destroy_fast(s);
+        return NULL;
+    }
+
+    BwTab *t = session_create_tab(s, "about:blank", 5000, err, sizeof(err));
+    if (!t) { s->cdp.cancel_cb = NULL; s->cdp.cancel_ud = NULL; standby_destroy_fast(s); return NULL; }
+    s->active_tab = t;
+    if (!tab_ensure_attached(s, t, 5000, err, sizeof(err))) { s->cdp.cancel_cb = NULL; s->cdp.cancel_ud = NULL; standby_destroy_fast(s); return NULL; }
+    if (!warm_render_blank(s, t)) { s->cdp.cancel_cb = NULL; s->cdp.cancel_ud = NULL; standby_destroy_fast(s); return NULL; }
+    s->cdp.cancel_cb = NULL;
+    s->cdp.cancel_ud = NULL;
+    return s;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI sp_standby_thread_main(LPVOID arg)
+#else
+static void *sp_standby_thread_main(void *arg)
+#endif
+{
+    BwSharedBrowserPool *p = (BwSharedBrowserPool *)arg;
+    for (;;) {
+        BwSharedBrowser *target = NULL;
+        char ws_url[8192];
+        int low_mem = 1;
+
+        sp_lock(p);
+        for (;;) {
+            if (p->shutdown) break;
+            int wait_ms = 500;
+            if (p->keep_alive_ms > 0) {
+                double now = bw_now_ms();
+                for (size_t i = 0; i < p->count; i++) {
+                    BwSharedBrowser *it = p->items[i];
+                    if (!it || it->dead || it->failed || it->launching) continue;
+                    int want_cap = (it->refcount == 0) ? BW_SHARED_STANDBY_CAP : (it->refcount == 1 ? 1 : 0);
+                    if (want_cap == 0 || it->standby_count >= want_cap || it->standby_warming) continue;
+                    if (!it->ws_url[0]) continue;
+                    if (it->standby_retry_after > 0.0 && now < it->standby_retry_after) {
+                        double rem = it->standby_retry_after - now;
+                        if (rem < (double)wait_ms) wait_ms = (rem > 1.0) ? (int)ceil(rem) : 1;
+                        continue;
+                    }
+                    if (!bw_cdp_host_alive(&it->host_cdp)) continue;
+                    it->standby_warming = 1;
+                    target = it;
+                    snprintf(ws_url, sizeof(ws_url), "%s", it->ws_url);
+                    low_mem = it->low_memory;
+                    break;
+                }
+            }
+            if (target) break;
+            sp_wait_ms(p, wait_ms);
+        }
+        int stop = p->shutdown;
+        sp_unlock(p);
+        if (stop || !target) break;
+
+        BwSession *s = sp_build_standby_session(p, target, ws_url, low_mem);
+
+        int free_target = 0;
+        BwSession *discard_existing[BW_SHARED_STANDBY_CAP] = {0};
+        int discard_n = 0;
+        BwSession *discard_new = NULL;
+        sp_lock(p);
+        target->standby_warming = 0;
+        int host_alive = bw_cdp_host_alive(&target->host_cdp);
+        if (!host_alive) target->dead = 1;
+        if ((target->dead || target->failed || p->shutdown || p->keep_alive_ms <= 0) &&
+            target->refcount == 0 && !target->launching) {
+            target->dead = 1;
+            sp_unlink_locked(p, target);
+            for (int k = 0; k < target->standby_count; k++) {
+                discard_existing[discard_n++] = target->standby_sess[k];
+                target->standby_sess[k] = NULL;
+            }
+            target->standby_count = 0;
+            discard_new = s;
+            free_target = 1;
+        } else if (!s || s->cdp.disconnected || p->shutdown || p->keep_alive_ms <= 0 || target->dead || target->failed ||
+                   target->standby_count >= BW_SHARED_STANDBY_CAP || !host_alive) {
+            if ((!s || s->cdp.disconnected) && !p->shutdown && !target->dead) {
+                target->standby_retry_after = bw_now_ms() + 1000.0;
+            }
+            discard_new = s;
+        } else {
+            target->standby_sess[target->standby_count++] = s;
+            target->standby_retry_after = 0.0;
+        }
+        sp_broadcast(p);
+        sp_unlock(p);
+
+        if (free_target) {
+            if (discard_new) standby_destroy_fast(discard_new);
+            for (int k = 0; k < discard_n; k++) standby_destroy_fast(discard_existing[k]);
+            bw_cdp_close(&target->host_cdp);
+            free(target);
+        } else {
+            if (discard_new) standby_destroy_fast(discard_new);
+            for (int k = 0; k < discard_n; k++) standby_destroy_fast(discard_existing[k]);
+        }
+    }
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
 void bw_shared_pool_set_keep_alive(BwSharedBrowserPool *p, int keep_alive_ms) {
     if (!p) return;
     if (keep_alive_ms < 0) keep_alive_ms = 0;
     if (keep_alive_ms > 600000) keep_alive_ms = 600000;
     sp_lock(p);
     p->keep_alive_ms = keep_alive_ms;
+    if (keep_alive_ms > 0 && !p->has_standby_thread && !p->shutdown) {
+#ifdef _WIN32
+        p->standby_thread = CreateThread(NULL, 0, sp_standby_thread_main, p, 0, NULL);
+        if (p->standby_thread) p->has_standby_thread = 1;
+#else
+        if (pthread_create(&p->standby_thread, NULL, sp_standby_thread_main, p) == 0) {
+            p->has_standby_thread = 1;
+        }
+#endif
+    }
+    sp_broadcast(p);
     sp_unlock(p);
+    if (keep_alive_ms == 0) {
+        bw_shared_pool_reap_idle(p);
+    }
 }
 
 void bw_shared_pool_reap_idle(BwSharedBrowserPool *p) {
     if (!p) return;
     for (;;) {
         BwSharedBrowser *dead_list[32];
+        BwSession *dead_standby[32 * BW_SHARED_STANDBY_CAP];
         size_t dead_n = 0;
+        size_t dead_st_n = 0;
         sp_lock(p);
         if (p->count == 0) {
             sp_unlock(p);
@@ -3394,6 +3615,16 @@ void bw_shared_pool_reap_idle(BwSharedBrowserPool *p) {
                                !bw_cdp_host_alive(&it->host_cdp));
                 if (expired) {
                     it->dead = 1;
+                    if (it->standby_warming) {
+                        // Warmer thread owns freeing `it` once standby_warming completes
+                        i++;
+                        continue;
+                    }
+                    for (int k = 0; k < it->standby_count; k++) {
+                        dead_standby[dead_st_n++] = it->standby_sess[k];
+                        it->standby_sess[k] = NULL;
+                    }
+                    it->standby_count = 0;
                     dead_list[dead_n++] = it;
                     for (size_t j = i + 1; j < p->count; j++) p->items[j - 1] = p->items[j];
                     p->count--;
@@ -3403,6 +3634,9 @@ void bw_shared_pool_reap_idle(BwSharedBrowserPool *p) {
             i++;
         }
         sp_unlock(p);
+        for (size_t i = 0; i < dead_st_n; i++) {
+            standby_destroy_fast(dead_standby[i]);
+        }
         for (size_t i = 0; i < dead_n; i++) {
             bw_cdp_close(&dead_list[i]->host_cdp);
             free(dead_list[i]);
@@ -3423,7 +3657,24 @@ void bw_shared_pool_destroy(BwSharedBrowserPool *p) {
     if (!p) return;
     sp_lock(p);
     p->shutdown = 1;
+    int join_standby = p->has_standby_thread;
+    p->has_standby_thread = 0;
     sp_broadcast(p);
+    sp_unlock(p);
+
+    if (join_standby) {
+#ifdef _WIN32
+        if (p->standby_thread) {
+            WaitForSingleObject(p->standby_thread, INFINITE);
+            CloseHandle(p->standby_thread);
+            p->standby_thread = NULL;
+        }
+#else
+        pthread_join(p->standby_thread, NULL);
+#endif
+    }
+
+    sp_lock(p);
     BwSharedBrowser **left = p->items;
     size_t n = p->count;
     p->items = NULL;
@@ -3437,6 +3688,13 @@ void bw_shared_pool_destroy(BwSharedBrowserPool *p) {
 
     for (size_t i = 0; i < n; i++) {
         if (left[i]) {
+            for (int k = 0; k < left[i]->standby_count; k++) {
+                if (left[i]->standby_sess[k]) {
+                    standby_destroy_fast(left[i]->standby_sess[k]);
+                    left[i]->standby_sess[k] = NULL;
+                }
+            }
+            left[i]->standby_count = 0;
             bw_cdp_close(&left[i]->host_cdp);
             free(left[i]);
         }
@@ -3509,7 +3767,7 @@ static int bw_shared_pool_claim_sole_shutdown(BwSharedBrowserPool *p, BwSharedBr
     if (!p || !sb) return 0;
     int claimed = 0;
     sp_lock(p);
-    if (sb->refcount == 1 && !sb->launching &&
+    if (sb->refcount == 1 && !sb->launching && !sb->standby_warming &&
         (p->keep_alive_ms <= 0 || p->shutdown || sb->dead || sb->failed || !bw_cdp_host_alive(&sb->host_cdp))) {
         sb->dead = 1;
         sp_unlink_locked(p, sb);
@@ -3523,18 +3781,32 @@ static int bw_shared_pool_claim_sole_shutdown(BwSharedBrowserPool *p, BwSharedBr
 static void bw_shared_pool_release(BwSharedBrowserPool *p, BwSharedBrowser *sb) {
     if (!p || !sb) return;
     int do_free = 0;
+    BwSession *dead_standby[BW_SHARED_STANDBY_CAP] = {0};
+    int dead_st_n = 0;
     sp_lock(p);
     if (sb->refcount > 0) sb->refcount--;
     if (sb->refcount == 0 && !sb->launching) {
         if (!sb->dead && !sb->failed && !p->shutdown && p->keep_alive_ms > 0 && bw_cdp_host_alive(&sb->host_cdp)) {
             sb->idle_since_ms = bw_now_ms();
-        } else {
+            // Clear claim grace delay so idle standby pre-warm starts immediately on close
+            if (sb->standby_retry_after > 0.0 && sb->standby_retry_after < sb->idle_since_ms + 100.0) {
+                sb->standby_retry_after = 0.0;
+            }
+        } else if (!sb->standby_warming) {
             sp_unlink_locked(p, sb);
+            for (int k = 0; k < sb->standby_count; k++) {
+                dead_standby[dead_st_n++] = sb->standby_sess[k];
+                sb->standby_sess[k] = NULL;
+            }
+            sb->standby_count = 0;
             do_free = 1;
+        } else {
+            sb->dead = 1;
         }
     }
     sp_broadcast(p);
     sp_unlock(p);
+    for (int k = 0; k < dead_st_n; k++) standby_destroy_fast(dead_standby[k]);
     if (do_free) {
         bw_cdp_close(&sb->host_cdp);
         free(sb);
@@ -3567,10 +3839,12 @@ static int bw_shared_pool_has_alive(BwSharedBrowserPool *p, const char *exe_path
     return hit;
 }
 
-static BwSharedBrowser *bw_shared_pool_acquire(BwSharedBrowserPool *p,
-                                               BwEngine *owner, const char *sname,
-                                               const char *exe_path, int low_memory,
-                                               int timeout_ms, char *err, size_t err_cap) {
+static BwSharedBrowser *bw_shared_pool_acquire_ex(BwSharedBrowserPool *p,
+                                                  BwEngine *owner, const char *sname,
+                                                  const char *exe_path, int low_memory,
+                                                  int timeout_ms, BwSession **out_standby,
+                                                  char *err, size_t err_cap) {
+    if (out_standby) *out_standby = NULL;
     if (!p || !exe_path || !exe_path[0]) return NULL;
     double until = (timeout_ms > 0) ? (bw_now_ms() + (double)timeout_ms) : 0.0;
 
@@ -3587,6 +3861,8 @@ static BwSharedBrowser *bw_shared_pool_acquire(BwSharedBrowserPool *p,
         BwSharedBrowser *found = NULL;
         BwSharedBrowser *to_launch = NULL;
         BwSharedBrowser *stale_dispose = NULL;
+        BwSession *stale_standby[BW_SHARED_STANDBY_CAP] = {0};
+        int stale_st_n = 0;
 
         sp_lock(p);
         if (p->shutdown) {
@@ -3606,12 +3882,34 @@ static BwSharedBrowser *bw_shared_pool_acquire(BwSharedBrowserPool *p,
             if (bw_cdp_host_alive(&it->host_cdp) && it->ws_url[0]) {
                 it->refcount++;
                 it->idle_since_ms = 0.0;
+                BwSession *st = NULL;
+                if (out_standby && it->standby_count > 0) {
+                    st = it->standby_sess[0];
+                    for (int k = 1; k < it->standby_count; k++) it->standby_sess[k - 1] = it->standby_sess[k];
+                    it->standby_sess[--it->standby_count] = NULL;
+                    if (p->keep_alive_ms > 0 && it->refcount <= 1) {
+                        it->standby_retry_after = bw_now_ms() + 25.0;
+                        sp_broadcast(p);
+                    }
+                }
                 sp_unlock(p);
+                if (st) {
+                    if (!st->cdp.disconnected && st->active_tab && !st->active_tab->closed) {
+                        *out_standby = st;
+                    } else {
+                        session_destroy(st);
+                    }
+                }
                 return it;
             }
             it->dead = 1;
-            if (it->refcount == 0) {
+            if (it->refcount == 0 && !it->standby_warming) {
                 sp_unlink_locked(p, it);
+                for (int k = 0; k < it->standby_count; k++) {
+                    stale_standby[stale_st_n++] = it->standby_sess[k];
+                    it->standby_sess[k] = NULL;
+                }
+                it->standby_count = 0;
                 stale_dispose = it;
                 break;
             }
@@ -3643,6 +3941,7 @@ static BwSharedBrowser *bw_shared_pool_acquire(BwSharedBrowserPool *p,
         }
         sp_unlock(p);
 
+        for (int k = 0; k < stale_st_n; k++) standby_destroy_fast(stale_standby[k]);
         if (stale_dispose) {
             bw_cdp_close(&stale_dispose->host_cdp);
             free(stale_dispose);
@@ -4007,11 +4306,37 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
                 bw_discover_browser(eng_req, exec_p, 1, exe_path, sizeof(exe_path), &is_blood) &&
                 !is_blood) {
                 int connected_shared = 0;
+                int reused_standby = 0;
                 for (int tries = 0; tries < 2 && !connected_shared; tries++) {
-                    BwSharedBrowser *sb = bw_shared_pool_acquire(
+                    BwSession *st = NULL;
+                    BwSharedBrowser *sb = bw_shared_pool_acquire_ex(
                         e->shared_pool, e, sname, exe_path, low_mem,
-                        rem_timeout_ms(open_until, timeout_ms), err, err_cap);
+                        rem_timeout_ms(open_until, timeout_ms), &st, err, err_cap);
                     if (!sb) { free(s); return 0; }
+                    if (st) {
+                        while (bw_cdp_poll(&st->cdp, 0) > 0) {}
+                        if (!st->cdp.disconnected && st->active_tab && !st->active_tab->closed) {
+                            free(s);
+                            s = st;
+                            snprintf(s->name, sizeof(s->name), "%s", sname);
+                            snprintf(s->opt_engine, sizeof(s->opt_engine), "%s", engine ? engine : "auto");
+                            snprintf(s->opt_exec, sizeof(s->opt_exec), "%s", exec_p ? exec_p : "");
+                            snprintf(s->opt_cdp_url, sizeof(s->opt_cdp_url), "%s", cdp_u ? cdp_u : "");
+                            snprintf(s->opt_profile, sizeof(s->opt_profile), "%s", prof_eff);
+                            s->opt_headless = 1;
+                            s->owner = e;
+                            s->cdp.cancel_cb = session_cdp_cancel_cb;
+                            s->cdp.cancel_ud = s;
+                            s->cdp.on_event = on_cdp_event;
+                            s->cdp.event_ud = s;
+                            s->shared_browser = sb;
+                            s->shared_pool = e->shared_pool;
+                            connected_shared = 1;
+                            reused_standby = 1;
+                            break;
+                        }
+                        session_destroy(st);
+                    }
                     char cerr[512] = {0};
                     if (bw_cdp_launch(&s->cdp, "chromium", NULL, sb->ws_url, 1, low_mem,
                                       NULL, NULL, NULL, rem_timeout_ms(open_until, timeout_ms),
@@ -4035,6 +4360,17 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
                             return 0;
                         }
                     }
+                }
+                if (reused_standby) {
+                    if (e->count == e->cap) {
+                        size_t nc = e->cap ? e->cap * 2 : 8;
+                        BwSession **ns = (BwSession **)realloc(e->sessions, nc * sizeof(BwSession *));
+                        if (!ns) { session_destroy(s); snprintf(err, err_cap, "Out of memory"); return 0; }
+                        e->sessions = ns;
+                        e->cap = nc;
+                    }
+                    e->sessions[e->count++] = s;
+                    goto open_session_ready;
                 }
             }
         }
@@ -4062,6 +4398,7 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         } else {
             // Default ephemeral mode: off-the-record in-memory BrowserContext (matching Playwright newContext()!):
             // Avoids Chromium's ~220ms on-disk SQLite/cache fsync init on first HTTP navigation!
+            s->pending_browser_ctx = 1;
             bw_cdp_batch_begin(&s->cdp);
             int64_t id_bc   = bw_cdp_send_async(&s->cdp, NULL, "Target.createBrowserContext",
                                                 "{\"disposeOnDetach\":true}", err, err_cap);
@@ -4083,13 +4420,20 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
             double bc_until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
             BwJson *bc = bw_cdp_wait_id(&s->cdp, id_bc, rem_timeout_ms(bc_until, timeout_ms), err, err_cap);
             if (!bc) { bw_cdp_forget_id(&s->cdp, id_disc); session_destroy(s); return 0; }
-            BwJson *dt = bw_cdp_wait_id(&s->cdp, id_disc, rem_timeout_ms(bc_until, timeout_ms), err, err_cap);
-            if (dt) bw_json_free(dt);
-            else { bw_json_free(bc); session_destroy(s); return 0; }
             const char *bcid = bw_json_str(bw_json_get(bc, "browserContextId"), "");
             snprintf(s->browser_ctx_id, sizeof(s->browser_ctx_id), "%s", bcid);
             s->has_browser_ctx = (bcid[0] != '\0');
             bw_json_free(bc);
+            if (s->shared_browser && !s->has_browser_ctx) {
+                bw_cdp_forget_id(&s->cdp, id_disc);
+                session_destroy(s);
+                snprintf(err, err_cap, "Shared browser failed to create isolated browser context");
+                return 0;
+            }
+            s->pending_browser_ctx = 0;
+            BwJson *dt = bw_cdp_wait_id(&s->cdp, id_disc, rem_timeout_ms(bc_until, timeout_ms), err, err_cap);
+            if (dt) bw_json_free(dt);
+            else { session_destroy(s); return 0; }
         }
 
         if (e->count == e->cap) {
@@ -4102,6 +4446,7 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         e->sessions[e->count++] = s;
     }
 
+open_session_ready:
     if (has_blk_assets && s->block_assets != block_assets) {
         int prev_blk = s->block_assets;
         s->block_assets = block_assets;

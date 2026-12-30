@@ -86,7 +86,7 @@ static void bw_cv_wait_ms(bw_cond_t *c, bw_mutex_t *m, int ms) {
 }
 #endif
 
-#define BW_APP_VERSION "0.10.0"
+#define BW_APP_VERSION "0.11.0"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16
@@ -2089,6 +2089,7 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
     int cfg_headed = (mcp_ucfg.has_headed && mcp_ucfg.headed);
     int enable_warm = ((warm & 1) != 0) || (env_warm && strcmp(env_warm, "1") == 0);
     int enable_keep_warm = enable_warm || ((warm & 2) != 0);
+    bw_async_rmdir_start();
     rt->shared_pool = bw_shared_pool_create(NULL);
     if (rt->shared_pool) {
         int ka_ms = parse_keep_alive_ms_env(enable_keep_warm ? 30000 : 0);
@@ -2122,6 +2123,7 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
 #endif
         if (rt->warm_pool) { bw_warm_pool_destroy(rt->warm_pool); rt->warm_pool = NULL; }
         if (rt->shared_pool) { bw_shared_pool_destroy(rt->shared_pool); rt->shared_pool = NULL; }
+        bw_async_rmdir_drain_and_stop();
         bw_mu_destroy(&rt->mu); bw_mu_destroy(&rt->out_mu); bw_cv_destroy(&rt->cv);
         free(rt);
         return 1;
@@ -2218,6 +2220,7 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
         bw_shared_pool_destroy(rt->shared_pool);
         rt->shared_pool = NULL;
     }
+    bw_async_rmdir_drain_and_stop();
     bw_mu_destroy(&rt->mu);
     bw_mu_destroy(&rt->out_mu);
     bw_cv_destroy(&rt->cv);
@@ -2946,6 +2949,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     bw_mu_init(&rt->mu);
     bw_cv_init(&rt->cv);
     rt->last_activity = bw_now_ms();
+    bw_async_rmdir_start();
     rt->shared_pool = bw_shared_pool_create(profile_dir);
 
     BwUserConfig daemon_ucfg;
@@ -2983,6 +2987,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     if (dworkers_started == 0) {
         if (rt->warm_pool) bw_warm_pool_destroy(rt->warm_pool);
         if (rt->shared_pool) bw_shared_pool_destroy(rt->shared_pool);
+        bw_async_rmdir_drain_and_stop();
         bw_mu_destroy(&rt->mu);
         bw_cv_destroy(&rt->cv);
         free(rt);
@@ -3332,8 +3337,9 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         bw_shared_pool_destroy(rt->shared_pool);
         rt->shared_pool = NULL;
     }
+    bw_async_rmdir_drain_and_stop();
 
-    // Reply to daemonStop AFTER all browsers & pools are cleanly shut down!
+    // Reply to daemonStop AFTER all browsers, pools & ephemeral profile cleanups are done!
     if (stop_conn) {
         if (stop_resp.len > 0) daemon_conn_send(rt, stop_conn, stop_resp.data, stop_resp.len);
         daemon_conn_unref(rt, stop_conn);

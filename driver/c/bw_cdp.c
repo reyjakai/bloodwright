@@ -33,6 +33,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -2751,6 +2752,161 @@ static void kill_process_tree_win(DWORD root_pid, const FILETIME *root_ct, int r
 }
 #endif
 
+#define BW_RMDIR_Q_CAP 64
+
+typedef struct {
+    char paths[BW_RMDIR_Q_CAP][4096];
+    int  head;
+    int  count;
+    int  running;
+    int  stopping;
+#ifdef _WIN32
+    CRITICAL_SECTION   mu;
+    CONDITION_VARIABLE cv;
+    HANDLE             thread;
+#else
+    pthread_mutex_t    mu;
+    pthread_cond_t     cv;
+    pthread_t          thread;
+#endif
+} BwAsyncRmdir;
+
+static BwAsyncRmdir g_async_rmdir;
+
+#ifdef _WIN32
+static DWORD WINAPI async_rmdir_worker(LPVOID arg)
+#else
+static void *async_rmdir_worker(void *arg)
+#endif
+{
+    (void)arg;
+    char path[4096];
+    for (;;) {
+#ifdef _WIN32
+        EnterCriticalSection(&g_async_rmdir.mu);
+        while (g_async_rmdir.count == 0 && !g_async_rmdir.stopping) {
+            SleepConditionVariableCS(&g_async_rmdir.cv, &g_async_rmdir.mu, INFINITE);
+        }
+        if (g_async_rmdir.count == 0 && g_async_rmdir.stopping) {
+            LeaveCriticalSection(&g_async_rmdir.mu);
+            break;
+        }
+        snprintf(path, sizeof(path), "%s", g_async_rmdir.paths[g_async_rmdir.head]);
+        g_async_rmdir.head = (g_async_rmdir.head + 1) % BW_RMDIR_Q_CAP;
+        g_async_rmdir.count--;
+        LeaveCriticalSection(&g_async_rmdir.mu);
+#else
+        pthread_mutex_lock(&g_async_rmdir.mu);
+        while (g_async_rmdir.count == 0 && !g_async_rmdir.stopping) {
+            pthread_cond_wait(&g_async_rmdir.cv, &g_async_rmdir.mu);
+        }
+        if (g_async_rmdir.count == 0 && g_async_rmdir.stopping) {
+            pthread_mutex_unlock(&g_async_rmdir.mu);
+            break;
+        }
+        snprintf(path, sizeof(path), "%s", g_async_rmdir.paths[g_async_rmdir.head]);
+        g_async_rmdir.head = (g_async_rmdir.head + 1) % BW_RMDIR_Q_CAP;
+        g_async_rmdir.count--;
+        pthread_mutex_unlock(&g_async_rmdir.mu);
+#endif
+        bw_rmdir_rf(path);
+#ifdef _WIN32
+        for (int tries = 0; tries < 20 && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES; tries++) {
+            bw_sleep_ms(15);
+            bw_rmdir_rf(path);
+        }
+#endif
+    }
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+void bw_async_rmdir_start(void) {
+    if (g_async_rmdir.running) return;
+    memset(&g_async_rmdir, 0, sizeof(g_async_rmdir));
+#ifdef _WIN32
+    InitializeCriticalSection(&g_async_rmdir.mu);
+    InitializeConditionVariable(&g_async_rmdir.cv);
+    g_async_rmdir.running = 1;
+    g_async_rmdir.thread = CreateThread(NULL, 0, async_rmdir_worker, NULL, 0, NULL);
+    if (!g_async_rmdir.thread) {
+        g_async_rmdir.running = 0;
+        DeleteCriticalSection(&g_async_rmdir.mu);
+    }
+#else
+    if (pthread_mutex_init(&g_async_rmdir.mu, NULL) != 0) return;
+    if (pthread_cond_init(&g_async_rmdir.cv, NULL) != 0) {
+        pthread_mutex_destroy(&g_async_rmdir.mu);
+        return;
+    }
+    g_async_rmdir.running = 1;
+    if (pthread_create(&g_async_rmdir.thread, NULL, async_rmdir_worker, NULL) != 0) {
+        g_async_rmdir.running = 0;
+        pthread_cond_destroy(&g_async_rmdir.cv);
+        pthread_mutex_destroy(&g_async_rmdir.mu);
+    }
+#endif
+}
+
+static int bw_async_rmdir_enqueue(const char *path) {
+    if (!path || !path[0] || !g_async_rmdir.running) return 0;
+    if (strlen(path) >= sizeof(g_async_rmdir.paths[0])) return 0;
+    int queued = 0;
+#ifdef _WIN32
+    EnterCriticalSection(&g_async_rmdir.mu);
+    if (!g_async_rmdir.stopping && g_async_rmdir.count < BW_RMDIR_Q_CAP) {
+        int tail = (g_async_rmdir.head + g_async_rmdir.count) % BW_RMDIR_Q_CAP;
+        snprintf(g_async_rmdir.paths[tail], sizeof(g_async_rmdir.paths[tail]), "%s", path);
+        g_async_rmdir.count++;
+        queued = 1;
+        WakeConditionVariable(&g_async_rmdir.cv);
+    }
+    LeaveCriticalSection(&g_async_rmdir.mu);
+#else
+    pthread_mutex_lock(&g_async_rmdir.mu);
+    if (!g_async_rmdir.stopping && g_async_rmdir.count < BW_RMDIR_Q_CAP) {
+        int tail = (g_async_rmdir.head + g_async_rmdir.count) % BW_RMDIR_Q_CAP;
+        snprintf(g_async_rmdir.paths[tail], sizeof(g_async_rmdir.paths[tail]), "%s", path);
+        g_async_rmdir.count++;
+        queued = 1;
+        pthread_cond_signal(&g_async_rmdir.cv);
+    }
+    pthread_mutex_unlock(&g_async_rmdir.mu);
+#endif
+    return queued;
+}
+
+void bw_async_rmdir_drain_and_stop(void) {
+    if (!g_async_rmdir.running) return;
+#ifdef _WIN32
+    EnterCriticalSection(&g_async_rmdir.mu);
+    g_async_rmdir.stopping = 1;
+    WakeAllConditionVariable(&g_async_rmdir.cv);
+    LeaveCriticalSection(&g_async_rmdir.mu);
+    if (g_async_rmdir.thread) {
+        WaitForSingleObject(g_async_rmdir.thread, INFINITE);
+        CloseHandle(g_async_rmdir.thread);
+        g_async_rmdir.thread = NULL;
+    }
+    DeleteCriticalSection(&g_async_rmdir.mu);
+#else
+    pthread_mutex_lock(&g_async_rmdir.mu);
+    g_async_rmdir.stopping = 1;
+    pthread_cond_broadcast(&g_async_rmdir.cv);
+    pthread_mutex_unlock(&g_async_rmdir.mu);
+    pthread_join(g_async_rmdir.thread, NULL);
+    pthread_cond_destroy(&g_async_rmdir.cv);
+    pthread_mutex_destroy(&g_async_rmdir.mu);
+#endif
+    g_async_rmdir.running = 0;
+    g_async_rmdir.stopping = 0;
+    g_async_rmdir.head = 0;
+    g_async_rmdir.count = 0;
+}
+
 void bw_cdp_close(BwCdp *c) {
     if (!c) return;
     c->batch_depth = 0;
@@ -2894,14 +3050,16 @@ void bw_cdp_close(BwCdp *c) {
         char *sep2 = strrchr(parent, '\\');
         if (sep2 && (!sep || sep2 > sep)) sep = sep2;
         if (sep && strcmp(sep + 1, "profile") == 0) *sep = '\0';
-        bw_rmdir_rf(parent);
-#ifdef _WIN32
-        // Cap synchronous Defender lock retry at 60ms (6x10ms); orphaned temp dirs are also swept on daemon boot
-        for (int tries = 0; tries < 6 && GetFileAttributesA(parent) != INVALID_FILE_ATTRIBUTES; tries++) {
-            bw_sleep_ms(10);
+        if (!bw_async_rmdir_enqueue(parent)) {
             bw_rmdir_rf(parent);
-        }
+#ifdef _WIN32
+            // Cap synchronous Defender lock retry at 60ms (6x10ms); orphaned temp dirs are also swept on daemon boot
+            for (int tries = 0; tries < 6 && GetFileAttributesA(parent) != INVALID_FILE_ATTRIBUTES; tries++) {
+                bw_sleep_ms(10);
+                bw_rmdir_rf(parent);
+            }
 #endif
+        }
         c->owns_profile = 0;
     }
 

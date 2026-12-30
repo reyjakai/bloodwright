@@ -1,6 +1,6 @@
 {
   "name": "bloodwright-core",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Browser-agnostic, low-resource Playwright drop-in for Chrome, Chromium, Blood Browser, and any CDP browser",
   "keywords": [
     "playwright",

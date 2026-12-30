@@ -6,41 +6,65 @@ const MAX_WS_FRAME = 128 * 1024 * 1024;
 const MAX_HANDSHAKE_BYTES = 16_384;
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-function encodeWsFrame(opcode, payloadBuf) {
+function wsFrameSize(len) {
+  return 6 + (len >= 126 ? (len <= 65535 ? 2 : 8) : 0) + len;
+}
+
+function writeWsFrame(out, offset, opcode, payloadBuf, mask, maskOffset) {
   const len = payloadBuf.length;
-  const mask = randomBytes(4);
-  let headerLen = 2 + 4;
-  if (len >= 126 && len <= 65535) headerLen += 2;
-  else if (len > 65535) headerLen += 8;
-  const frame = Buffer.allocUnsafe(headerLen + len);
-  frame[0] = 0x80 | opcode;
-  let off = 2;
+  out[offset] = 0x80 | opcode;
+  let off = offset + 2;
   if (len < 126) {
-    frame[1] = 0x80 | len;
+    out[offset + 1] = 0x80 | len;
   } else if (len <= 65535) {
-    frame[1] = 0x80 | 126;
-    frame.writeUInt16BE(len, 2);
-    off = 4;
+    out[offset + 1] = 0x80 | 126;
+    out.writeUInt16BE(len, offset + 2);
+    off = offset + 4;
   } else {
-    frame[1] = 0x80 | 127;
-    frame.writeBigUInt64BE(BigInt(len), 2);
-    off = 10;
+    out[offset + 1] = 0x80 | 127;
+    out.writeBigUInt64BE(BigInt(len), offset + 2);
+    off = offset + 10;
   }
-  frame[off] = mask[0];
-  frame[off + 1] = mask[1];
-  frame[off + 2] = mask[2];
-  frame[off + 3] = mask[3];
+  const m0 = mask[maskOffset], m1 = mask[maskOffset + 1], m2 = mask[maskOffset + 2], m3 = mask[maskOffset + 3];
+  out[off] = m0;
+  out[off + 1] = m1;
+  out[off + 2] = m2;
+  out[off + 3] = m3;
   off += 4;
-  const m0 = mask[0], m1 = mask[1], m2 = mask[2], m3 = mask[3];
   let i = 0;
   for (; i + 3 < len; i += 4) {
-    frame[off + i] = payloadBuf[i] ^ m0;
-    frame[off + i + 1] = payloadBuf[i + 1] ^ m1;
-    frame[off + i + 2] = payloadBuf[i + 2] ^ m2;
-    frame[off + i + 3] = payloadBuf[i + 3] ^ m3;
+    out[off + i] = payloadBuf[i] ^ m0;
+    out[off + i + 1] = payloadBuf[i + 1] ^ m1;
+    out[off + i + 2] = payloadBuf[i + 2] ^ m2;
+    out[off + i + 3] = payloadBuf[i + 3] ^ m3;
   }
-  for (; i < len; i++) frame[off + i] = payloadBuf[i] ^ mask[i & 3];
+  for (; i < len; i++) out[off + i] = payloadBuf[i] ^ mask[maskOffset + (i & 3)];
+  return off + len;
+}
+
+function encodeWsFrame(opcode, payloadBuf) {
+  const mask = randomBytes(4);
+  const frame = Buffer.allocUnsafe(wsFrameSize(payloadBuf.length));
+  writeWsFrame(frame, 0, opcode, payloadBuf, mask, 0);
   return frame;
+}
+
+function encodeWsTextBatch(payloads) {
+  const count = payloads.length;
+  const bufs = new Array(count);
+  let totalSize = 0;
+  for (let i = 0; i < count; i++) {
+    const b = Buffer.from(payloads[i], 'utf8');
+    bufs[i] = b;
+    totalSize += wsFrameSize(b.length);
+  }
+  const masks = randomBytes(count * 4);
+  const out = Buffer.allocUnsafe(totalSize);
+  let offset = 0;
+  for (let i = 0; i < count; i++) {
+    offset = writeWsFrame(out, offset, 0x1, bufs[i], masks, i * 4);
+  }
+  return out;
 }
 
 export async function openRawWebSocketTransport(url, timeout, signal) {
@@ -379,6 +403,15 @@ function rawSocketTransport(socket, initialData) {
       if (closed || !socket.writable) throw new Error('CDP WebSocket is closed');
       socket.write(encodeWsFrame(0x1, Buffer.from(payload, 'utf8')));
     },
+    sendBatch(payloads) {
+      if (!payloads.length) return;
+      if (closed || !socket.writable) throw new Error('CDP WebSocket is closed');
+      if (payloads.length === 1) {
+        socket.write(encodeWsFrame(0x1, Buffer.from(payloads[0], 'utf8')));
+        return;
+      }
+      socket.write(encodeWsTextBatch(payloads));
+    },
     close() {
       if (closed) return;
       closed = true;
@@ -406,6 +439,7 @@ function rawSocketTransport(socket, initialData) {
 export function webSocketTransport(socket) {
   return {
     send: payload => socket.send(payload),
+    sendBatch: payloads => { for (const payload of payloads) socket.send(payload); },
     close: () => socket.close(),
     isOpen: () => socket.readyState === WebSocket.OPEN,
     listen({ message, error, close }) {
@@ -421,6 +455,10 @@ export function pipeTransport(pipeIn, pipeOut) {
   let closed = false;
   return {
     send: payload => pipeIn.write(payload + '\0'),
+    sendBatch: payloads => {
+      if (!payloads.length) return;
+      pipeIn.write(payloads.join('\0') + '\0');
+    },
     close() {
       closed = true;
       fragments = [];

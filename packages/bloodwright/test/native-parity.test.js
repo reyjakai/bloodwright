@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -601,7 +601,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
       const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
       assert.equal(i1.result.protocolVersion, '2025-11-25');
-      assert.equal(i1.result.serverInfo.version, '0.10.0');
+      assert.equal(i1.result.serverInfo.version, '0.11.0');
       const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
       assert.equal(i2.result.protocolVersion, '2025-06-18');
       const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
@@ -821,7 +821,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir, BLOODWRIGHT_WARM: '1' });
       try {
         const init = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
-        assert.equal(init.result.serverInfo.version, '0.10.0');
+        assert.equal(init.result.serverInfo.version, '0.11.0');
         // Allow standby Chromium to finish pre-warming
         await new Promise(r => setTimeout(r, 600));
 
@@ -2122,6 +2122,94 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       await new Promise(r => srv.close(r));
       await rm(ddir, { recursive: true, force: true }).catch(() => {});
       await rm(shotDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('exercises v0.11.0 2-slot --keep-warm standby reuse, pending_browser_ctx 5-parallel isolation, and async profile cleanup', async () => {
+    const srv = createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      const id = u.searchParams.get('id') || 'main';
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'set-cookie': `bw_tok=${id}; Path=/`,
+      });
+      res.end(`<!doctype html><html><head><title>Tab ${id}</title></head><body>
+        <h1 id="h">Page ${id}</h1>
+        <script>
+          const prev = localStorage.getItem('who');
+          localStorage.setItem('who', ${JSON.stringify(id)});
+          window.__check = { id: ${JSON.stringify(id)}, prev, cookie: document.cookie };
+        </script>
+      </body></html>`);
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const ddir = await mkdtemp(join(tmpdir(), 'bw-v0110-kw-'));
+    const makeEnv = () => ({
+      ...process.env,
+      BLOODWRIGHT_DAEMON_DIR: ddir,
+      ...(process.env.BLOODWRIGHT_TEST_CHROME ? { BLOODWRIGHT_BROWSER_PATH: process.env.BLOODWRIGHT_TEST_CHROME } : {}),
+    });
+    const cliRun = (args, stdinData) => new Promise((res, rej) => {
+      const c = spawn(nativeBin, args, { env: makeEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+      const o = [], e = [];
+      c.stdout.on('data', d => o.push(d));
+      c.stderr.on('data', d => e.push(d));
+      c.on('error', rej);
+      c.on('close', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
+      if (stdinData !== undefined) c.stdin.end(stdinData);
+      else c.stdin.end();
+    });
+
+    try {
+      assert.equal((await cliRun(['daemon', 'start', '--keep-warm'])).code, 0);
+
+      // 1. Sequential warm standby reuse (3 consecutive open/eval/close cycles with 80ms gap for 2-slot standby)
+      for (let r = 0; r < 3; r++) {
+        if (r > 0) await new Promise(x => setTimeout(x, 80));
+        const steps = JSON.stringify([
+          { method: 'open', params: { url: `${base}/?id=seq${r}`, engine: 'chromium' } },
+          { method: 'eval', params: { expression: 'window.__check' } },
+          { method: 'close', params: {} },
+        ]);
+        const res = await cliRun(['--session', 'seq', '--json', 'run', '-'], steps);
+        assert.equal(res.code, 0, res.err || res.out);
+        const j = JSON.parse(res.out);
+        assert.equal(j.ok, true);
+        assert.equal(j.results[1].result.value.id, `seq${r}`);
+        assert.equal(j.results[1].result.value.prev, null, 'Standby session must not leak localStorage');
+        assert.equal(j.results[1].result.value.cookie, `bw_tok=seq${r}`);
+      }
+
+      // 2. 5 concurrent parallel sessions on --keep-warm (exercises pending_browser_ctx guard against cross-context target bleed!)
+      await new Promise(x => setTimeout(x, 80));
+      const ids = ['k0', 'k1', 'k2', 'k3', 'k4'];
+      const par = await Promise.all(ids.map(id => cliRun(['--session', id, '--json', 'run', '-'], JSON.stringify([
+        { method: 'open', params: { url: `${base}/?id=${id}`, engine: 'chromium' } },
+        { method: 'eval', params: { expression: 'window.__check' } },
+        { method: 'text', params: { target: '#h' } },
+        { method: 'close', params: {} },
+      ]))));
+      for (let i = 0; i < ids.length; i++) {
+        assert.equal(par[i].code, 0, `Parallel keep-warm session ${ids[i]} failed: ${par[i].err || par[i].out}`);
+        const j = JSON.parse(par[i].out);
+        assert.equal(j.ok, true, `Parallel session ${ids[i]} step failed: ${par[i].out}`);
+        assert.equal(j.completed, 4);
+        assert.equal(j.results[1].result.value.id, ids[i]);
+        assert.equal(j.results[1].result.value.prev, null);
+        assert.equal(j.results[1].result.value.cookie, `bw_tok=${ids[i]}`);
+        assert.equal(j.results[2].result.text, `Page ${ids[i]}`);
+      }
+
+      // 3. Stop daemon and verify async ephemeral profile cleanup drained with ZERO leftover profile dirs!
+      assert.equal((await cliRun(['daemon', 'stop'])).code, 0);
+      const profRoot = join(ddir, 'profiles');
+      const leftover = await readdir(profRoot).catch(() => []);
+      assert.deepEqual(leftover, [], `Expected 0 leftover profile dirs after daemon stop, found: ${JSON.stringify(leftover)}`);
+    } finally {
+      await cliRun(['daemon', 'stop']).catch(() => {});
+      await new Promise(r => srv.close(r));
+      await rm(ddir, { recursive: true, force: true }).catch(() => {});
     }
   });
 });

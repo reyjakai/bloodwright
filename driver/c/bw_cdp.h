@@ -89,6 +89,10 @@ void   bw_random_hex(char *out, size_t n_bytes);
 void   bw_mkdir_p(const char *path);
 void   bw_rmdir_rf(const char *path);
 
+// Bounded background ephemeral profile directory cleanup (opt-in for daemon/MCP; drained cleanly on shutdown)
+void   bw_async_rmdir_start(void);
+void   bw_async_rmdir_drain_and_stop(void);
+
 // User config loaded from %APPDATA%\bloodwright\config.json or ~/.config/bloodwright/config.json
 typedef struct {
     char browser_path[4096];

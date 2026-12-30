@@ -913,16 +913,20 @@ class Mouse {
     const btn = button === undefined ? 'left' : button;
     if (!hold && (clickCount === 1 || (fastPipeline && clickCount === 2)) && Object.hasOwn(buttonBits, btn)) {
       const moveBtn = Object.keys(buttonBits).find(name => this.#buttons & buttonBits[name]) ?? 'none';
+      let buttons = this.#buttons;
+      const cmds = [
+        ['Input.dispatchMouseEvent', { x, y, type: 'mouseMoved', buttons, button: moveBtn }],
+      ];
+      for (let count = 1; count <= clickCount; count++) {
+        buttons |= buttonBits[btn];
+        cmds.push(['Input.dispatchMouseEvent', { x, y, type: 'mousePressed', buttons, button: btn, clickCount: count }]);
+        buttons &= ~buttonBits[btn];
+        cmds.push(['Input.dispatchMouseEvent', { x, y, type: 'mouseReleased', buttons, button: btn, clickCount: count }]);
+      }
+      await this.page.sendBatch(cmds);
       this.#x = x;
       this.#y = y;
-      const ops = [this.#dispatch('mouseMoved', { button: moveBtn })];
-      for (let count = 1; count <= clickCount; count++) {
-        this.#buttons |= buttonBits[btn];
-        ops.push(this.#dispatch('mousePressed', { button: btn, clickCount: count }));
-        this.#buttons &= ~buttonBits[btn];
-        ops.push(this.#dispatch('mouseReleased', { button: btn, clickCount: count }));
-      }
-      await Promise.all(ops);
+      this.#buttons = buttons;
       return;
     }
     await this.move(x, y);
@@ -931,6 +935,18 @@ class Mouse {
       if (hold) await delay(hold, undefined, { signal: this.page.signal });
       await this.up({ button, clickCount: count });
     }
+  }
+
+  async downUp({ button = 'left', clickCount = 1 } = {}) {
+    let buttons = this.#buttons | buttonBits[button];
+    const downParams = { x: this.#x, y: this.#y, type: 'mousePressed', buttons, button, clickCount };
+    buttons &= ~buttonBits[button];
+    const upParams = { x: this.#x, y: this.#y, type: 'mouseReleased', buttons, button, clickCount };
+    await this.page.sendBatch([
+      ['Input.dispatchMouseEvent', downParams],
+      ['Input.dispatchMouseEvent', upParams],
+    ]);
+    this.#buttons = buttons;
   }
 
   dblclick(x, y, options) { return this.click(x, y, { ...options, clickCount: 2 }); }
@@ -1147,30 +1163,32 @@ export class Page extends DirectPage {
     client.once('disconnect', onDisc);
     try {
       const runReset = async () => {
-        // Clear current origin's sessionStorage right before navigating to about:blank (FIFO order).
-        const [, nav] = await Promise.all([
-          client.send('Runtime.evaluate', {
-            expression: 'try{sessionStorage.clear();}catch{}',
-          }, sessionId).catch(() => {}),
-          client.send('Page.navigate', { url: 'about:blank' }, sessionId),
-        ]);
+        const runBatch = (cmds, opts) => (typeof client.sendBatch === 'function'
+          ? client.sendBatch(cmds, opts)
+          : (opts?.settled ? Promise.allSettled : Promise.all).call(Promise, cmds.map(([m, p, s]) => client.send(m, p, s))));
+        // Clear current origin's sessionStorage right before navigating to about:blank (1 coalesced packet, FIFO order).
+        const [, navOutcome] = await runBatch([
+          ['Runtime.evaluate', { expression: 'try{sessionStorage.clear();}catch{}' }, sessionId],
+          ['Page.navigate', { url: 'about:blank' }, sessionId],
+        ], { settled: true });
+        if (navOutcome.status === 'rejected') throw navOutcome.reason;
+        const nav = navOutcome.value;
         if (nav?.errorText) throw new Error(nav.errorText);
         loaderId = nav?.loaderId;
         if (loaderId && !sawLoad && !seenLoaders.has(loaderId)) await loaded;
         if (timedOut) throw new Error('Recycle timed out');
         // Clear window.name in the FRESH about:blank realm (immune to shadowed/non-writable window.name or pagehide).
         // Use storageTypes: 'all' so StorageBuckets, Interest Groups, Attribution Reporting, etc. never leak across tests.
-        const clearOps = origins.map(origin =>
-          client.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' }, sessionId));
-        const results = await Promise.all([
-          client.send('Runtime.evaluate', { expression: "window.name = ''" }, sessionId),
-          ...clearOps,
-          client.send('Storage.clearCookies', { browserContextId }),
-          client.send('Network.clearBrowserCache', {}, sessionId),
-          client.send('Browser.resetPermissions', { browserContextId }),
-          client.send('Page.resetNavigationHistory', {}, sessionId),
-          client.send('Target.getTargets', {}),
-        ]);
+        const clearBatch = [
+          ['Runtime.evaluate', { expression: "window.name = ''" }, sessionId],
+          ...origins.map(origin => ['Storage.clearDataForOrigin', { origin, storageTypes: 'all' }, sessionId]),
+          ['Storage.clearCookies', { browserContextId }],
+          ['Network.clearBrowserCache', {}, sessionId],
+          ['Browser.resetPermissions', { browserContextId }],
+          ['Page.resetNavigationHistory', {}, sessionId],
+          ['Target.getTargets', {}],
+        ];
+        const results = await runBatch(clearBatch);
         const targets = results.at(-1)?.targetInfos ?? [];
         const ctxTargets = targets.filter(t => t.browserContextId === browserContextId);
         if (ctxTargets.length !== 1 || ctxTargets[0].targetId !== targetId || ctxTargets[0].type !== 'page') {
@@ -1241,15 +1259,15 @@ export class Page extends DirectPage {
   #ensureMotionTracker() {
     if (!this.#isChromium()) return Promise.resolve();
     if (!this.#motionPromise) {
-      // Pipeline main-world zero-global motion tracker + isolated-world persistent inspector in 1 burst!
-      const p = Promise.all([
-        this.send('Page.addScriptToEvaluateOnNewDocument', {
+      // Pipeline main-world zero-global motion tracker + isolated-world persistent inspector in 1 coalesced packet!
+      const p = this.sendBatch([
+        ['Page.addScriptToEvaluateOnNewDocument', {
           source: buildMotionTrackerSource(this.#motionEv),
-        }),
-        this.send('Page.addScriptToEvaluateOnNewDocument', {
+        }],
+        ['Page.addScriptToEvaluateOnNewDocument', {
           source: isoInspectorSource,
           worldName: this.#isoWorld,
-        }),
+        }],
       ]).then(() => {
         this.#motionInstalled = true;
         this.#isoInstalled = true;
@@ -1415,6 +1433,11 @@ export class Page extends DirectPage {
   send(method, params) {
     this.signal?.throwIfAborted();
     return super.send(method, params);
+  }
+
+  sendBatch(commands) {
+    this.signal?.throwIfAborted();
+    return super.sendBatch(commands);
   }
 
   async evaluate(expression, arg) {
@@ -1660,8 +1683,8 @@ export class Locator {
       await mouse.click(point.x, point.y, { button, clickCount, fastPipeline: true });
       return false;
     }
-    if (operation === 'click' && hold === 0 && clickCount === 1) {
-      await Promise.all([mouse.down({ button }), mouse.up({ button })]);
+    if (operation === 'click' && hold === 0 && clickCount === 1 && Object.hasOwn(buttonBits, button)) {
+      await mouse.downUp({ button });
     } else {
       const timedOut = () => new Error('Timed out waiting for ' + step.label);
       for (let count = 1; count <= clickCount; count++) {

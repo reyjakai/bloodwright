@@ -185,13 +185,14 @@ export class DirectPage extends EventEmitter {
     if (this.isClosed()) throw new Error('Tab is closed');
     this.#sessionIdValue = sessionId;
     this.#bindEvents(sessionId);
-    // Pipeline all initial Page setup commands in a single burst (CDP preserves FIFO order per session).
-    const [, , { frameTree: { frame } }] = await Promise.all([
-      this.client.send('Page.enable', {}, sessionId),
-      this.client.send('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId),
-      this.client.send('Page.getFrameTree', {}, sessionId),
-      ...commands.map(([method, params]) => this.client.send(method, params, sessionId)),
-    ]);
+    // Pipeline all initial Page setup commands in a single coalesced transport write (CDP preserves FIFO order per session).
+    const batch = [
+      ['Page.enable', {}, sessionId],
+      ['Page.setLifecycleEventsEnabled', { enabled: true }, sessionId],
+      ['Page.getFrameTree', {}, sessionId],
+      ...commands.map(([method, params]) => [method, params, sessionId]),
+    ];
+    const [, , { frameTree: { frame } }] = await this.#clientSendBatch(batch);
     this.#frameId = frame.id;
     this.#url = frame.url + (frame.urlFragment ?? '');
     return sessionId;
@@ -219,8 +220,19 @@ export class DirectPage extends EventEmitter {
     return this.#session ??= this.#attach(commands);
   }
 
+  #clientSendBatch(commands) {
+    if (typeof this.client.sendBatch === 'function') return this.client.sendBatch(commands);
+    return Promise.all(commands.map(([method, params, sessionId]) => this.client.send(method, params, sessionId)));
+  }
+
   async send(method, params) {
     return this.client.send(method, params, await this.attach());
+  }
+
+  async sendBatch(commands) {
+    if (!commands.length) return [];
+    const sessionId = await this.attach();
+    return this.#clientSendBatch(commands.map(([method, params]) => [method, params, sessionId]));
   }
 
   mainFrame() { return this.#frame; }
@@ -435,10 +447,10 @@ export class DirectPage extends EventEmitter {
     const text = !(mask & 7) ? char ? value : value === 'Enter' ? '\r' : undefined : undefined;
     const params = { key: value, modifiers: mask, windowsVirtualKeyCode: virtualKey };
     if (keyCode) params.code = keyCode;
-    // Pipeline keyDown + keyUp in one burst (CDP preserves FIFO ordering per session).
-    await Promise.all([
-      this.send('Input.dispatchKeyEvent', { ...params, type: text ? 'keyDown' : 'rawKeyDown', text }),
-      this.send('Input.dispatchKeyEvent', { ...params, type: 'keyUp' }),
+    // Pipeline keyDown + keyUp in one coalesced transport write (CDP preserves FIFO ordering per session).
+    await this.sendBatch([
+      ['Input.dispatchKeyEvent', { ...params, type: text ? 'keyDown' : 'rawKeyDown', text }],
+      ['Input.dispatchKeyEvent', { ...params, type: 'keyUp' }],
     ]);
   }
 }

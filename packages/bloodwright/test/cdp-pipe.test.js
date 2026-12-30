@@ -169,3 +169,105 @@ test('openRawWebSocketTransport enforces RFC 6455 handshake, frame rules, coales
     tr.close();
   }
 });
+
+test('v0.11.0 sendBatch coalesces multiple frames into a single write on pipe and raw WebSocket transports', async (t) => {
+  // 1. Pipe transport coalesces all commands into ONE write() chunk and supports settled:true
+  {
+    const { client, input, output } = fixture(t);
+    const writes = [];
+    input.on('data', chunk => writes.push(chunk.toString('utf8')));
+    const batch = client.sendBatch([
+      ['Page.enable', {}, 's1'],
+      ['Runtime.enable', {}, 's1'],
+      ['Page.navigate', { url: 'about:blank' }, 's1'],
+    ], { settled: true });
+    assert.equal(writes.length, 1, 'pipe sendBatch must coalesce into a single write()');
+    const frames = writes[0].split('\0').filter(Boolean).map(s => JSON.parse(s));
+    assert.deepEqual(frames.map(f => [f.id, f.method, f.sessionId]), [
+      [1, 'Page.enable', 's1'],
+      [2, 'Runtime.enable', 's1'],
+      [3, 'Page.navigate', 's1'],
+    ]);
+    output.write(Buffer.from(
+      '{"id":1,"result":{"ok":1}}\0' +
+      '{"id":2,"error":{"code":-32000,"message":"boom"}}\0' +
+      '{"id":3,"result":{"frameId":"f1"}}\0'
+    ));
+    const settled = await batch;
+    assert.equal(settled[0].status, 'fulfilled');
+    assert.deepEqual(settled[0].value, { ok: 1 });
+    assert.equal(settled[1].status, 'rejected');
+    assert.match(settled[1].reason.message, /boom/);
+    assert.equal(settled[2].status, 'fulfilled');
+    assert.deepEqual(settled[2].value, { frameId: 'f1' });
+  }
+
+  // 2. Raw RFC 6455 WebSocket transport coalesces multiple masked text frames into a single TCP write
+  {
+    const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+    const decodeClientFrames = buf => {
+      const msgs = [];
+      let off = 0;
+      while (off + 2 <= buf.length) {
+        const b0 = buf[off], b1 = buf[off + 1];
+        assert.equal(b0, 0x81, 'expected FIN text frame');
+        assert.ok((b1 & 0x80) !== 0, 'client frame must be masked');
+        let len = b1 & 0x7f;
+        let hdr = 2;
+        if (len === 126) { len = buf.readUInt16BE(off + 2); hdr = 4; }
+        else if (len === 127) { len = Number(buf.readBigUInt64BE(off + 2)); hdr = 10; }
+        const mask = buf.subarray(off + hdr, off + hdr + 4);
+        const raw = Buffer.allocUnsafe(len);
+        const start = off + hdr + 4;
+        for (let i = 0; i < len; i++) raw[i] = buf[start + i] ^ mask[i & 3];
+        msgs.push(JSON.parse(raw.toString('utf8')));
+        off = start + len;
+      }
+      assert.equal(off, buf.length);
+      return msgs;
+    };
+    const makeServerText = obj => {
+      const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+      const hdr = payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+      return Buffer.concat([hdr, payload]);
+    };
+
+    let receivedChunks = [];
+    const srv = createServer(sock => {
+      let upgraded = false;
+      sock.on('data', d => {
+        if (!upgraded) {
+          upgraded = true;
+          const m = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(d.toString('latin1'));
+          const accept = createHash('sha1').update((m ? m[1].trim() : '') + WS_GUID).digest('base64');
+          sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+          return;
+        }
+        receivedChunks.push(d);
+        const decoded = decodeClientFrames(Buffer.concat(receivedChunks));
+        if (decoded.length === 3) {
+          sock.write(Buffer.concat(decoded.map(msg => makeServerText({ id: msg.id, result: { echoed: msg.method } }))));
+        }
+      });
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    t.after(() => srv.close());
+    const url = new URL(`ws://127.0.0.1:${srv.address().port}/devtools/browser/batch`);
+    const tr = await openRawWebSocketTransport(url, 2000);
+    const client = new CDPClient(tr, 2000);
+    t.after(() => client.close());
+    const results = await client.sendBatch([
+      ['Input.dispatchMouseEvent', { type: 'mouseMoved', x: 10, y: 20 }, 's1'],
+      ['Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 20, button: 'left' }, 's1'],
+      ['Input.dispatchMouseEvent', { type: 'mouseReleased', x: 10, y: 20, button: 'left' }, 's1'],
+    ]);
+    assert.deepEqual(results, [
+      { echoed: 'Input.dispatchMouseEvent' },
+      { echoed: 'Input.dispatchMouseEvent' },
+      { echoed: 'Input.dispatchMouseEvent' },
+    ]);
+    assert.equal(receivedChunks.length, 1, 'raw WS sendBatch should coalesce all 3 frames into one TCP packet');
+  }
+});

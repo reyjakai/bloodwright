@@ -105,7 +105,7 @@ const help = `Usage: bloodwright [global options] <command>
   status | sessions | close
   daemon start | stop | status
   mcp [--engine auto|blood|chromium] [--headed] [--cdp-url <url>]
-  test [paths...] [--workers N] [--executable-path PATH] [--headless] [--no-sandbox] [--share-browser] [--threads] [--timeout MS]
+  test [paths...] [--workers N] [--executable-path PATH] [--headless] [--no-sandbox] [--share-browser] [--threads] [--in-process] [--daemon] [--daemon-stop] [--daemon-status] [--timeout MS]
 
 Targets can be snapshot refs (@e1 or e1) or CSS selectors.
 Playwright-specific selectors require the optional playwright package. Tab indexes are zero-based.
@@ -148,7 +148,7 @@ const commandOptions = {
   mcp: browserOptions,
   snapshot: ['diff', 'interactive'],
   screenshot: ['full-page'],
-  test: ['workers', 'executable-path', 'headless', 'no-sandbox', 'share-browser', 'isolate-browsers', 'threads'],
+  test: ['workers', 'executable-path', 'headless', 'no-sandbox', 'share-browser', 'isolate-browsers', 'threads', 'in-process', 'daemon', 'daemon-stop', 'daemon-status'],
 };
 
 const timedCommands = new Set([
@@ -231,6 +231,10 @@ async function main() {
       'share-browser': { type: 'boolean' },
       'isolate-browsers': { type: 'boolean' },
       threads: { type: 'boolean' },
+      'in-process': { type: 'boolean' },
+      daemon: { type: 'boolean' },
+      'daemon-stop': { type: 'boolean' },
+      'daemon-status': { type: 'boolean' },
     },
   });
   if (values.help || (!positionals.length && !values.version)) {
@@ -267,14 +271,138 @@ async function main() {
   let result;
   switch (command) {
     case 'test': {
-      const { runTests } = await import('./runner.js');
       const workers = values.workers;
       if (workers !== undefined && !/^\d+$/.test(workers)) throw new Error('Workers must be a positive integer');
+      if (values['daemon-stop'] || values['daemon-status'] || values.daemon) {
+        const MAX_DAEMON_LINE_BYTES = 16 * 1024 * 1024;
+        const testDir = daemonDir
+          ? join(resolve(daemonDir), 'test-daemon')
+          : resolve(process.env.BLOODWRIGHT_TEST_DAEMON_DIR
+            || join(process.env.XDG_RUNTIME_DIR || tmpdir(), 'bloodwright-test-' + (process.getuid?.() ?? 'user')));
+        const sendTestDaemon = async (method, params, reqTimeout) => {
+          const info = await lstat(testDir);
+          if (!info.isDirectory() || (!windows && (info.uid !== process.getuid() || (info.mode & 0o077)))) {
+            throw new Error('Test daemon directory must be a private directory owned by the current user: ' + testDir);
+          }
+          let options = { path: join(testDir, 'test-daemon.sock') };
+          let token;
+          if (windows) {
+            const metadata = JSON.parse(await readFile(join(testDir, 'test-daemon.json'), 'utf8'));
+            options = { host: '127.0.0.1', port: metadata.port };
+            token = metadata.token;
+          }
+          const id = randomUUID();
+          const payload = JSON.stringify({ id, method, params, token }) + '\n';
+          return new Promise((done, reject) => {
+            const socket = createConnection(options);
+            socket.setNoDelay(true);
+            const timer = reqTimeout ? setTimeout(() => finish(new Error('Test daemon request timed out: ' + method)), reqTimeout) : undefined;
+            function finish(error, res) {
+              clearTimeout(timer);
+              socket.destroy();
+              if (error) reject(error);
+              else done(res);
+            }
+            let buffer = '';
+            socket.setEncoding('utf8');
+            socket.once('connect', () => socket.write(payload));
+            socket.on('error', finish);
+            socket.on('close', () => finish(new Error('Test daemon disconnected before responding')));
+            socket.on('data', chunk => {
+              buffer += chunk;
+              if (Buffer.byteLength(buffer, 'utf8') > MAX_DAEMON_LINE_BYTES) {
+                finish(new Error('Test daemon response exceeded maximum size'));
+                return;
+              }
+              const newline = buffer.indexOf('\n');
+              if (newline === -1) return;
+              try {
+                const response = JSON.parse(buffer.slice(0, newline));
+                if (!response || typeof response !== 'object' || response.id !== id) {
+                  throw new Error('Mismatched test daemon response');
+                }
+                if (response.error) {
+                  const err = new Error(response.error.message || 'Test daemon error');
+                  err.stdout = response.error.stdout || '';
+                  err.stderr = response.error.stderr || '';
+                  throw err;
+                }
+                finish(null, response.result);
+              } catch (error) {
+                finish(error);
+              }
+            });
+          });
+        };
+        if (values['daemon-stop']) {
+          try {
+            await sendTestDaemon('stop', {}, 30_000);
+            result = { stopped: true };
+          } catch (error) {
+            if (unavailable(error)) result = { stopped: false };
+            else throw error;
+          }
+          process.stdout.write((values.json ? JSON.stringify(result) : (result.stopped ? 'Test daemon stopped' : 'Test daemon not running')) + '\n');
+          return;
+        }
+        if (values['daemon-status']) {
+          try {
+            result = await sendTestDaemon('status', {}, 1_500);
+          } catch (error) {
+            if (unavailable(error)) result = { running: false };
+            else throw error;
+          }
+          process.stdout.write((values.json ? JSON.stringify(result)
+            : (result.running ? `Test daemon running (PID ${result.pid}, runs ${result.runsServed}, warmSlots ${result.warmSlots})` : 'Test daemon not running')) + '\n');
+          return;
+        }
+        const runParams = {
+          cwd: process.cwd(),
+          paths: args,
+          workers: workers === undefined ? 1 : Number(workers),
+          executablePath: values['executable-path'],
+          headless: values.headless,
+          chromiumSandbox: !values['no-sandbox'],
+          shareBrowser: values['share-browser'],
+          isolateBrowsers: values['isolate-browsers'],
+          threads: values.threads,
+          inProcess: values['in-process'] ?? (!values.threads && !values['isolate-browsers']),
+          timeout,
+        };
+        const reqTimeout = timeout === 0 ? 0 : Math.min(2_147_483_647, Math.max(300_000, (timeout ?? 30_000) * 4));
+        const runWithFlush = async () => {
+          try {
+            return await sendTestDaemon('run', runParams, reqTimeout);
+          } catch (error) {
+            if (error?.stdout) process.stdout.write(error.stdout);
+            if (error?.stderr) process.stderr.write(error.stderr);
+            throw error;
+          }
+        };
+        let daemonResult;
+        try {
+          daemonResult = await runWithFlush();
+        } catch (error) {
+          if (unavailable(error)) {
+            const { ensureTestDaemon } = await import('./test-daemon.js');
+            await ensureTestDaemon({ daemonDir });
+            daemonResult = await runWithFlush();
+          } else {
+            throw error;
+          }
+        }
+        if (daemonResult.stdout) process.stdout.write(daemonResult.stdout);
+        if (daemonResult.stderr) process.stderr.write(daemonResult.stderr);
+        process.exitCode = daemonResult.failed ? 1 : 0;
+        return;
+      }
+      const { runTests } = await import('./runner.js');
       const { failed } = await runTests(args, {
         workers: workers === undefined ? undefined : Number(workers),
         executablePath: values['executable-path'], headless: values.headless,
         chromiumSandbox: !values['no-sandbox'], shareBrowser: values['share-browser'],
-        isolateBrowsers: values['isolate-browsers'], threads: values.threads, timeout,
+        isolateBrowsers: values['isolate-browsers'], threads: values.threads,
+        inProcess: values['in-process'], timeout,
       });
       process.exitCode = failed ? 1 : 0;
       return;

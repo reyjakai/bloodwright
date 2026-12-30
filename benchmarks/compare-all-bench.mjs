@@ -858,7 +858,7 @@ async function sampleTreeMemLinux(rootPid) {
   }
 }
 
-async function runTimedRunner(cmd, args, cwd, env) {
+async function runTimedRunner(cmd, args, cwd, env, memPidOverride = 0) {
   const t0 = performance.now();
   const child = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '', err = '';
@@ -869,9 +869,10 @@ async function runTimedRunner(cmd, args, cwd, env) {
   let peakChromes = 0;
   let alive = true;
   const stopSample = new AbortController();
+  const targetPid = memPidOverride || child.pid;
   const sampler = (async () => {
     while (alive) {
-      const s = isWin ? await sampleTreeMemWin(child.pid) : await sampleTreeMemLinux(child.pid);
+      const s = isWin ? await sampleTreeMemWin(targetPid) : await sampleTreeMemLinux(targetPid);
       if (s.mb > peakMb) peakMb = s.mb;
       if (s.chromes > peakChromes) peakChromes = s.chromes;
       await delay(isWin ? 250 : 100, undefined, { signal: stopSample.signal }).catch(() => {});
@@ -905,9 +906,9 @@ try {
       { name: 'raihankhan-mcp', fn: t => runBwStyleMcpTask(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
       { name: 'raihankhan-batch', fn: t => runRaihankhanBatchTask(bwEnv, srv.base, t) },
       { name: 'playwright-api', fn: t => runPlaywrightApiTask(srv.base, t) },
-      { name: 'v0.10.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
-      { name: 'v0.10.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
-      { name: 'v0.10.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
+      { name: 'v0.11.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
+      { name: 'v0.11.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
+      { name: 'v0.11.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
     ];
 
     for (const task of tasks) {
@@ -981,25 +982,40 @@ try {
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.10.0',
+          name: 'reyjakai/bloodwright v0.11.0',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.10.0 (--share-browser)',
+          name: 'reyjakai/bloodwright v0.11.0 (--share-browser)',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--share-browser', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.10.0 (--share-browser --threads)',
+          name: 'reyjakai/bloodwright v0.11.0 (--share-browser --threads)',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--share-browser', '--threads', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
+        },
+        {
+          name: 'reyjakai/bloodwright v0.11.0 (--in-process)',
+          cmd: process.execPath,
+          args: [oursCli, 'test', '--workers', '4', '--in-process', '--executable-path', CHROME, specDir],
+          cwd: specDir,
+          env: { ...process.env },
+        },
+        {
+          name: 'reyjakai/bloodwright v0.11.0 (--daemon warm)',
+          cmd: process.execPath,
+          args: [oursCli, 'test', '--workers', '4', '--daemon', '--executable-path', CHROME, specDir],
+          cwd: specDir,
+          env: { ...process.env },
+          isWarmDaemon: true,
         },
       ];
 
@@ -1007,17 +1023,39 @@ try {
       for (const arm of runnerArms) {
         const msList = [], mbList = [], chrList = [];
         let lastCode = -1, passed = 0;
-        for (let r = 0; r < runnerRuns; r++) {
-          const res = await runTimedRunner(arm.cmd, arm.args, arm.cwd, arm.env);
-          lastCode = res.code;
-          const m = /(\d+)\s+passed/.exec(res.out + '\n' + res.err);
-          passed = m ? Number(m[1]) : 0;
-          console.error(`  [runner 40-tests run ${r + 1}/${runnerRuns}] ${arm.name}: code=${res.code} passed=${passed} time=${(res.ms / 1000).toFixed(2)}s peakRAM=${res.peakMb.toFixed(0)}MiB peakChromes=${res.peakChromes}`);
-          if (res.code !== 0) console.error('    STDERR:', (res.err || res.out).slice(0, 400));
-          if (res.code === 0 && passed === 40) {
-            msList.push(res.ms);
-            mbList.push(res.peakMb);
-            chrList.push(res.peakChromes);
+        let daemonDir = null;
+        let daemonPid = 0;
+        try {
+          let armArgs = arm.args;
+          if (arm.isWarmDaemon) {
+            daemonDir = await mkdtemp(join(tmpdir(), 'bw-bench-td-'));
+            armArgs = [oursCli, '--daemon-dir', daemonDir, 'test', '--workers', '4', '--daemon', '--executable-path', CHROME, specDir];
+            // Prime daemon + warm BrowserContext/Page standby pool before timed runs
+            await runTimedRunner(arm.cmd, armArgs, arm.cwd, arm.env);
+            await delay(300);
+            try {
+              const { stdout: stOut } = await execFileAsync(arm.cmd, [oursCli, '--daemon-dir', daemonDir, '--json', 'test', '--daemon-status'], { cwd: arm.cwd, env: arm.env });
+              daemonPid = JSON.parse(stOut).pid || 0;
+            } catch {}
+          }
+          for (let r = 0; r < runnerRuns; r++) {
+            if (arm.isWarmDaemon && r > 0) await delay(250);
+            const res = await runTimedRunner(arm.cmd, armArgs, arm.cwd, arm.env, daemonPid);
+            lastCode = res.code;
+            const m = /(\d+)\s+passed/.exec(res.out + '\n' + res.err);
+            passed = m ? Number(m[1]) : 0;
+            console.error(`  [runner 40-tests run ${r + 1}/${runnerRuns}] ${arm.name}: code=${res.code} passed=${passed} time=${(res.ms / 1000).toFixed(2)}s peakRAM=${res.peakMb.toFixed(0)}MiB peakChromes=${res.peakChromes}`);
+            if (res.code !== 0) console.error('    STDERR:', (res.err || res.out).slice(0, 400));
+            if (res.code === 0 && passed === 40) {
+              msList.push(res.ms);
+              mbList.push(res.peakMb);
+              chrList.push(res.peakChromes);
+            }
+          }
+        } finally {
+          if (daemonDir) {
+            await execFileAsync(arm.cmd, [oursCli, '--daemon-dir', daemonDir, 'test', '--daemon-stop'], { cwd: arm.cwd, env: arm.env }).catch(() => {});
+            await rm(daemonDir, { recursive: true, force: true }).catch(() => {});
           }
         }
         results.runner[arm.name] = msList.length ? {

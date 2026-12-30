@@ -24,10 +24,34 @@ const timerHook = createHook({
     else scope.timers?.add(timer);
   },
 });
+let timerHookRefs = 0;
+function acquireTimerHook() {
+  if (++timerHookRefs === 1) timerHook.enable();
+}
+function releaseTimerHook() {
+  if (timerHookRefs > 0 && --timerHookRefs === 0) timerHook.disable();
+}
+const clientDiscoverPromises = new WeakMap();
+function ensureClientDiscover(client) {
+  let promise = clientDiscoverPromises.get(client);
+  if (!promise) {
+    promise = client.send('Target.setDiscoverTargets', { discover: true }).then(
+      () => true,
+      () => {
+        if (clientDiscoverPromises.get(client) === promise) clientDiscoverPromises.delete(client);
+        return false;
+      },
+    );
+    clientDiscoverPromises.set(client, promise);
+  }
+  return promise;
+}
 class Skip extends Error {}
 let current;
 let specRoots;
 let collected = false;
+let activeCacheBust = '';
+let daemonRunCounter = 0;
 
 function callingSpec() {
   const previous = Error.prepareStackTrace;
@@ -141,7 +165,7 @@ export const test = createTest();
 export default test;
 
 const specPattern = /(?:^|[.-])(?:spec|test)\.(?:[cm]?js|m?ts)$/;
-async function specFiles(paths) {
+async function specFiles(paths, cwd = process.cwd()) {
   const files = new Set();
   const seen = new Set();
   async function visit(path, explicit = false) {
@@ -159,7 +183,7 @@ async function specFiles(paths) {
       files.add(await realpath(path));
     }
   }
-  for (const path of paths.length ? paths : ['.']) await visit(resolve(path), true);
+  for (const path of paths.length ? paths : ['.']) await visit(resolve(cwd, path), true);
   return [...files];
 }
 
@@ -169,7 +193,19 @@ const missingModuleCodes = new Set(['ERR_MODULE_NOT_FOUND', 'ERR_UNSUPPORTED_DIR
 let syncLoaderHook;
 let loaderPort;
 
-async function setLoaderActive(active) {
+function applyCacheBust(resolved) {
+  if (!activeCacheBust || !resolved?.url?.startsWith('file:')) return resolved;
+  if (resolved.url === runnerUrl || resolved.url.includes('/node_modules/')) return resolved;
+  const u = new URL(resolved.url);
+  if (!u.searchParams.has('bw_run')) {
+    u.searchParams.set('bw_run', activeCacheBust);
+    return { ...resolved, url: u.href };
+  }
+  return resolved;
+}
+
+async function setLoaderActive(active, cacheBust = '') {
+  activeCacheBust = active ? cacheBust : '';
   if (typeof nodeModule.registerHooks === 'function') {
     if (active) {
       if (!syncLoaderHook) {
@@ -179,20 +215,24 @@ async function setLoaderActive(active) {
               return { url: runnerUrl, shortCircuit: true };
             }
             if (/^\.\.?\//.test(specifier) && context.parentURL?.startsWith('file:')) {
-              const url = new URL(specifier, context.parentURL);
+              const parent = new URL(context.parentURL);
+              parent.search = '';
+              parent.hash = '';
+              const url = new URL(specifier, parent);
               if (!extname(url.pathname)) {
-                try { return nextResolve(specifier, context); }
+                try { return applyCacheBust(nextResolve(specifier, context)); }
                 catch (error) {
                   if (!missingModuleCodes.has(error.code)) throw error;
                   for (const extension of specExtensions) {
                     const candidate = new URL(url);
                     candidate.pathname = candidate.pathname.replace(/\/$/, '') + extension;
-                    try { return nextResolve(candidate.href, context); }
+                    try { return applyCacheBust(nextResolve(candidate.href, context)); }
                     catch (cause) { if (!missingModuleCodes.has(cause.code)) throw cause; }
                   }
                   throw error;
                 }
               }
+              return applyCacheBust(nextResolve(specifier, context));
             }
             return nextResolve(specifier, context);
           },
@@ -200,7 +240,10 @@ async function setLoaderActive(active) {
             if (url.startsWith('file:') && /\.(?:ts|mts)$/.test(new URL(url).pathname) && !context.conditions?.includes('require')) {
               const [major, minor] = process.versions.node.split('.').map(Number);
               if (major === 22 && minor < 7) throw new Error('TypeScript specs require Node.js 22.7 or later');
-              return { format: 'module-typescript', source: readFileSync(new URL(url), 'utf8'), shortCircuit: true };
+              const clean = new URL(url);
+              clean.search = '';
+              clean.hash = '';
+              return { format: 'module-typescript', source: readFileSync(clean, 'utf8'), shortCircuit: true };
             }
             return nextLoad(url, context);
           },
@@ -220,45 +263,51 @@ async function setLoaderActive(active) {
   const ack = once(loaderPort, 'message');
   loaderPort.ref();
   try {
-    loaderPort.postMessage(active);
+    loaderPort.postMessage({ active, cacheBust: activeCacheBust });
     await ack;
   } finally { loaderPort.unref(); }
 }
 
-async function collect(files) {
-  if (collected) throw new Error('The lightweight runner supports one run per process; start a new process to run again');
-  collected = true;
-  return collectSpecs(files, createSpecRoots(files));
+async function collect(files, { reuseProcess = false, cacheBust = '', cwd = process.cwd() } = {}) {
+  if (!reuseProcess) {
+    if (collected) throw new Error('The lightweight runner supports one run per process; start a new process to run again');
+    collected = true;
+  }
+  return collectSpecs(files, createSpecRoots(files, cacheBust, cwd), cacheBust);
 }
 
-async function collectSpecs(files, roots) {
+async function collectSpecs(files, roots, cacheBust = '') {
   try {
     specRoots = roots;
-    await setLoaderActive(true);
-    return await importSpecs(files);
+    await setLoaderActive(true, cacheBust);
+    return await importSpecs(files, cacheBust);
   } finally {
     specRoots = undefined;
-    if (loaderPort || syncLoaderHook) await setLoaderActive(false);
+    if (loaderPort || syncLoaderHook) await setLoaderActive(false, '');
   }
 }
 
-function createSpecRoots(knownFiles) {
+function createSpecRoots(knownFiles, cacheBust = '', cwd = process.cwd()) {
   const roots = new Map();
+  const suffix = cacheBust ? '?bw_run=' + cacheBust : '';
   for (const file of knownFiles) {
-    const root = { ...suite(relative(process.cwd(), file)), isRoot: true };
-    roots.set(pathToFileURL(file).href, root);
+    const root = { ...suite(relative(cwd, file)), isRoot: true };
+    const href = pathToFileURL(file).href;
+    roots.set(href, root);
+    if (suffix) roots.set(href + suffix, root);
     roots.set(file, root);
   }
   return roots;
 }
 
-async function importSpecs(files) {
+async function importSpecs(files, cacheBust = '') {
   const cases = [];
   const ids = new Set();
+  const suffix = cacheBust ? '?bw_run=' + cacheBust : '';
   try {
     for (const file of files) {
       current = specRoots.get(file);
-      await import(pathToFileURL(file).href);
+      await import(pathToFileURL(file).href + suffix);
     }
   } finally {
     current = undefined;
@@ -575,10 +624,13 @@ function entryNeedsBrowser(entry) {
   return false;
 }
 
-async function execute(units, options, workerIndex, shutdown, eagerBrowser = false, initialPageOptions = null) {
+async function execute(units, options, workerIndex, shutdown, eagerBrowser = false, initialPageOptions = null, sharedRuntime = null) {
   const results = [];
   const { timeout, sharedBrowser, ...launchOptions } = options;
+  const externalClient = Boolean(sharedRuntime?.getClient);
+  let ownsClient = !externalClient;
   let browser;
+  let attachedClient;
   const prewarmedQueue = [];
   let closingBrowser = false;
   const pendingDisposals = new Set();
@@ -587,36 +639,43 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
   const primaryTargets = new Map();
   const taintedContexts = new Set();
   let discoverEnabled = false;
+  const onTargetCreated = ({ method, params }) => {
+    if (method !== 'Target.targetCreated') return;
+    const info = params?.targetInfo;
+    const ctxId = info?.browserContextId;
+    if (!ctxId || !ownedContexts.has(ctxId)) return;
+    const primary = primaryTargets.get(ctxId);
+    if (!primary) {
+      if (info.type === 'page') primaryTargets.set(ctxId, info.targetId);
+      else taintedContexts.add(ctxId);
+    } else if (info.targetId !== primary) {
+      // Any secondary target (OOPIF, self-closing popup, service/shared worker) permanently taints this context.
+      taintedContexts.add(ctxId);
+    }
+  };
   const trackBrowserTargets = client => {
-    client.on('event', ({ method, params }) => {
-      if (method !== 'Target.targetCreated') return;
-      const info = params?.targetInfo;
-      const ctxId = info?.browserContextId;
-      if (!ctxId || !ownedContexts.has(ctxId)) return;
-      const primary = primaryTargets.get(ctxId);
-      if (!primary) {
-        if (info.type === 'page') primaryTargets.set(ctxId, info.targetId);
-        else taintedContexts.add(ctxId);
-      } else if (info.targetId !== primary) {
-        // Any secondary target (OOPIF, self-closing popup, service/shared worker) permanently taints this context.
-        taintedContexts.add(ctxId);
-      }
-    });
-    return client.send('Target.setDiscoverTargets', { discover: true }).then(
-      () => { discoverEnabled = true; },
+    attachedClient = client;
+    client.on('event', onTargetCreated);
+    return ensureClientDiscover(client).then(
+      ok => { discoverEnabled = ok; },
       () => { discoverEnabled = false; },
     );
   };
   const getBrowser = () => browser ??= (async () => {
     const launchTimeout = timeout && Math.max(timeout, 30_000);
     let client;
-    if (sharedBrowser && activeWorkerIpc) {
+    if (externalClient) {
+      client = await sharedRuntime.getClient();
+    } else if (sharedBrowser && activeWorkerIpc) {
       const acquired = await requestSharedBrowser(shutdown.signal);
       if (!acquired.fallback) {
         client = await launchDirect({ cdpUrl: acquired.endpoint, sharedPid: acquired.pid, timeout: launchTimeout }, shutdown.signal);
       }
     }
-    if (!client) client = await launchDirect({ ...launchOptions, timeout: launchTimeout }, shutdown.signal);
+    if (!client) {
+      ownsClient = true;
+      client = await launchDirect({ ...launchOptions, timeout: launchTimeout }, shutdown.signal);
+    }
     if (launchOptions.engine !== 'blood' && !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(launchOptions.executablePath ?? '')) {
       // Pipeline Target.setDiscoverTargets in parallel with initial BrowserContext/Page creation (0 extra startup RTT).
       // Recycling checks discoverEnabled at test close, failing closed if this hasn't resolved yet.
@@ -626,17 +685,21 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
   })();
   if (eagerBrowser && !shutdown.signal.aborted) {
     void getBrowser().then(() => {
-      if (initialPageOptions && !closingBrowser && !shutdown.signal.aborted) {
+      if (initialPageOptions && !closingBrowser && !shutdown.signal.aborted && !sharedRuntime?.hasWarmSlot?.()) {
         startPrewarmContext(initialPageOptions, 1);
       }
     }, () => {});
   }
-  function samePageOptions(a, b) {
+  function sameEmulationOptions(a, b) {
     if (!a || !b) return false;
-    if (a.timeout !== b.timeout || a.baseURL !== b.baseURL || a.colorScheme !== b.colorScheme || a.reducedMotion !== b.reducedMotion) return false;
+    if (a.colorScheme !== b.colorScheme || a.reducedMotion !== b.reducedMotion) return false;
     if (a.viewport === b.viewport) return true;
     if (!a.viewport || !b.viewport) return false;
     return a.viewport.width === b.viewport.width && a.viewport.height === b.viewport.height;
+  }
+  function samePageOptions(a, b) {
+    if (!sameEmulationOptions(a, b)) return false;
+    return a.timeout === b.timeout && a.baseURL === b.baseURL;
   }
   function wrapContext(client, browserContextId, pageOptions = {}, prewarmedPage = null) {
     const pages = new Set();
@@ -741,21 +804,21 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
       prewarmedQueue.push(promise);
     }
   }
-  function queueRecycleContext(ctx, oldPage, nextPageOptions) {
+  function queueRecycleContext(ctx, oldPage, nextPageOptions, forWarmReturn = false) {
     const client = ctx._client;
     const browserContextId = ctx._browserContextId;
     const desc = oldPage.recycleDescriptor();
     oldPage.dispose();
     const promise = (async () => {
       try {
-        if (closingBrowser || shutdown.signal.aborted) {
+        if ((!forWarmReturn && closingBrowser) || shutdown.signal.aborted) {
           await client.send('Target.disposeBrowserContext', { browserContextId }).catch(() => {});
           return null;
         }
         const { frameId } = await Page.resetForRecycle(
           client, browserContextId, desc.targetId, desc.sessionId, desc.frameId, desc.origins,
         );
-        if (closingBrowser || shutdown.signal.aborted || taintedContexts.has(browserContextId)) {
+        if ((!forWarmReturn && closingBrowser) || shutdown.signal.aborted || taintedContexts.has(browserContextId)) {
           ownedContexts.delete(browserContextId);
           primaryTargets.delete(browserContextId);
           taintedContexts.delete(browserContextId);
@@ -789,7 +852,8 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
     return promise.then(async entry => {
       if (!entry) return null;
       const { client, browserContextId, page, pageOptions: warmOpts } = entry;
-      if (page && samePageOptions(warmOpts, pageOptions)) {
+      if (page && sameEmulationOptions(warmOpts, pageOptions)) {
+        page.options = { ...page.options, timeout: pageOptions.timeout, baseURL: pageOptions.baseURL };
         return wrapContext(client, browserContextId, pageOptions, page);
       }
       if (page) {
@@ -801,10 +865,12 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
   }
   async function drainPrewarmAndDisposals() {
     closingBrowser = true;
-    // On clean exit of a shared-browser worker, every context was created with disposeOnDetach: true,
-    // so closing the worker's WebSocket immediately disposes all spare contexts inside Chromium
-    // without paying extra sequential Target.disposeBrowserContext RTTs!
-    if (sharedBrowser && !shutdown.signal.aborted && !pendingDisposals.size && !disposalErrors.length) {
+    // On clean exit of a per-worker shared-browser process/thread (non-external client), every context was created
+    // with disposeOnDetach: true, so closing the worker's WebSocket immediately disposes all spare contexts inside
+    // Chromium without paying extra sequential Target.disposeBrowserContext RTTs!
+    // When sharing an external long-lived CDPClient (--in-process or --daemon), the WS stays open so we MUST
+    // either return clean standby slots to the daemon warm pool or explicitly dispose them.
+    if (sharedBrowser && ownsClient && !shutdown.signal.aborted && !pendingDisposals.size && !disposalErrors.length) {
       const batch = prewarmedQueue.splice(0);
       for (const promise of batch) {
         void promise.then(entry => entry?.page?.dispose(), () => {});
@@ -825,6 +891,9 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
             ownedContexts.delete(browserContextId);
             primaryTargets.delete(browserContextId);
             taintedContexts.delete(browserContextId);
+            if (!shutdown.signal.aborted && page && sharedRuntime?.returnWarmSlot?.(entry)) {
+              return;
+            }
             page?.dispose();
             await client.send('Target.disposeBrowserContext', { browserContextId });
           } catch {
@@ -839,10 +908,14 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
   let closeBrowserPromise;
   const closeBrowser = () => (closeBrowserPromise ??= (async () => {
     await drainPrewarmAndDisposals();
+    if (attachedClient) {
+      attachedClient.off('event', onTargetCreated);
+      attachedClient = undefined;
+    }
     const client = await browser?.catch(error => {
       if (shutdown.signal.aborted && error !== shutdown.signal.reason) throw error;
     });
-    await client?.close();
+    if (ownsClient) await client?.close();
     if (disposalErrors.length) {
       throw new Error(disposalErrors.map(closeErrorText).join('; '));
     }
@@ -877,7 +950,30 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
             if (hit) {
               context = hit;
               // Keep 1 standby slot ready while this test runs; ping-pong recycling refills the 2nd slot on close.
-              if (canPrewarmNext && prewarmedQueue.length < 1) {
+              if (canPrewarmNext && prewarmedQueue.length < 1 && !sharedRuntime?.hasWarmSlot?.()) {
+                startPrewarmContext(nextPageOptions, 1, true);
+              }
+              return context;
+            }
+          }
+          if (sharedRuntime?.takeWarmSlot) {
+            await getBrowser();
+            const warm = await sharedRuntime.takeWarmSlot(pageOptions);
+            if (warm) {
+              const { client, browserContextId, page: warmPage, pageOptions: warmOpts } = warm;
+              ownedContexts.add(browserContextId);
+              if (warmPage && sameEmulationOptions(warmOpts, pageOptions)) {
+                if (warmPage.targetId) primaryTargets.set(browserContextId, warmPage.targetId);
+                warmPage.options = { ...warmPage.options, timeout: pageOptions.timeout, baseURL: pageOptions.baseURL };
+                context = wrapContext(client, browserContextId, pageOptions, warmPage);
+              } else {
+                if (warmPage) {
+                  warmPage.dispose();
+                  await client.send('Target.closeTarget', { targetId: warmPage.targetId }).catch(() => {});
+                }
+                context = wrapContext(client, browserContextId, pageOptions, null);
+              }
+              if (canPrewarmNext && prewarmedQueue.length < 1 && !sharedRuntime?.hasWarmSlot?.()) {
                 startPrewarmContext(nextPageOptions, 1, true);
               }
               return context;
@@ -885,7 +981,7 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
           }
         }
         context = await browserFixture.newContext(pageOptions);
-        if (canPrewarm && canPrewarmNext && prewarmedQueue.length < 1) {
+        if (canPrewarm && canPrewarmNext && prewarmedQueue.length < 1 && !sharedRuntime?.hasWarmSlot?.()) {
           startPrewarmContext(nextPageOptions, 1, true);
         }
         return context;
@@ -966,15 +1062,17 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
         await opening?.catch(() => {});
         if (context) {
           const ctxId = context._browserContextId;
-          const canRecycle = discoverEnabled && launchOptions.headless !== false && canPrewarmNext && !syncDispose
+          const wantWarmReturn = Boolean(sharedRuntime?.wantsWarmSlot?.());
+          const recycleNextOptions = nextPageOptions ?? (wantWarmReturn ? pageOptions : null);
+          const canRecycle = discoverEnabled && launchOptions.headless !== false && (canPrewarmNext || wantWarmReturn) && !syncDispose
             && !errors.length && !shutdown.signal.aborted && !directContextRequested && !usedCustomBrowserOrContext
             && !entry.fixtures.has('browser') && !entry.fixtures.has('context')
             && context._canRecycle?.() && page?.isRecyclable?.()
             && !taintedContexts.has(ctxId)
-            && nextPageOptions && samePageOptions(pageOptions, nextPageOptions)
+            && recycleNextOptions && sameEmulationOptions(pageOptions, recycleNextOptions)
             && prewarmedQueue.length < 2;
           if (canRecycle) {
-            queueRecycleContext(context, page, nextPageOptions);
+            queueRecycleContext(context, page, recycleNextOptions, wantWarmReturn);
           } else if (canPrewarmNext && !syncDispose && !errors.length && !shutdown.signal.aborted) {
             await queueDispose(context);
           } else {
@@ -1057,7 +1155,7 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
     }
     checkErrors(errors);
   }
-  timerHook.enable();
+  acquireTimerHook();
   try {
     for await (const cases of units) {
       for (const { groups } of cases) for (const group of groups) remaining.set(group, (remaining.get(group) ?? 0) + 1);
@@ -1110,9 +1208,11 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
       else Object.assign(last, { status: 'failed', error: details });
     }
   } finally {
-    timerHook.disable();
+    releaseTimerHook();
     try { await closeBrowser(); }
     catch (error) { closeError = closeErrorText(error); }
+    const idx = shutdown.cleanups.indexOf(closeBrowser);
+    if (idx !== -1) shutdown.cleanups.splice(idx, 1);
   }
   return { results, closeError };
 }
@@ -1417,31 +1517,132 @@ function titleFilter(grep) {
   };
 }
 
+async function* inProcessUnits(firstUnit, takeUnit, byId, shutdown) {
+  let unit = firstUnit;
+  while (unit) {
+    const selected = unit.ids.map(id => byId.get(id));
+    selected.hasMore = Boolean(unit.hasMore);
+    selected.moreRemaining = Number(unit.moreRemaining ?? (unit.hasMore ? 1 : 0));
+    yield selected;
+    shutdown.signal.throwIfAborted();
+    unit = takeUnit(0);
+  }
+}
+
+export async function createWarmSlot(client, options = {}) {
+  const { browserContextId } = await client.send('Target.createBrowserContext', { disposeOnDetach: true });
+  const pageOptions = {
+    timeout: options.timeout ?? 30_000,
+    viewport: options.viewport,
+    colorScheme: options.colorScheme,
+    reducedMotion: options.reducedMotion,
+    baseURL: options.baseURL,
+  };
+  try {
+    const page = await Page.create(
+      client, browserContextId, {
+        timeout: pageOptions.timeout,
+        sharedBrowser: true,
+        engine: options.engine,
+        executablePath: options.executablePath,
+        viewport: pageOptions.viewport,
+        colorScheme: pageOptions.colorScheme,
+        reducedMotion: pageOptions.reducedMotion,
+      }, () => runtime.getStore(),
+    );
+    await Promise.all([page.prewarmMotionTracker(), page.prewarmRenderer()]);
+    return { client, browserContextId, page, pageOptions };
+  } catch (error) {
+    await client.send('Target.disposeBrowserContext', { browserContextId }).catch(() => {});
+    throw error;
+  }
+}
+
+export async function disposeWarmSlot(slot) {
+  if (!slot) return;
+  try { slot.page?.dispose(); } catch {}
+  try {
+    await slot.client.send('Target.disposeBrowserContext', { browserContextId: slot.browserContextId });
+  } catch {}
+}
+
 export async function runTests(paths = [], { workers = 1, timeout, grep, durations = false, ...options } = {}) {
   return withSignalCleanup(shutdown => run(paths, workers, timeout, titleFilter(grep), durations, options, shutdown));
 }
 
-async function run(paths, workers, timeout, matchesTitle, durations, options, shutdown) {
+export async function runTestsInDaemon(paths = [], { workers = 1, timeout, grep, durations = false, ...options } = {}, daemonCtx = {}) {
+  const controller = new AbortController();
+  const cleanups = [];
+  const onParentAbort = () => controller.abort(daemonCtx.signal?.reason);
+  if (daemonCtx.signal) {
+    if (daemonCtx.signal.aborted) controller.abort(daemonCtx.signal.reason);
+    else daemonCtx.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const shutdown = { signal: controller.signal, cleanups };
+  try {
+    return await run(paths, workers, timeout, titleFilter(grep), durations, options, shutdown, {
+      reuseProcess: true,
+      cacheBust: String(++daemonRunCounter),
+      cwd: daemonCtx.cwd ?? process.cwd(),
+      sharedRuntime: daemonCtx.sharedRuntime ?? null,
+    });
+  } finally {
+    daemonCtx.signal?.removeEventListener('abort', onParentAbort);
+    if (cleanups.length) {
+      await Promise.allSettled(cleanups.splice(0).map(fn => fn()));
+    }
+  }
+}
+
+async function run(paths, workers, timeout, matchesTitle, durations, options, shutdown, internal = {}) {
   if (!Number.isSafeInteger(workers) || workers < 1) throw new Error('Workers must be a positive integer');
-  const files = await specFiles(paths);
-  const cases = (await collect(files)).filter(matchesTitle);
+  const cwd = internal.cwd ?? process.cwd();
+  const files = await specFiles(paths, cwd);
+  const cases = (await collect(files, {
+    reuseProcess: Boolean(internal.reuseProcess),
+    cacheBust: internal.cacheBust ?? '',
+    cwd,
+  })).filter(matchesTitle);
   if (!cases.length) throw new Error('No tests found');
   const focused = cases.some(entry => entry.focused && !entry.skipped);
   const active = cases.filter(entry => !entry.skipped && (!focused || entry.focused));
-  const { shareBrowser: wantShareBrowser = false, isolateBrowsers = false, threads = false, ...launchOptions } = options;
+  const {
+    shareBrowser: wantShareBrowser = false,
+    isolateBrowsers = false,
+    threads = false,
+    inProcess = false,
+    ...launchOptions
+  } = options;
   const execution = { ...launchOptions, timeout: operationTimeout(timeout) };
+  const daemonRuntime = internal.sharedRuntime ?? null;
   let reports = [];
   let sharedCloseError;
-  if (active.length && workers === 1) reports = [await execute([active], execution, 0, shutdown)];
-  else if (active.length) {
+  if (active.length && workers === 1) {
+    const first = active[0];
+    const suiteNeedsBrowser = active.some(entryNeedsBrowser);
+    let initialPageOptions = null;
+    if (suiteNeedsBrowser && first && execution.headless !== false && entryNeedsBrowser(first)
+        && !first.fixtures.has('browser') && !first.fixtures.has('context')) {
+      initialPageOptions = Object.assign({ timeout: execution.timeout }, ...first.groups.map(group => group.options));
+    }
+    const canShare = !isolateBrowsers && !execution.cdpUrl && execution.transport !== 'pipe' &&
+      execution.engine !== 'blood' && !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(execution.executablePath ?? '');
+    const useDaemon = Boolean(daemonRuntime?.getClient) && inProcess && canShare;
+    const singleExec = useDaemon ? { ...execution, sharedBrowser: true } : execution;
+    reports = [await execute([active], singleExec, 0, shutdown, suiteNeedsBrowser, initialPageOptions, useDaemon ? daemonRuntime : null)];
+  } else if (active.length) {
     const units = workUnits(active);
     const workerCount = Math.min(workers, units.length);
-    const shareBrowser = wantShareBrowser && !isolateBrowsers && workerCount > 1 && !execution.cdpUrl &&
-      execution.transport !== 'pipe' && execution.engine !== 'blood' &&
-      !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(execution.executablePath ?? '');
+    const canShare = !isolateBrowsers && !execution.cdpUrl && execution.transport !== 'pipe' &&
+      execution.engine !== 'blood' && !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(execution.executablePath ?? '');
+    const useDaemon = Boolean(daemonRuntime?.getClient) && inProcess && canShare;
+    const shareBrowser = !useDaemon && (wantShareBrowser || inProcess) && canShare && workerCount > 1;
     let sharedBrowserPromise;
+    let sharedClientPromise;
     let sharedClosePromise;
     const closeSharedBrowser = () => (sharedClosePromise ??= (async () => {
+      const client = await sharedClientPromise?.catch(() => undefined);
+      if (client) await client.close().catch(() => {});
       const launched = await sharedBrowserPromise?.catch(() => undefined);
       if (launched && !launched.fallback) await launched.close();
     })());
@@ -1454,6 +1655,12 @@ async function run(paths, workers, timeout, matchesTitle, durations, options, sh
           timeout: execution.timeout && Math.max(execution.timeout, 30_000) },
         shutdown.signal,
       );
+    })()) : undefined;
+    const acquireSharedClient = (inProcess && shareBrowser) ? () => (sharedClientPromise ??= (async () => {
+      const launched = await acquireShared();
+      if (!launched || launched.fallback) return null;
+      const launchTimeout = execution.timeout && Math.max(execution.timeout, 30_000);
+      return launchDirect({ cdpUrl: launched.endpoint, sharedPid: launched.pid, timeout: launchTimeout }, shutdown.signal);
     })()) : undefined;
     const byId = new Map(active.map(entry => [entry.id, entry]));
     const unitInfo = unit => {
@@ -1469,8 +1676,11 @@ async function run(paths, workers, timeout, matchesTitle, durations, options, sh
       return { needsBrowser, initialPageOptions };
     };
     const suiteNeedsBrowser = active.some(entryNeedsBrowser);
-    if (shareBrowser && suiteNeedsBrowser) void acquireShared().catch(() => {});
-    const workerExec = shareBrowser ? { ...execution, sharedBrowser: true } : execution;
+    if (shareBrowser && suiteNeedsBrowser) {
+      if (acquireSharedClient) void acquireSharedClient().catch(() => {});
+      else void acquireShared().catch(() => {});
+    }
+    const workerExec = (shareBrowser || useDaemon) ? { ...execution, sharedBrowser: true } : execution;
     const pendingUnits = [...units];
     const claimedFiles = new Set();
     const takeUnit = (reserved = 0, loadedFiles = null) => {
@@ -1490,16 +1700,33 @@ async function run(paths, workers, timeout, matchesTitle, durations, options, sh
       return { ...unit, hasMore: moreRemaining > 0, moreRemaining };
     };
     try {
-      const spawnWorker = threads ? workerThread : worker;
-      const batches = await Promise.allSettled(Array.from({ length: workerCount },
-        (_, index) => spawnWorker(takeUnit, files, workerExec, index, shutdown, acquireShared, unitInfo, workerCount - 1 - index)));
-      const error = batches.find(batch => batch.status === 'rejected');
-      if (error) throw error.reason;
-      reports = batches.map(batch => batch.value);
+      if (inProcess) {
+        const slotRuntime = useDaemon ? daemonRuntime : (acquireSharedClient ? { getClient: acquireSharedClient } : null);
+        const batches = await Promise.allSettled(Array.from({ length: workerCount }, (_, index) => {
+          const firstUnit = takeUnit(workerCount - 1 - index);
+          const info = unitInfo(firstUnit);
+          return execute(
+            inProcessUnits(firstUnit, takeUnit, byId, shutdown),
+            workerExec, index, shutdown, info.needsBrowser, info.initialPageOptions, slotRuntime,
+          );
+        }));
+        const error = batches.find(batch => batch.status === 'rejected');
+        if (error) throw error.reason;
+        reports = batches.map(batch => batch.value);
+      } else {
+        const spawnWorker = threads ? workerThread : worker;
+        const batches = await Promise.allSettled(Array.from({ length: workerCount },
+          (_, index) => spawnWorker(takeUnit, files, workerExec, index, shutdown, acquireShared, unitInfo, workerCount - 1 - index)));
+        const error = batches.find(batch => batch.status === 'rejected');
+        if (error) throw error.reason;
+        reports = batches.map(batch => batch.value);
+      }
     } finally {
       if (shareBrowser) {
         try { await closeSharedBrowser(); }
         catch (error) { sharedCloseError = closeErrorText(error); }
+        const idx = shutdown.cleanups.indexOf(closeSharedBrowser);
+        if (idx !== -1) shutdown.cleanups.splice(idx, 1);
       }
     }
   }

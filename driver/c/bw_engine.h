@@ -131,6 +131,7 @@ typedef struct {
     BwSharedBrowserPool *profile_pool;
     char                 claimed_profile_dir[4096];
     int             has_browser_ctx;
+    int             pending_browser_ctx;
     char            browser_ctx_id[128];
 
     // Selection options used to open this session

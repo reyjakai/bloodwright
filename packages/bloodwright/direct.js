@@ -116,6 +116,7 @@ export class CDPClient extends EventEmitter {
 
   constructor(transport, timeout, local, pid) {
     super();
+    this.setMaxListeners(0);
     this.#transport = typeof transport.addEventListener === 'function' ? webSocketTransport(transport) : transport;
     this.#timeout = timeout;
     this.#local = local;
@@ -126,6 +127,10 @@ export class CDPClient extends EventEmitter {
 
   get pid() {
     return this.#local?.pid ?? this.#pid;
+  }
+
+  setTimeout(timeout) {
+    this.#timeout = timeout;
   }
 
   #finish(reason) {
@@ -186,6 +191,61 @@ export class CDPClient extends EventEmitter {
         reject(error);
       }
     });
+  }
+
+  sendBatch(commands, { settled = false } = {}) {
+    const combine = list => (settled ? Promise.allSettled(list) : Promise.all(list));
+    if (!commands.length) return Promise.resolve([]);
+    if (commands.length === 1 || Object.hasOwn(this, 'send') || typeof this.#transport.sendBatch !== 'function') {
+      return combine(commands.map(([method, params = {}, sessionId]) => this.send(method, params, sessionId)));
+    }
+    if (this.#finished || !this.#transport.isOpen()) {
+      const err = new Error('CDP client is closed');
+      return settled ? Promise.resolve(commands.map(() => ({ status: 'rejected', reason: err }))) : Promise.reject(err);
+    }
+    const count = commands.length;
+    const payloads = new Array(count);
+    const ids = new Array(count);
+    const baseId = this.#id;
+    // Serialize ALL payloads BEFORE mutating #id, #pending, or creating timers so a JSON.stringify
+    // failure (e.g. BigInt / circular ref) never leaks pending entries/timers or causes unhandled rejections.
+    try {
+      for (let i = 0; i < count; i++) {
+        const [method, params = {}, sessionId] = commands[i];
+        const id = baseId + i + 1;
+        ids[i] = id;
+        payloads[i] = JSON.stringify({ id, method, params, sessionId });
+      }
+    } catch (error) {
+      return settled ? Promise.resolve(commands.map(() => ({ status: 'rejected', reason: error }))) : Promise.reject(error);
+    }
+    this.#id = baseId + count;
+    const promises = new Array(count);
+    const entries = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const [method] = commands[i];
+      const id = ids[i];
+      promises[i] = new Promise((resolve, reject) => {
+        const timer = this.#timeout ? setTimeout(() => {
+          this.#pending.delete(id);
+          reject(new Error('CDP command timed out: ' + method));
+        }, this.#timeout) : undefined;
+        const entry = { resolve, reject, timer };
+        entries[i] = entry;
+        this.#pending.set(id, entry);
+      });
+    }
+    try {
+      this.#transport.sendBatch(payloads);
+    } catch (error) {
+      for (let i = 0; i < count; i++) {
+        this.#pending.delete(ids[i]);
+        clearTimeout(entries[i].timer);
+        entries[i].reject(error);
+      }
+      return combine(promises);
+    }
+    return combine(promises);
   }
 
   async close() {
