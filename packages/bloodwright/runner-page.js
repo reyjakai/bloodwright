@@ -333,7 +333,18 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     if (query.pattern !== undefined) return new RegExp(query.pattern, query.flags).test(text);
     return query.exact ? text === query.text : text.toLowerCase().includes(query.text.toLowerCase());
   };
-  const textOf = el => el.matches('input[type=button],input[type=submit],input[type=reset]')
+  const skipTextTags = new Set(['SCRIPT', 'STYLE', 'HEAD', 'META', 'LINK', 'TITLE', 'NOSCRIPT']);
+  const hasBodyStyleScript = Boolean(document.body && document.body.querySelector('style,script,noscript'));
+  const cleanText = el => {
+    if (el.tagName === 'INPUT' && (el.type === 'button' || el.type === 'submit' || el.type === 'reset')) return el.value;
+    let out = '';
+    for (let c = el.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3 || c.nodeType === 4) out += c.nodeValue || '';
+      else if (c.nodeType === 1 && !skipTextTags.has(c.tagName.toUpperCase())) out += cleanText(c);
+    }
+    return out;
+  };
+  const textOf = el => (el.tagName === 'INPUT' && (el.type === 'button' || el.type === 'submit' || el.type === 'reset'))
     ? el.value : el.textContent;
   const generated = (el, pseudo) => {
     const content = getComputedStyle(el, pseudo).content;
@@ -386,12 +397,45 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   }
   function ariaHidden(el) {
     if (el.closest('[aria-hidden="true"]')) return true;
+    if (typeof el.checkVisibility === 'function' && el.checkVisibility({ visibilityProperty: true, checkVisibilityCSS: true })) return false;
     if (getComputedStyle(el).visibility !== 'visible') return true;
     for (let parent = el; parent; parent = parent.parentElement) {
       if (getComputedStyle(parent).display === 'none') return true;
     }
     return false;
   }
+  const roleSelectors = {
+    link: 'a[href],area[href],[role]',
+    button: 'button,summary,input[type="button"],input[type="submit"],input[type="reset"],input[type="image"],[role]',
+    textbox: 'textarea,input,[role]',
+    searchbox: 'input,[role]',
+    checkbox: 'input[type="checkbox"],[role]',
+    radio: 'input[type="radio"],[role]',
+    combobox: 'select,input[list],[role]',
+    listbox: 'select,[role]',
+    slider: 'input[type="range"],[role]',
+    spinbutton: 'input[type="number"],[role]',
+    heading: 'h1,h2,h3,h4,h5,h6,[role]',
+    listitem: 'li,[role]',
+    list: 'ul,ol,dl,[role]',
+    option: 'option,[role]',
+    status: 'output,[role]',
+    table: 'table,[role]',
+    row: 'tr,[role]',
+    cell: 'td,[role]',
+    columnheader: 'th,[role]',
+    img: 'img,[role]',
+    navigation: 'nav,[role]',
+    main: 'main,[role]',
+    article: 'article,[role]',
+    complementary: 'aside,[role]',
+    dialog: 'dialog,[role]',
+    progressbar: 'progress,[role]',
+    meter: 'meter,[role]',
+    separator: 'hr,[role]',
+    term: 'dt,[role]',
+    definition: 'dd,[role]',
+  };
   const enabled = el => !el.matches(':disabled') && !el.closest('[aria-disabled="true"]');
   const checked = el => el.matches(':checked') || el.getAttribute('aria-checked') === 'true';
   let nodes = [document];
@@ -404,15 +448,22 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
       nodes = nodes.filter(el => match(textOf(el), query));
     } else if (kind === 'css') {
       nodes = [...new Set(nodes.flatMap(el => [...el.querySelectorAll(query)]))];
+    } else if (kind === 'testId') {
+      const attrSel = '[data-testid="' + (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(query) : query.replace(/["\\]/g, '\\$&')) + '"]';
+      nodes = [...new Set(nodes.flatMap(el => [...el.querySelectorAll(attrSel)]))];
     } else {
-      nodes = [...new Set(nodes.flatMap(el => [...el.querySelectorAll('*')]))].filter(el => {
+      const preSel = kind === 'placeholder' ? '[placeholder]'
+        : kind === 'label' ? 'input,textarea,select,button,meter,output,progress,[aria-label],[aria-labelledby]'
+        : kind === 'role' ? (Object.hasOwn(roleSelectors, query) ? roleSelectors[query] : '*')
+        : '*';
+      nodes = [...new Set(nodes.flatMap(el => [...el.querySelectorAll(preSel)]))].filter(el => {
         if (kind === 'role') return role(el) === query && (includeHidden || !ariaHidden(el))
           && (!name || match(accessibleName(el), name));
         if (kind === 'label') return match(label(el), query) && (el.labels?.length
           || el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby'));
         if (kind === 'placeholder') return el.hasAttribute('placeholder') && match(el.getAttribute('placeholder'), query);
-        if (kind === 'testId') return el.getAttribute('data-testid') === query;
-        return !el.matches('script,style,head,head *') && match(textOf(el), query);
+        return !skipTextTags.has(el.tagName.toUpperCase()) && !el.closest('head')
+          && match(hasBodyStyleScript ? cleanText(el) : textOf(el), query);
       });
       if (kind === 'text') {
         const ancestors = new Set();
@@ -489,7 +540,7 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     if (!el.matches('input:is([type=checkbox],[type=radio]),[role=checkbox],[role=radio],[role=switch]')) {
       throw new Error('Locator does not point to a checkbox or radio button');
     }
-    if (checked(el) === value) return { count: 1 };
+    if (checked(el) === value) return { count: 1, alreadyMatched: true };
   }
   function box() {
     const { x, y, width, height } = el.getBoundingClientRect();
@@ -590,31 +641,150 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
       'onpointermove', 'onpointerenter', 'onpointerover', 'onpointerleave', 'onpointerout'];
     const hoverAttrSel = '[onmousemove],[onmouseenter],[onmouseover],[onmouseleave],[onmouseout],'
       + '[onpointermove],[onpointerenter],[onpointerover],[onpointerleave],[onpointerout]';
+    // Strictly paint-only CSS properties that cannot change geometry, layout, visibility, hit-test,
+    // stacking context, or pointer-events when mouseMoved transitions :hover right before mousePressed.
+    // Note: SVG fill/stroke are intentionally excluded because pointer-events:visiblePainted depends on them.
+    const safeHoverProps = new Set([
+      'color', 'background-color',
+      'border-color', 'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color',
+      'outline-color',
+      'text-decoration', 'text-decoration-line', 'text-decoration-color', 'text-decoration-style', 'text-decoration-thickness',
+      'caret-color', 'cursor', 'accent-color',
+    ]);
+    const isPaintOnlyStyle = style => {
+      if (!style) return false;
+      for (let i = 0; i < style.length; i++) {
+        const prop = style[i];
+        if (!prop || prop.startsWith('--') || !safeHoverProps.has(prop)) return false;
+      }
+      return true;
+    };
+    const splitTopComma = sel => {
+      const parts = [];
+      let cur = '', q = '', esc = false, pd = 0, bd = 0;
+      for (let i = 0; i < sel.length; i++) {
+        const ch = sel[i];
+        if (esc) { cur += ch; esc = false; continue; }
+        if (ch === '\\') { cur += ch; esc = true; continue; }
+        if (q) { cur += ch; if (ch === q) q = ''; continue; }
+        if (ch === '"' || ch === "'") { cur += ch; q = ch; continue; }
+        if (ch === '(') pd++; else if (ch === ')') pd--;
+        else if (ch === '[') bd++; else if (ch === ']') bd--;
+        if (pd === 0 && bd === 0 && ch === ',') { parts.push(cur.trim()); cur = ''; continue; }
+        cur += ch;
+      }
+      if (cur.trim()) parts.push(cur.trim());
+      return parts;
+    };
+    // Extract the hover-host compound selector up to :hover; returns null (fail-closed) on any
+    // complex/nested/functional :hover (e.g. :has(:hover), :not(:hover), multiple :hover).
+    const extractHoverHost = sel => {
+      let q = '', esc = false, pd = 0, bd = 0, hitIdx = -1;
+      for (let i = 0; i < sel.length; i++) {
+        const ch = sel[i];
+        if (esc) { esc = false; continue; }
+        if (ch === '\\') { esc = true; continue; }
+        if (q) { if (ch === q) q = ''; continue; }
+        if (ch === '"' || ch === "'") { q = ch; continue; }
+        if (ch === '(') pd++; else if (ch === ')') pd--;
+        else if (ch === '[') bd++; else if (ch === ']') bd--;
+        if (ch === ':' && /^:hover(?![a-z0-9_-])/i.test(sel.slice(i))) {
+          if (pd !== 0 || bd !== 0 || hitIdx !== -1) return null;
+          hitIdx = i;
+        }
+      }
+      if (hitIdx === -1) return '';
+      const prefix = sel.slice(0, hitIdx).trim();
+      if (!prefix || /[\s>+~]$/.test(prefix)) return '*';
+      return prefix;
+    };
+    const startNode = (hitPoint && document.elementFromPoint(hitPoint.x, hitPoint.y)) || node;
+    const affectedSet = new Set();
+    const addChain = el => {
+      for (let cur = el; cur && cur.nodeType === 1; ) {
+        if (cur.shadowRoot) return false;
+        for (let i = 0; i < hoverProps.length; i++) {
+          if (cur[hoverProps[i]] != null) return false;
+        }
+        affectedSet.add(cur);
+        cur = cur.assignedSlot || cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      }
+      return true;
+    };
+    if (!addChain(startNode)) return false;
+    // Also include every element currently matching :hover so un-hovering a previously hovered
+    // element (e.g. an expanded hover menu above the button) fails closed accurately!
+    const targetDoc = node.ownerDocument;
+    if (targetDoc) {
+      const prevHovered = targetDoc.querySelectorAll(':hover');
+      for (let i = 0; i < prevHovered.length; i++) {
+        if (!addChain(prevHovered[i])) return false;
+      }
+    }
+    const affectedNodes = [...affectedSet];
     let w = node.ownerDocument && node.ownerDocument.defaultView;
     let rulesLeft = 400;
-    const scanSheet = sheet => {
+    const matchesAnyAffected = hostSel => {
+      if (hostSel === '*') return true;
+      for (let i = 0; i < affectedNodes.length; i++) {
+        try {
+          if (affectedNodes[i].matches(hostSel)) return true;
+        } catch {
+          return true; // fail closed on unparseable selector
+        }
+      }
+      return false;
+    };
+    const scanSheet = (sheet, isTopDoc, inHoverScope) => {
       if (!sheet) return false;
       let rules;
       try { rules = sheet.cssRules; } catch { return false; }
-      return scanRules(rules);
+      return scanRules(rules, isTopDoc, inHoverScope);
     };
-    const scanRules = rules => {
+    const scanRules = (rules, isTopDoc, inHoverScope) => {
       if (!rules) return true;
       for (let i = 0; i < rules.length; i++) {
         if (--rulesLeft < 0) return false;
         const r = rules[i];
         if (r.type === 3 || ('href' in r && 'styleSheet' in r)) {
-          if (!scanSheet(r.styleSheet)) return false;
+          if (!scanSheet(r.styleSheet, isTopDoc, inHoverScope)) return false;
           continue;
         }
-        if (r.selectorText && /:hover\b/i.test(r.selectorText)) return false;
-        if (r.cssRules && !scanRules(r.cssRules)) return false;
+        // Fail closed on @scope rules containing :hover in start or end selectors
+        if (('start' in r || 'end' in r) && (/:hover\b/i.test(r.start || '') || /:hover\b/i.test(r.end || ''))) {
+          return false;
+        }
+        if (inHoverScope && r.style && !isPaintOnlyStyle(r.style)) return false;
+        const hasNested = Boolean(r.cssRules && r.cssRules.length > 0);
+        let childHoverScope = inHoverScope;
+        if (r.selectorText && /:hover\b/i.test(r.selectorText)) {
+          const selfSafe = isPaintOnlyStyle(r.style);
+          if (!selfSafe || hasNested) {
+            if (!isTopDoc) return false;
+            let matchedHost = false;
+            const parts = splitTopComma(r.selectorText);
+            for (let p = 0; p < parts.length; p++) {
+              if (!/:hover\b/i.test(parts[p])) continue;
+              const hostSel = extractHoverHost(parts[p]);
+              if (hostSel === null || matchesAnyAffected(hostSel)) {
+                matchedHost = true;
+                break;
+              }
+            }
+            if (matchedHost) {
+              if (!selfSafe) return false;
+              childHoverScope = true;
+            }
+          }
+        }
+        if (hasNested && !scanRules(r.cssRules, isTopDoc, childHoverScope)) return false;
       }
       return true;
     };
     while (w) {
       const doc = w.document;
       if (!doc) return false;
+      const isTargetDoc = (doc === node.ownerDocument);
       const hEv = new Event(motionEv + '_h', { cancelable: true });
       doc.dispatchEvent(hEv);
       if (!hEv.defaultPrevented) return false;
@@ -628,26 +798,18 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
       const sheets = doc.styleSheets;
       if (sheets) {
         for (let i = 0; i < sheets.length; i++) {
-          if (!scanSheet(sheets[i])) return false;
+          if (!scanSheet(sheets[i], isTargetDoc, false)) return false;
         }
       }
       const adopted = doc.adoptedStyleSheets;
       if (adopted) {
         for (let i = 0; i < adopted.length; i++) {
-          if (!scanSheet(adopted[i])) return false;
+          if (!scanSheet(adopted[i], isTargetDoc, false)) return false;
         }
       }
       if (w === window.top) break;
       if (!w.frameElement) return false;
       try { w = w.parent; } catch { return false; }
-    }
-    const startNode = (hitPoint && document.elementFromPoint(hitPoint.x, hitPoint.y)) || node;
-    for (let cur = startNode; cur && cur.nodeType === 1; ) {
-      if (cur.shadowRoot) return false;
-      for (let i = 0; i < hoverProps.length; i++) {
-        if (cur[hoverProps[i]] != null) return false;
-      }
-      cur = cur.assignedSlot || cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
     }
     return true;
   };
@@ -747,18 +909,20 @@ class Mouse {
     return this.#dispatch('mouseReleased', { button, clickCount });
   }
 
-  async click(x, y, { button, clickCount = 1, delay: hold = 0 } = {}) {
+  async click(x, y, { button, clickCount = 1, delay: hold = 0, fastPipeline = false } = {}) {
     const btn = button === undefined ? 'left' : button;
-    if (!hold && clickCount === 1 && Object.hasOwn(buttonBits, btn)) {
+    if (!hold && (clickCount === 1 || (fastPipeline && clickCount === 2)) && Object.hasOwn(buttonBits, btn)) {
       const moveBtn = Object.keys(buttonBits).find(name => this.#buttons & buttonBits[name]) ?? 'none';
       this.#x = x;
       this.#y = y;
-      const p1 = this.#dispatch('mouseMoved', { button: moveBtn });
-      this.#buttons |= buttonBits[btn];
-      const p2 = this.#dispatch('mousePressed', { button: btn, clickCount: 1 });
-      this.#buttons &= ~buttonBits[btn];
-      const p3 = this.#dispatch('mouseReleased', { button: btn, clickCount: 1 });
-      await Promise.all([p1, p2, p3]);
+      const ops = [this.#dispatch('mouseMoved', { button: moveBtn })];
+      for (let count = 1; count <= clickCount; count++) {
+        this.#buttons |= buttonBits[btn];
+        ops.push(this.#dispatch('mousePressed', { button: btn, clickCount: count }));
+        this.#buttons &= ~buttonBits[btn];
+        ops.push(this.#dispatch('mouseReleased', { button: btn, clickCount: count }));
+      }
+      await Promise.all(ops);
       return;
     }
     await this.move(x, y);
@@ -788,7 +952,28 @@ function thrown(exceptionDetails) {
 }
 
 const inspectSource = '(' + inspect + ')';
+const isoInspectorSource = "if(typeof location!=='undefined'&&location.href==='about:blank'){}else{globalThis.__bwInspect=" + inspectSource + ';}';
 const callInspector = 'function (args) { return (0, this)(args); }';
+const warmRendererJs = `(() => {
+  try {
+    if (typeof OffscreenCanvas === 'function') {
+      const c = new OffscreenCanvas(16, 16).getContext('2d');
+      if (c) {
+        for (const f of ['14px sans-serif','700 14px sans-serif','14px system-ui','14px "Segoe UI"','14px Arial','14px monospace']) {
+          c.font = f; c.measureText('Hello World 0123456789');
+        }
+      }
+    }
+    if (document && document.body) {
+      const d = document.createElement('div');
+      d.innerHTML = '<h1>H</h1><p>p</p><form><input value="x"><input type="checkbox"><button>B</button><select><option>O</option></select></form><ul><li>L</li></ul>';
+      document.body.appendChild(d);
+      void d.offsetHeight;
+      d.remove();
+    }
+  } catch {}
+  return 1;
+})()`;
 
 function mediaParams({ media, colorScheme, reducedMotion }) {
   return {
@@ -809,6 +994,10 @@ export class Page extends DirectPage {
   #motionPromise;
   #tainted = false;
   #motionInstalled = false;
+  #isoWorld = '__bw_iso_' + randomBytes(5).toString('hex');
+  #isoInstalled = false;
+  #isoContextId;
+  #isoCreating;
 
   constructor(client, targetId, options, getScope) {
     super(client, targetId);
@@ -817,8 +1006,24 @@ export class Page extends DirectPage {
     this.mouse = new Mouse(this);
     this.media = {};
     this.on('protocol', (method, params) => {
-      if (method === 'Runtime.executionContextsCleared'
-          || method === 'Page.frameNavigated' && !params.frame.parentId) {
+      if (method === 'Runtime.executionContextCreated') {
+        const ctx = params?.context;
+        if (ctx?.name === this.#isoWorld && ctx.auxData?.isDefault === false
+            && ctx.auxData?.frameId === this.sessionInfo().frameId) {
+          this.#isoContextId = ctx.id;
+        }
+      } else if (method === 'Runtime.executionContextDestroyed') {
+        if (params?.executionContextId === this.#isoContextId) {
+          this.#isoContextId = undefined;
+          this.#isoCreating = undefined;
+        }
+      } else if (method === 'Runtime.executionContextsCleared') {
+        const inspector = this.#inspector;
+        this.#inspector = undefined;
+        this.#isoContextId = undefined;
+        this.#isoCreating = undefined;
+        if (inspector) void inspector.then(id => this.release(id), () => {});
+      } else if (method === 'Page.frameNavigated' && !params.frame.parentId) {
         const inspector = this.#inspector;
         this.#inspector = undefined;
         if (inspector) void inspector.then(id => this.release(id), () => {});
@@ -883,7 +1088,7 @@ export class Page extends DirectPage {
     }
   }
 
-  static fromSession(client, targetId, sessionId, frameId, options, getScope, motionEv, motionPromise) {
+  static fromSession(client, targetId, sessionId, frameId, options, getScope, motionEv, motionPromise, isoWorld, isoInstalled) {
     const page = new Page(client, targetId, options, getScope);
     if (options.colorScheme !== undefined) page.media.colorScheme = options.colorScheme;
     if (options.reducedMotion !== undefined) page.media.reducedMotion = options.reducedMotion;
@@ -891,6 +1096,10 @@ export class Page extends DirectPage {
     if (motionPromise) {
       page.#motionInstalled = true;
       page.#motionPromise = motionPromise;
+    }
+    if (isoWorld) {
+      page.#isoWorld = isoWorld;
+      page.#isoInstalled = Boolean(isoInstalled);
     }
     page.attachExisting(sessionId, frameId, 'about:blank');
     return page;
@@ -950,12 +1159,13 @@ export class Page extends DirectPage {
         if (loaderId && !sawLoad && !seenLoaders.has(loaderId)) await loaded;
         if (timedOut) throw new Error('Recycle timed out');
         // Clear window.name in the FRESH about:blank realm (immune to shadowed/non-writable window.name or pagehide).
+        // Use storageTypes: 'all' so StorageBuckets, Interest Groups, Attribution Reporting, etc. never leak across tests.
         const clearOps = origins.map(origin =>
           client.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' }, sessionId));
         const results = await Promise.all([
           client.send('Runtime.evaluate', { expression: "window.name = ''" }, sessionId),
           ...clearOps,
-          client.send('Network.clearBrowserCookies', {}, sessionId),
+          client.send('Storage.clearCookies', { browserContextId }),
           client.send('Network.clearBrowserCache', {}, sessionId),
           client.send('Browser.resetPermissions', { browserContextId }),
           client.send('Page.resetNavigationHistory', {}, sessionId),
@@ -995,7 +1205,14 @@ export class Page extends DirectPage {
       origins,
       motionEv: this.#motionEv,
       motionPromise: this.#motionPromise ?? null,
+      isoWorld: this.#isoWorld,
+      isoInstalled: this.#isoInstalled,
     };
+  }
+
+  async prewarmRenderer() {
+    if (!this.#isChromium() || this.isClosed()) return;
+    await this.#safeSend('Runtime.evaluate', { expression: warmRendererJs, returnByValue: true });
   }
 
   async close() {
@@ -1024,10 +1241,18 @@ export class Page extends DirectPage {
   #ensureMotionTracker() {
     if (!this.#isChromium()) return Promise.resolve();
     if (!this.#motionPromise) {
-      const p = this.send('Page.addScriptToEvaluateOnNewDocument', {
-        source: buildMotionTrackerSource(this.#motionEv),
-      }).then(() => {
+      // Pipeline main-world zero-global motion tracker + isolated-world persistent inspector in 1 burst!
+      const p = Promise.all([
+        this.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: buildMotionTrackerSource(this.#motionEv),
+        }),
+        this.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: isoInspectorSource,
+          worldName: this.#isoWorld,
+        }),
+      ]).then(() => {
         this.#motionInstalled = true;
+        this.#isoInstalled = true;
       }, err => {
         if (this.#motionPromise === p) this.#motionPromise = undefined;
         throw err;
@@ -1207,8 +1432,69 @@ export class Page extends DirectPage {
     return result.objectId;
   }
 
+  async #ensureIsoContext() {
+    if (this.#isoContextId !== undefined) return this.#isoContextId;
+    if (!this.#isoCreating) {
+      const creating = (async () => {
+        const frameId = this.sessionInfo().frameId;
+        const { executionContextId } = await this.send('Page.createIsolatedWorld', {
+          frameId, worldName: this.#isoWorld,
+        });
+        await this.send('Runtime.evaluate', {
+          contextId: executionContextId,
+          expression: 'if (!globalThis.__bwInspect) { ' + isoInspectorSource + ' }',
+          returnByValue: true,
+        });
+        if (this.#isoCreating === creating) this.#isoContextId = executionContextId;
+        return executionContextId;
+      })().finally(() => {
+        if (this.#isoCreating === creating) this.#isoCreating = undefined;
+      });
+      this.#isoCreating = creating;
+    }
+    return this.#isoCreating;
+  }
+
   async inspect(args, { returnByValue = true, userGesture = true } = {}) {
     const payload = this.#motionPromise ? { ...args, motionEv: this.#motionEv } : args;
+    // Fast path: run value-returning inspect() in the persistent isolated world on navigated pages
+    // (0 extra RTTs after goto, 0 main-world globals, immune to page prototype pollution).
+    // Keep main-world path on bare about:blank (e.g. setContent without goto), RemoteObject ops, and non-Chromium.
+    if (returnByValue && this.#isoInstalled && this.#isChromium() && this.url() !== 'about:blank') {
+      const expr = 'globalThis.__bwInspect ? globalThis.__bwInspect(' + JSON.stringify(payload) + ') : { __needIso: true }';
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let contextId = this.#isoContextId;
+        if (contextId === undefined) {
+          try { contextId = await this.#ensureIsoContext(); }
+          catch { break; }
+        }
+        let response;
+        try {
+          response = await this.send('Runtime.evaluate', {
+            contextId, expression: expr, awaitPromise: true, returnByValue: true, userGesture,
+          });
+        } catch (error) {
+          if (this.#isoContextId === contextId) this.#isoContextId = undefined;
+          if (!attempt && /Could not find object with given id|Cannot find context with|Execution context was destroyed/.test(error.message)) {
+            continue;
+          }
+          throw error;
+        }
+        if (response.exceptionDetails) throw thrown(response.exceptionDetails);
+        const val = decode(response.result);
+        if (val && typeof val === 'object' && val.__needIso) {
+          if (this.#isoContextId === contextId) this.#isoContextId = undefined;
+          try {
+            await this.send('Runtime.evaluate', { contextId, expression: isoInspectorSource, returnByValue: true });
+            if (this.#isoContextId === undefined) this.#isoContextId = contextId;
+          } catch {
+            if (this.#isoContextId === contextId) this.#isoContextId = undefined;
+          }
+          continue;
+        }
+        return val;
+      }
+    }
     for (let attempt = 0; ; attempt++) {
       const inspector = this.#inspector ??= this.#installInspector();
       let response;
@@ -1356,9 +1642,10 @@ export class Locator {
 
   async #click(operation, value, { timeout = this.page.options.timeout, delay: hold = 0, clickCount = 1, button = 'left' } = {}, step) {
     const deadline = hold && timeout ? performance.now() + timeout : Infinity;
-    const canFast = (operation === 'click' || operation === 'check') && hold === 0 && clickCount === 1
+    const canFast = (operation === 'click' || operation === 'check') && hold === 0
+      && (clickCount === 1 || (operation === 'click' && clickCount === 2))
       && Object.hasOwn(buttonBits, button);
-    const { point, fastPipeline } = await this.#retry(async remaining => {
+    const { point, fastPipeline, alreadyMatched } = await this.#retry(async remaining => {
       const state = await this.inspect(operation, value, { remaining: Number.isFinite(remaining) ? remaining : undefined });
       if (!state.point) return state;
       if (canFast && state.fastPipeline) return state;
@@ -1367,11 +1654,11 @@ export class Locator {
       // Hovering is complete once the pointer arrives, even if that removed the target.
       return operation === 'hover' && moved.count === 0 ? state : moved;
     }, timeout, step);
-    if (!point || operation === 'hover') return;
+    if (!point || operation === 'hover') return Boolean(alreadyMatched);
     const { mouse } = this.page;
     if (canFast && fastPipeline) {
-      await mouse.click(point.x, point.y, { button });
-      return;
+      await mouse.click(point.x, point.y, { button, clickCount, fastPipeline: true });
+      return false;
     }
     if (operation === 'click' && hold === 0 && clickCount === 1) {
       await Promise.all([mouse.down({ button }), mouse.up({ button })]);
@@ -1391,6 +1678,7 @@ export class Locator {
         }
       }
     }
+    return false;
   }
 
   click(options) { return this.#step('click', async step => { await this.#click('click', undefined, options, step); }); }
@@ -1529,7 +1817,8 @@ export class Locator {
 
   #check(checked, options) {
     return this.#step(checked ? 'check' : 'uncheck', async step => {
-      await this.#click('check', checked, options, step);
+      const alreadyMatched = await this.#click('check', checked, options, step);
+      if (alreadyMatched) return;
       if ((await this.#find('read', undefined, { ...options, readKey: 'checked' }, step)).checked !== checked) {
         throw new Error('Click did not change the checked state');
       }

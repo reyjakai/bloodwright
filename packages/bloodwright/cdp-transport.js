@@ -157,6 +157,7 @@ export async function openRawWebSocketTransport(url, timeout, signal) {
 function rawSocketTransport(socket, initialData) {
   let closed = false;
   let chunks = initialData && initialData.length ? [initialData] : [];
+  let headOffset = 0;
   let totalBytes = initialData ? initialData.length : 0;
   let fragChunks = [];
   let fragBytes = 0;
@@ -166,6 +167,7 @@ function rawSocketTransport(socket, initialData) {
 
   function releaseBuffers() {
     chunks = [];
+    headOffset = 0;
     totalBytes = 0;
     fragChunks = [];
     fragBytes = 0;
@@ -188,7 +190,7 @@ function rawSocketTransport(socket, initialData) {
   }
 
   function peekByte(index) {
-    let off = index;
+    let off = index + headOffset;
     for (let i = 0; i < chunks.length; i++) {
       const c = chunks[i];
       if (off < c.length) return c[off];
@@ -199,32 +201,34 @@ function rawSocketTransport(socket, initialData) {
 
   function consumeBytes(n) {
     if (n === 0) return Buffer.alloc(0);
-    if (chunks.length === 1 && chunks[0].length === n) {
-      const out = chunks[0];
-      chunks = [];
-      totalBytes = 0;
-      return out;
-    }
-    if (chunks[0].length >= n) {
-      const head = chunks[0];
-      const out = Buffer.from(head.subarray(0, n));
-      if (head.length === n) chunks.shift();
-      else chunks[0] = Buffer.from(head.subarray(n));
+    const head = chunks[0];
+    const headAvail = head.length - headOffset;
+    if (headAvail >= n) {
+      const out = (headOffset === 0 && head.length === n)
+        ? head
+        : head.subarray(headOffset, headOffset + n);
+      headOffset += n;
+      if (headOffset === head.length) {
+        chunks.shift();
+        headOffset = 0;
+      }
       totalBytes -= n;
       return out;
     }
     const out = Buffer.allocUnsafe(n);
     let written = 0;
     while (written < n) {
-      const head = chunks[0];
+      const cur = chunks[0];
+      const avail = cur.length - headOffset;
       const need = n - written;
-      if (head.length <= need) {
-        head.copy(out, written);
-        written += head.length;
+      if (avail <= need) {
+        cur.copy(out, written, headOffset, cur.length);
+        written += avail;
         chunks.shift();
+        headOffset = 0;
       } else {
-        head.copy(out, written, 0, need);
-        chunks[0] = Buffer.from(head.subarray(need));
+        cur.copy(out, written, headOffset, headOffset + need);
+        headOffset += need;
         written += need;
       }
     }

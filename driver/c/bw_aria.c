@@ -527,6 +527,15 @@ void bw_aria_join(char *const *lines, size_t n, BwBuf *out_text) {
     }
 }
 
+static uint64_t fnv1a64(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 int bw_aria_diff(char *const *prev, size_t prev_n,
                  char *const *curr, size_t curr_n,
                  BwBuf *out_text) {
@@ -543,13 +552,22 @@ int bw_aria_diff(char *const *prev, size_t prev_n,
     size_t bn = pe - start, an = ce - start;
     size_t w = an + 1;
     uint32_t *lcs = NULL;
-    if (bn > 0 && an > 0 && (bn + 1) * w <= 4000000u) {
+    uint64_t hprev_stk[256], hcurr_stk[256];
+    uint64_t *hprev = NULL, *hcurr = NULL;
+    if (bn > 0 && an > 0 && bn < 4000000u && w <= 4000000u && (bn + 1) * w <= 4000000u) {
         lcs = (uint32_t *)calloc((bn + 1) * w, sizeof(uint32_t));
-        if (lcs) {
+        hprev = (bn <= 256) ? hprev_stk : (uint64_t *)malloc(bn * sizeof(uint64_t));
+        hcurr = (an <= 256) ? hcurr_stk : (uint64_t *)malloc(an * sizeof(uint64_t));
+        if (lcs && hprev && hcurr) {
+            for (size_t i = 0; i < bn; i++) hprev[i] = fnv1a64(prev[start + i]);
+            for (size_t j = 0; j < an; j++) hcurr[j] = fnv1a64(curr[start + j]);
             for (int i = (int)bn - 1; i >= 0; i--) {
+                uint64_t hp = hprev[i];
+                const char *ps = prev[start + (size_t)i];
+                size_t row = (size_t)i * w;
                 for (int j = (int)an - 1; j >= 0; j--) {
-                    size_t at = (size_t)i * w + (size_t)j;
-                    if (strcmp(prev[start + (size_t)i], curr[start + (size_t)j]) == 0) {
+                    size_t at = row + (size_t)j;
+                    if (hp == hcurr[j] && strcmp(ps, curr[start + (size_t)j]) == 0) {
                         lcs[at] = 1 + lcs[at + w + 1];
                     } else {
                         uint32_t down = lcs[at + w], right = lcs[at + 1];
@@ -557,13 +575,22 @@ int bw_aria_diff(char *const *prev, size_t prev_n,
                     }
                 }
             }
+        } else {
+            free(lcs);
+            lcs = NULL;
+            if (hprev && hprev != hprev_stk) free(hprev);
+            if (hcurr && hcurr != hcurr_stk) free(hcurr);
+            hprev = NULL;
+            hcurr = NULL;
         }
     }
 
     size_t i = 0, j = 0;
     int pending_sep = 0, emitted = 0;
     while (i < bn || j < an) {
-        if (i < bn && j < an && strcmp(prev[start + i], curr[start + j]) == 0) {
+        if (i < bn && j < an &&
+            ((lcs && hprev && hcurr) ? (hprev[i] == hcurr[j] && strcmp(prev[start + i], curr[start + j]) == 0)
+                                     : (strcmp(prev[start + i], curr[start + j]) == 0))) {
             i++; j++; pending_sep = 1;
             continue;
         }
@@ -584,6 +611,8 @@ int bw_aria_diff(char *const *prev, size_t prev_n,
             emitted = 1;
         }
     }
+    if (hprev && hprev != hprev_stk) free(hprev);
+    if (hcurr && hcurr != hcurr_stk) free(hcurr);
     free(lcs);
     return 1;
 }

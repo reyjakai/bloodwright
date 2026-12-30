@@ -1722,3 +1722,168 @@ test('v0.8.0 runner zero-vsync click fail-closed safety, ping-pong recycling iso
   const shared = await run(path, '--workers', '2', '--share-browser', '--executable-path', executablePath);
   assert.match(shared.stdout, /10 passed, 0 failed, 0 skipped/);
 });
+
+test('v0.9.0 runner persistent isolated-world inspector, smart :hover CSS analysis, pipelined dblclick & scoped storage wipe', live, async (t) => {
+  const { createServer } = await import('node:http');
+  const srv = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (req.url === '/paint-hover') {
+      res.end(`<!doctype html><html><head><style>
+        #paint-btn { color: #111; background-color: #eee; padding: 8px 16px; }
+        #paint-btn:hover { color: #fff; background-color: #c00; cursor: pointer; }
+        #dbl-btn { padding: 8px 16px; }
+      </style></head><body>
+        <button id="paint-btn" data-testid="paint-btn" onclick="window.__paintClicks=(window.__paintClicks||0)+1">Paint Hover</button>
+        <button id="dbl-btn" ondblclick="window.__dbls=(window.__dbls||0)+1">Double Click</button>
+      </body></html>`);
+      return;
+    }
+    if (req.url === '/layout-hover') {
+      res.end(`<!doctype html><html><head><style>
+        .row { width: 240px; height: 40px; position: relative; background: #eee; }
+        .row .del { display: none; position: absolute; right: 4px; top: 4px; }
+        .row:hover .del { display: block; }
+        .wrap { width: 420px; height: 50px; position: relative; background: #f5f5f5; }
+        #shift-btn { position: relative; left: 0; padding: 8px 16px; }
+        .wrap:hover #shift-btn { left: 260px; }
+        .wrap-var { width: 420px; height: 50px; position: relative; background: #f5f5f5; }
+        #var-btn { padding: 8px 16px; --offset: 0px; transform: translateX(var(--offset)); }
+        .wrap-var:hover #var-btn { --offset: 260px; }
+        .wrap-veil { width: 200px; height: 50px; position: relative; background: #f5f5f5; }
+        .wrap-veil .veil { display: none; position: absolute; inset: 0; background: rgba(0,0,0,0.2); z-index: 10; }
+        .wrap-veil:hover .veil { display: block; }
+        .nest-wrap { width: 200px; height: 50px; position: relative; background: #f5f5f5; }
+        .nest-wrap .nveil { display: none; position: absolute; inset: 0; z-index: 10; }
+        .nest-wrap:hover { color: red; .nveil { display: block; } }
+        #hover-menu { width: 160px; height: 30px; background: #ddd; }
+        #hover-menu:hover { height: 180px; }
+        #svg-box:hover #svg-rect { fill: none; }
+      </style></head><body>
+        <div class="row"><button class="del" onclick="window.__delClicked=true">Del</button></div>
+        <div class="wrap" style="margin-top:16px"><button id="shift-btn" onclick="window.__shiftClicked=true">Shift</button></div>
+        <div class="wrap-var" style="margin-top:16px"><button id="var-btn" onclick="window.__varClicked=true">VarShift</button></div>
+        <div class="wrap-veil" style="margin-top:16px"><button id="veil-btn" onclick="window.__veilClicked=true">Veiled</button><div class="veil"></div></div>
+        <div class="nest-wrap" style="margin-top:16px"><button id="nest-btn" onclick="window.__nestClicked=true">Nested</button><div class="nveil"></div></div>
+        <div id="hover-menu" style="margin-top:16px">Menu</div>
+        <button id="after-menu" onclick="window.__afterMenuClicked=true">After Menu</button>
+        <svg id="svg-box" width="80" height="40"><style>.svg-style-secret{fill:red}</style><rect id="svg-rect" width="80" height="40" fill="red" onclick="window.__svgClicked=true"/></svg>
+      </body></html>`);
+      return;
+    }
+    res.end(`<!doctype html><html><body>
+      <div id="storage-page">Storage Test</div>
+      <script>
+        window.__writeAll = async () => {
+          localStorage.setItem('k', 'leaked');
+          sessionStorage.setItem('s', 'leaked');
+          document.cookie = 'c=leaked; Path=/';
+          const c = await caches.open('bw-test-cache');
+          await c.put('/x', new Response('leaked'));
+          await new Promise((resolve, reject) => {
+            const req = indexedDB.open('bw-test-db', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('s');
+            req.onsuccess = () => {
+              const tx = req.result.transaction('s', 'readwrite');
+              tx.objectStore('s').put('leaked', 'k');
+              tx.oncomplete = () => { req.result.close(); resolve(); };
+            };
+            req.onerror = () => reject(req.error);
+          });
+        };
+        window.__readAll = async () => {
+          const cacheKeys = await caches.keys();
+          const idbVal = await new Promise((resolve) => {
+            const req = indexedDB.open('bw-test-db', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('s');
+            req.onsuccess = () => {
+              const tx = req.result.transaction('s', 'readonly');
+              const g = tx.objectStore('s').get('k');
+              g.onsuccess = () => { req.result.close(); resolve(g.result ?? null); };
+              g.onerror = () => { req.result.close(); resolve(null); };
+            };
+            req.onerror = () => resolve(null);
+          });
+          return {
+            ls: localStorage.getItem('k'),
+            ss: sessionStorage.getItem('s'),
+            cookie: document.cookie,
+            cacheCount: cacheKeys.length,
+            idbVal,
+          };
+        };
+      </script>
+    </body></html>`);
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const base = `http://127.0.0.1:${srv.address().port}`;
+
+  const { path } = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { test, expect } from '@playwright/test';
+
+    test('1. isolated-world inspector leaves zero page globals, paint-only :hover & pipelined dblclick work', async ({ page }) => {
+      await page.goto(${JSON.stringify(base + '/paint-hover')});
+      await page.getByTestId('paint-btn').click();
+      await page.getByRole('button', { name: 'Double Click' }).dblclick();
+      const res = await page.evaluate(() => ({
+        paintClicks: window.__paintClicks,
+        dbls: window.__dbls,
+        bwGlobals: Object.getOwnPropertyNames(window).filter(k => k.toLowerCase().includes('bloodwright') || k.startsWith('__bw')),
+      }));
+      assert.deepEqual(res, { paintClicks: 1, dbls: 1, bwGlobals: [] });
+    });
+
+    test('2. layout-mutating and CSS-var :hover rules fail closed cleanly', async ({ page }) => {
+      await page.goto(${JSON.stringify(base + '/layout-hover')});
+      await page.locator('.row').hover();
+      await page.locator('.del').click();
+      assert.equal(await page.evaluate(() => window.__delClicked), true);
+
+      // Shifting :hover and CSS-var :hover rules MUST fail closed (no pipelined press at stale coords):
+      // Attempt 1 detects the hover-induced shift on hit-recheck; Attempt 2 tracks to the new position and hits!
+      await page.locator('#shift-btn').click();
+      assert.equal(await page.evaluate(() => window.__shiftClicked), true);
+      await page.locator('#var-btn').click();
+      assert.equal(await page.evaluate(() => window.__varClicked), true);
+      // Hover-triggered full overlay & CSS Nesting :hover overlay block clicks cleanly!
+      await assert.rejects(() => page.locator('#veil-btn').click({ timeout: 250 }), /Timed out|intercepted|covered/i);
+      assert.equal(await page.evaluate(() => window.__veilClicked ?? false), false);
+      await assert.rejects(() => page.locator('#nest-btn').click({ timeout: 250 }), /Timed out|intercepted|covered/i);
+      assert.equal(await page.evaluate(() => window.__nestClicked ?? false), false);
+      // Un-hovering an expanded #hover-menu above #after-menu must NOT miss #after-menu!
+      await page.locator('#hover-menu').hover();
+      await page.locator('#after-menu').click();
+      assert.equal(await page.evaluate(() => window.__afterMenuClicked), true);
+      // SVG fill:none on :hover changes visiblePainted hit-testing -> must fail closed!
+      await assert.rejects(() => page.locator('#svg-rect').click({ timeout: 250 }), /Timed out|intercepted|covered/i);
+      assert.equal(await page.evaluate(() => window.__svgClicked ?? false), false);
+      // Prototype key in getByRole and SVG lowercase <style> in getByText
+      assert.equal(await page.getByRole('toString').count(), 0);
+      assert.equal(await page.getByText('.svg-style-secret').count(), 0);
+    });
+
+    test('3. writes localStorage, sessionStorage, cookies, CacheStorage and IndexedDB', async ({ page }) => {
+      await page.goto(${JSON.stringify(base + '/storage')});
+      await page.evaluate(() => window.__writeAll());
+      const after = await page.evaluate(() => window.__readAll());
+      assert.equal(after.ls, 'leaked');
+      assert.equal(after.ss, 'leaked');
+      assert.match(after.cookie, /c=leaked/);
+      assert.equal(after.cacheCount, 1);
+      assert.equal(after.idbVal, 'leaked');
+    });
+
+    test('4. recycled page sees zero leaked storage across all storage types', async ({ page }) => {
+      await page.goto(${JSON.stringify(base + '/storage')});
+      const clean = await page.evaluate(() => window.__readAll());
+      assert.deepEqual(clean, { ls: null, ss: null, cookie: '', cacheCount: 0, idbVal: null });
+    });
+  `, 'v090.spec.ts');
+
+  const single = await run(path, '--workers', '1', '--executable-path', executablePath);
+  assert.match(single.stdout, /4 passed, 0 failed, 0 skipped/);
+
+  const shared = await run(path, '--workers', '2', '--share-browser', '--executable-path', executablePath);
+  assert.match(shared.stdout, /4 passed, 0 failed, 0 skipped/);
+});

@@ -1156,8 +1156,8 @@ static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_na
     free(rt_src);
     free(mt_src);
 
-    // Only fuse Page.navigate into attach on freshly created Chromium targets (where main frameId == targetId)
-    int do_fused_nav = (t->is_fresh_target && s->cdp.owns_process && !s->cdp.is_blood &&
+    // Only fuse Page.navigate into attach on freshly created managed Chromium targets (where main frameId == targetId)
+    int do_fused_nav = (t->is_fresh_target && (s->cdp.owns_process || s->shared_browser != NULL) && !s->cdp.is_blood &&
                         initial_nav_url && initial_nav_url[0] && strcmp(initial_nav_url, "about:blank") != 0);
     if (do_fused_nav) {
         snprintf(t->frame_id, sizeof(t->frame_id), "%s", t->target_id);
@@ -1376,6 +1376,7 @@ static void tab_get_title(BwSession *s, BwTab *t, char *out, size_t cap, int tim
 static void write_page_info_json(BwSession *s, BwTab *t, const char *title_opt, BwBuf *out, int timeout_ms) {
     char title[1024];
     if (title_opt) snprintf(title, sizeof(title), "%s", title_opt);
+    else if (t->is_fresh_target && strcmp(t->url, "about:blank") == 0) title[0] = '\0';
     else tab_get_title(s, t, title, sizeof(title), timeout_ms);
     int idx = session_tab_index(s, t);
     bw_buf_puts(out, "{\"session\":");
@@ -1445,7 +1446,7 @@ static int nav_wait_loop(BwSession *s, BwTab *t, int timeout_ms, char *err, size
 
 static int tab_goto(BwSession *s, BwTab *t, const char *url, const char *wait_until,
                     int timeout_ms, char *err, size_t err_cap) {
-    if (!t->attached && t->is_fresh_target && s->cdp.owns_process && !s->cdp.is_blood &&
+    if (!t->attached && t->is_fresh_target && (s->cdp.owns_process || s->shared_browser != NULL) && !s->cdp.is_blood &&
         url && url[0] && strcmp(url, "about:blank") != 0) {
         tab_clear_snap(t);
         return tab_ensure_attached_ex(s, t, url, wait_until, timeout_ms, err, err_cap);
@@ -2555,20 +2556,27 @@ static BwJson *frame_rt_wait(BwSession *s, BwTab *t, const BwFrameTarget *ft, co
 
     int plain = (ref_num <= 0) && is_plain_css(target) &&
                 !strchr(target, ' ') && !strchr(target, '\t') && !strchr(target, ',') && !strchr(target, '>');
+    int dyn_chunk = (extra_arg_json && strcmp(extra_arg_json, "__CHUNK__") == 0);
+    BwBuf expr_prefix;
+    bw_buf_init(&expr_prefix, strlen(target) + 128);
+    bw_buf_puts(&expr_prefix, "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.");
+    bw_buf_puts(&expr_prefix, fn_name);
+    bw_buf_putc(&expr_prefix, '(');
+    bw_buf_put_i64(&expr_prefix, ref_num > 0 ? ref_num : 0);
+    bw_buf_putc(&expr_prefix, ',');
+    bw_buf_put_json_cstr(&expr_prefix, ref_num > 0 ? "" : target);
+    bw_buf_puts(&expr_prefix, plain ? ",true" : ",false");
+
     BwBuf expr;
-    bw_buf_init(&expr, strlen(target) + (extra_arg_json ? strlen(extra_arg_json) : 0) + 128);
-    bw_buf_puts(&expr, "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.");
-    bw_buf_puts(&expr, fn_name);
-    bw_buf_putc(&expr, '(');
-    bw_buf_put_i64(&expr, ref_num > 0 ? ref_num : 0);
-    bw_buf_putc(&expr, ',');
-    bw_buf_put_json_cstr(&expr, ref_num > 0 ? "" : target);
-    bw_buf_puts(&expr, plain ? ",true" : ",false");
-    if (extra_arg_json && extra_arg_json[0]) {
-        bw_buf_putc(&expr, ',');
-        bw_buf_puts(&expr, extra_arg_json);
+    bw_buf_init(&expr, expr_prefix.len + (extra_arg_json ? strlen(extra_arg_json) : 0) + 64);
+    if (!dyn_chunk) {
+        bw_buf_append(&expr, expr_prefix.data, expr_prefix.len);
+        if (extra_arg_json && extra_arg_json[0]) {
+            bw_buf_putc(&expr, ',');
+            bw_buf_puts(&expr, extra_arg_json);
+        }
+        bw_buf_puts(&expr, "):{__needRt:true}");
     }
-    bw_buf_puts(&expr, "):{__needRt:true}");
 
     double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
     int wait_ms = 8;
@@ -2578,6 +2586,20 @@ static BwJson *frame_rt_wait(BwSession *s, BwTab *t, const BwFrameTarget *ft, co
         if (s->cdp.cancel_cb && s->cdp.cancel_cb(s->cdp.cancel_ud)) {
             snprintf(err, err_cap, "Operation cancelled");
             break;
+        }
+        int cur_chunk = 0;
+        if (dyn_chunk) {
+            if (timeout_ms == 0) {
+                cur_chunk = 200;
+            } else {
+                int rem = rem_timeout_ms(until, timeout_ms);
+                cur_chunk = (rem > 55) ? ((rem - 40 < 200) ? (rem - 40) : 200) : 0;
+            }
+            bw_buf_reset(&expr);
+            bw_buf_append(&expr, expr_prefix.data, expr_prefix.len);
+            bw_buf_putc(&expr, ',');
+            bw_buf_put_i64(&expr, cur_chunk);
+            bw_buf_puts(&expr, "):{__needRt:true}");
         }
         BwJson *r = frame_rt_eval_ensure(s, t, ft, expr.data, await_promise, rem_timeout_ms(until, timeout_ms), err, err_cap);
         if (!r) {
@@ -2601,9 +2623,12 @@ static BwJson *frame_rt_wait(BwSession *s, BwTab *t, const BwFrameTarget *ft, co
             else snprintf(err, err_cap, "Timed out waiting for target to be %s", state_label);
             break;
         }
-        bw_sleep_ms(wait_ms);
-        if (wait_ms < 25) wait_ms *= 2;
+        if (!dyn_chunk || cur_chunk == 0) {
+            bw_sleep_ms(wait_ms);
+            if (wait_ms < 25) wait_ms *= 2;
+        }
     }
+    bw_buf_free(&expr_prefix);
     bw_buf_free(&expr);
     return result_val;
 }
@@ -2612,12 +2637,17 @@ static BwJson *frame_rt_wait(BwSession *s, BwTab *t, const BwFrameTarget *ft, co
 // Session Lifecycle
 // ============================================================================
 
-void bw_engine_init(BwEngine *e, const char *profile_dir) {
+void bw_engine_init_with_cfg(BwEngine *e, const char *profile_dir, const BwUserConfig *cfg) {
     memset(e, 0, sizeof(*e));
     if (profile_dir && profile_dir[0]) {
         snprintf(e->profile_dir, sizeof(e->profile_dir), "%s", profile_dir);
     }
-    bw_load_user_config(&e->user_cfg);
+    if (cfg) e->user_cfg = *cfg;
+    else bw_load_user_config(&e->user_cfg);
+}
+
+void bw_engine_init(BwEngine *e, const char *profile_dir) {
+    bw_engine_init_with_cfg(e, profile_dir, NULL);
 }
 
 static BwSession *engine_find(BwEngine *e, const char *name) {
@@ -2627,9 +2657,12 @@ static BwSession *engine_find(BwEngine *e, const char *name) {
     return NULL;
 }
 
+static void bw_shared_pool_release(BwSharedBrowserPool *pool, BwSharedBrowser *sb);
+static void bw_shared_pool_release_profile(BwSharedBrowserPool *p, const char *sname, const char *dir);
+
 static void session_destroy(BwSession *s) {
     if (!s) return;
-    // For external cdpUrl browsers, dispose ONLY our created browserContext and never kill the browser!
+    // For external cdpUrl or shared-host browsers, dispose ONLY our created browserContext and never kill the browser!
     if (!s->cdp.owns_process && s->cdp.connected && !s->cdp.disconnected &&
         s->has_browser_ctx && s->browser_ctx_id[0]) {
         BwBuf p;
@@ -2643,6 +2676,16 @@ static void session_destroy(BwSession *s) {
         bw_buf_free(&p);
     }
     bw_cdp_close(&s->cdp);
+    if (s->shared_pool && s->shared_browser) {
+        bw_shared_pool_release(s->shared_pool, s->shared_browser);
+        s->shared_browser = NULL;
+        s->shared_pool = NULL;
+    }
+    if (s->profile_pool && s->claimed_profile_dir[0]) {
+        bw_shared_pool_release_profile(s->profile_pool, s->name, s->claimed_profile_dir);
+        s->claimed_profile_dir[0] = '\0';
+        s->profile_pool = NULL;
+    }
     for (size_t i = 0; i < s->route_count; i++) {
         free(s->routes[i].body);
         s->routes[i].body = NULL;
@@ -3054,7 +3097,7 @@ static int warm_session_matches_engine(const BwSession *s, const char *req_engin
 }
 
 static BwSession *bw_warm_pool_take(BwWarmPool *pool, const char *sname, BwEngine *owner,
-                                    const char *req_engine, int timeout_ms) {
+                                    const char *req_engine, int timeout_ms, int wait_if_empty) {
     if (!pool) return NULL;
     // Ensure requested engine is compatible with the pool's warmed engine hint
     if (req_engine && req_engine[0] && strcmp(req_engine, "auto") != 0) {
@@ -3090,6 +3133,7 @@ static BwSession *bw_warm_pool_take(BwWarmPool *pool, const char *sname, BwEngin
             LeaveCriticalSection(&pool->mu);
             break;
         }
+        if (!wait_if_empty) { LeaveCriticalSection(&pool->mu); break; }
         if (!pool->warming && pool->refill_after_ms > 0.0 && rem > 0.0) {
             pool->need_now = 1;
             pool->refill_after_ms = 0.0;
@@ -3117,6 +3161,7 @@ static BwSession *bw_warm_pool_take(BwWarmPool *pool, const char *sname, BwEngin
             pthread_mutex_unlock(&pool->mu);
             break;
         }
+        if (!wait_if_empty) { pthread_mutex_unlock(&pool->mu); break; }
         if (!pool->warming && pool->refill_after_ms > 0.0 && rem > 0.0) {
             pool->need_now = 1;
             pool->refill_after_ms = 0.0;
@@ -3182,6 +3227,433 @@ void bw_warm_pool_destroy(BwWarmPool *pool) {
     pthread_mutex_destroy(&pool->mu);
 #endif
     free(pool);
+}
+
+// ============================================================================
+// Shared Headless Chromium Host Pool (v0.9.0)
+// Multiplexes concurrent ephemeral sessions onto a single Chrome process per
+// (executable, lowMemory) key with isolated in-memory BrowserContexts and
+// independent per-session WebSockets. Shuts down Chrome cleanly at refcount==0.
+// ============================================================================
+
+struct BwSharedBrowser {
+    char  exe_path[4096];
+    int   low_memory;
+    char  ws_url[8192];
+    BwCdp host_cdp;
+    int   refcount;
+    int   launching;
+    int   failed;
+    int   timed_out;
+    int   dead;
+    char  launch_err[512];
+};
+
+typedef struct {
+    char session_name[256];
+    char dir[4096];
+} BwProfileClaim;
+
+struct BwSharedBrowserPool {
+    char              profile_dir[4096];
+    BwSharedBrowser **items;
+    size_t            count;
+    size_t            cap;
+    BwProfileClaim   *profiles;
+    size_t            profile_count;
+    size_t            profile_cap;
+    int               shutdown;
+#ifdef _WIN32
+    CRITICAL_SECTION   mu;
+    CONDITION_VARIABLE cv;
+#else
+    pthread_mutex_t    mu;
+    pthread_cond_t     cv;
+#endif
+};
+
+static void sp_lock(BwSharedBrowserPool *p) {
+#ifdef _WIN32
+    EnterCriticalSection(&p->mu);
+#else
+    pthread_mutex_lock(&p->mu);
+#endif
+}
+
+static void sp_unlock(BwSharedBrowserPool *p) {
+#ifdef _WIN32
+    LeaveCriticalSection(&p->mu);
+#else
+    pthread_mutex_unlock(&p->mu);
+#endif
+}
+
+static void sp_broadcast(BwSharedBrowserPool *p) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&p->cv);
+#else
+    pthread_cond_broadcast(&p->cv);
+#endif
+}
+
+static void sp_wait_ms(BwSharedBrowserPool *p, int ms) {
+#ifdef _WIN32
+    SleepConditionVariableCS(&p->cv, &p->mu, (DWORD)(ms > 0 ? ms : 1));
+#else
+    struct timespec ts;
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+    clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+    long add_ms = (ms > 0) ? ms : 1;
+    ts.tv_sec += add_ms / 1000;
+    ts.tv_nsec += (add_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(&p->cv, &p->mu, &ts);
+#endif
+}
+
+static int sp_path_eq(const char *a, const char *b) {
+#ifdef _WIN32
+    return _stricmp(a, b) == 0;
+#else
+    return strcmp(a, b) == 0;
+#endif
+}
+
+static void sp_unlink_locked(BwSharedBrowserPool *p, BwSharedBrowser *sb) {
+    for (size_t i = 0; i < p->count; i++) {
+        if (p->items[i] == sb) {
+            for (size_t j = i + 1; j < p->count; j++) p->items[j - 1] = p->items[j];
+            p->count--;
+            return;
+        }
+    }
+}
+
+BwSharedBrowserPool *bw_shared_pool_create(const char *profile_dir) {
+    BwSharedBrowserPool *p = (BwSharedBrowserPool *)calloc(1, sizeof(BwSharedBrowserPool));
+    if (!p) return NULL;
+    if (profile_dir && profile_dir[0]) snprintf(p->profile_dir, sizeof(p->profile_dir), "%s", profile_dir);
+#ifdef _WIN32
+    InitializeCriticalSection(&p->mu);
+    InitializeConditionVariable(&p->cv);
+#else
+    pthread_mutex_init(&p->mu, NULL);
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&p->cv, &cattr);
+    pthread_condattr_destroy(&cattr);
+#else
+    pthread_cond_init(&p->cv, NULL);
+#endif
+#endif
+    return p;
+}
+
+void bw_shared_pool_begin_shutdown(BwSharedBrowserPool *p) {
+    if (!p) return;
+    sp_lock(p);
+    p->shutdown = 1;
+    sp_broadcast(p);
+    sp_unlock(p);
+}
+
+void bw_shared_pool_destroy(BwSharedBrowserPool *p) {
+    if (!p) return;
+    sp_lock(p);
+    p->shutdown = 1;
+    sp_broadcast(p);
+    BwSharedBrowser **left = p->items;
+    size_t n = p->count;
+    p->items = NULL;
+    p->count = 0;
+    p->cap = 0;
+    free(p->profiles);
+    p->profiles = NULL;
+    p->profile_count = 0;
+    p->profile_cap = 0;
+    sp_unlock(p);
+
+    for (size_t i = 0; i < n; i++) {
+        if (left[i]) {
+            bw_cdp_close(&left[i]->host_cdp);
+            free(left[i]);
+        }
+    }
+    free(left);
+#ifdef _WIN32
+    DeleteCriticalSection(&p->mu);
+#else
+    pthread_cond_destroy(&p->cv);
+    pthread_mutex_destroy(&p->mu);
+#endif
+    free(p);
+}
+
+static int bw_shared_pool_claim_profile(BwSharedBrowserPool *p, const char *sname, const char *dir,
+                                        char *owner_out, size_t owner_cap) {
+    if (!p || !dir || !dir[0]) return 1;
+    sp_lock(p);
+    for (size_t i = 0; i < p->profile_count; i++) {
+        if (sp_path_eq(p->profiles[i].dir, dir)) {
+            if (strcmp(p->profiles[i].session_name, sname) == 0) {
+                sp_unlock(p);
+                return 1;
+            }
+            if (owner_out && owner_cap) snprintf(owner_out, owner_cap, "%s", p->profiles[i].session_name);
+            sp_unlock(p);
+            return 0;
+        }
+    }
+    if (p->profile_count == p->profile_cap) {
+        size_t nc = p->profile_cap ? p->profile_cap * 2 : 8;
+        BwProfileClaim *np = (BwProfileClaim *)realloc(p->profiles, nc * sizeof(BwProfileClaim));
+        if (!np) {
+            sp_unlock(p);
+            if (owner_out && owner_cap) owner_out[0] = '\0';
+            return -1;
+        }
+        p->profiles = np;
+        p->profile_cap = nc;
+    }
+    snprintf(p->profiles[p->profile_count].session_name, sizeof(p->profiles[p->profile_count].session_name), "%s", sname);
+    snprintf(p->profiles[p->profile_count].dir, sizeof(p->profiles[p->profile_count].dir), "%s", dir);
+    p->profile_count++;
+    sp_unlock(p);
+    return 1;
+}
+
+static void bw_shared_pool_release_profile(BwSharedBrowserPool *p, const char *sname, const char *dir) {
+    if (!p || !dir || !dir[0]) return;
+    sp_lock(p);
+    for (size_t i = 0; i < p->profile_count; i++) {
+        if (sp_path_eq(p->profiles[i].dir, dir) && strcmp(p->profiles[i].session_name, sname) == 0) {
+            for (size_t j = i + 1; j < p->profile_count; j++) p->profiles[j - 1] = p->profiles[j];
+            p->profile_count--;
+            break;
+        }
+    }
+    sp_unlock(p);
+}
+
+static void bw_shared_pool_mark_dead(BwSharedBrowserPool *p, BwSharedBrowser *sb) {
+    if (!p || !sb) return;
+    sp_lock(p);
+    sb->dead = 1;
+    sp_broadcast(p);
+    sp_unlock(p);
+}
+
+static void bw_shared_pool_release(BwSharedBrowserPool *p, BwSharedBrowser *sb) {
+    if (!p || !sb) return;
+    int do_free = 0;
+    sp_lock(p);
+    if (sb->refcount > 0) sb->refcount--;
+    if (sb->refcount == 0 && !sb->launching) {
+        sp_unlink_locked(p, sb);
+        do_free = 1;
+    }
+    sp_broadcast(p);
+    sp_unlock(p);
+    if (do_free) {
+        bw_cdp_close(&sb->host_cdp);
+        free(sb);
+    }
+}
+
+static int shared_host_launch_cancel_cb(void *ud) {
+    BwSharedBrowserPool *p = (BwSharedBrowserPool *)ud;
+    if (!p) return 0;
+    sp_lock(p);
+    int stop = p->shutdown;
+    sp_unlock(p);
+    return stop;
+}
+
+static int bw_shared_pool_has_alive(BwSharedBrowserPool *p, const char *exe_path, int low_memory) {
+    if (!p || !exe_path || !exe_path[0]) return 0;
+    int hit = 0;
+    sp_lock(p);
+    for (size_t i = 0; i < p->count; i++) {
+        BwSharedBrowser *it = p->items[i];
+        if (!it || it->dead || it->failed) continue;
+        if (it->low_memory != low_memory || !sp_path_eq(it->exe_path, exe_path)) continue;
+        if (it->launching || (bw_cdp_host_alive(&it->host_cdp) && it->ws_url[0])) {
+            hit = 1;
+            break;
+        }
+    }
+    sp_unlock(p);
+    return hit;
+}
+
+static BwSharedBrowser *bw_shared_pool_acquire(BwSharedBrowserPool *p,
+                                               BwEngine *owner, const char *sname,
+                                               const char *exe_path, int low_memory,
+                                               int timeout_ms, char *err, size_t err_cap) {
+    if (!p || !exe_path || !exe_path[0]) return NULL;
+    double until = (timeout_ms > 0) ? (bw_now_ms() + (double)timeout_ms) : 0.0;
+
+    for (;;) {
+        if (owner && owner->cancel_cb && owner->cancel_cb(owner->cancel_ud, sname)) {
+            snprintf(err, err_cap, "Operation cancelled");
+            return NULL;
+        }
+        if (timeout_ms > 0 && bw_now_ms() >= until) {
+            snprintf(err, err_cap, "Timed out waiting for shared browser");
+            return NULL;
+        }
+
+        BwSharedBrowser *found = NULL;
+        BwSharedBrowser *to_launch = NULL;
+        BwSharedBrowser *stale_dispose = NULL;
+
+        sp_lock(p);
+        if (p->shutdown) {
+            sp_unlock(p);
+            snprintf(err, err_cap, "Daemon shutting down");
+            return NULL;
+        }
+        for (size_t i = 0; i < p->count; i++) {
+            BwSharedBrowser *it = p->items[i];
+            if (!it || it->dead || it->failed) continue;
+            if (it->low_memory != low_memory || !sp_path_eq(it->exe_path, exe_path)) continue;
+            if (it->launching) {
+                it->refcount++;
+                found = it;
+                break;
+            }
+            if (bw_cdp_host_alive(&it->host_cdp) && it->ws_url[0]) {
+                it->refcount++;
+                sp_unlock(p);
+                return it;
+            }
+            it->dead = 1;
+            if (it->refcount == 0) {
+                sp_unlink_locked(p, it);
+                stale_dispose = it;
+                break;
+            }
+        }
+        if (!found && !stale_dispose) {
+            to_launch = (BwSharedBrowser *)calloc(1, sizeof(BwSharedBrowser));
+            if (!to_launch) {
+                sp_unlock(p);
+                snprintf(err, err_cap, "Out of memory");
+                return NULL;
+            }
+            snprintf(to_launch->exe_path, sizeof(to_launch->exe_path), "%s", exe_path);
+            to_launch->low_memory = low_memory;
+            to_launch->launching = 1;
+            to_launch->refcount = 1;
+            if (p->count == p->cap) {
+                size_t nc = p->cap ? p->cap * 2 : 4;
+                BwSharedBrowser **ni = (BwSharedBrowser **)realloc(p->items, nc * sizeof(BwSharedBrowser *));
+                if (!ni) {
+                    free(to_launch);
+                    sp_unlock(p);
+                    snprintf(err, err_cap, "Out of memory");
+                    return NULL;
+                }
+                p->items = ni;
+                p->cap = nc;
+            }
+            p->items[p->count++] = to_launch;
+        }
+        sp_unlock(p);
+
+        if (stale_dispose) {
+            bw_cdp_close(&stale_dispose->host_cdp);
+            free(stale_dispose);
+            continue;
+        }
+
+        if (found) {
+            // Coalesce onto in-flight launch without holding pool->mu across cancel checks!
+            for (;;) {
+                if (owner && owner->cancel_cb && owner->cancel_cb(owner->cancel_ud, sname)) {
+                    bw_shared_pool_release(p, found);
+                    snprintf(err, err_cap, "Operation cancelled");
+                    return NULL;
+                }
+                if (timeout_ms > 0 && bw_now_ms() >= until) {
+                    bw_shared_pool_release(p, found);
+                    snprintf(err, err_cap, "Timed out waiting for shared browser");
+                    return NULL;
+                }
+                sp_lock(p);
+                if (p->shutdown) {
+                    sp_unlock(p);
+                    bw_shared_pool_release(p, found);
+                    snprintf(err, err_cap, "Daemon shutting down");
+                    return NULL;
+                }
+                if (!found->launching) {
+                    int ok = (!found->failed && !found->dead && found->ws_url[0] && bw_cdp_host_alive(&found->host_cdp));
+                    int was_to = found->timed_out;
+                    char lerr[512];
+                    snprintf(lerr, sizeof(lerr), "%s", found->launch_err);
+                    sp_unlock(p);
+                    if (ok) return found;
+                    bw_shared_pool_release(p, found);
+                    // If the original launcher only failed due to its own short timeout, retry with OUR budget!
+                    if (was_to && (timeout_ms == 0 || bw_now_ms() < until)) break;
+                    if (lerr[0]) { snprintf(err, err_cap, "%s", lerr); return NULL; }
+                    break; // host died immediately -> retry
+                }
+                int sl = 25;
+                if (timeout_ms > 0) {
+                    double rem = until - bw_now_ms();
+                    if (rem < 25.0) sl = (rem > 1.0) ? (int)rem : 1;
+                }
+                sp_wait_ms(p, sl);
+                sp_unlock(p);
+            }
+            continue;
+        }
+
+        // We own launching `to_launch` outside pool->mu; cancel immediately on pool shutdown!
+        to_launch->host_cdp.cancel_cb = shared_host_launch_cancel_cb;
+        to_launch->host_cdp.cancel_ud = p;
+        char lerr[512] = {0};
+        int rem = rem_timeout_ms(until, timeout_ms);
+        if (rem <= 0 && timeout_ms == 0) rem = 20000;
+        int lok = bw_cdp_launch_shared_host(&to_launch->host_cdp, to_launch->exe_path,
+                                            to_launch->low_memory,
+                                            p->profile_dir[0] ? p->profile_dir : NULL,
+                                            rem, to_launch->ws_url, sizeof(to_launch->ws_url),
+                                            lerr, sizeof(lerr));
+        int do_free = 0;
+        sp_lock(p);
+        to_launch->launching = 0;
+        if (!lok || p->shutdown) {
+            to_launch->failed = 1;
+            to_launch->dead = 1;
+            to_launch->timed_out = (timeout_ms > 0 && bw_now_ms() >= until && !p->shutdown);
+            snprintf(to_launch->launch_err, sizeof(to_launch->launch_err), "%s",
+                     lerr[0] ? lerr : (p->shutdown ? "Daemon shutting down" : "Shared browser launch failed"));
+            if (to_launch->refcount > 0) to_launch->refcount--;
+            if (to_launch->refcount == 0) {
+                sp_unlink_locked(p, to_launch);
+                do_free = 1;
+            }
+            sp_broadcast(p);
+            sp_unlock(p);
+            if (do_free) {
+                bw_cdp_close(&to_launch->host_cdp);
+                free(to_launch);
+            }
+            snprintf(err, err_cap, "%s", lerr[0] ? lerr : "Shared browser launch failed");
+            return NULL;
+        }
+        sp_broadcast(p);
+        sp_unlock(p);
+        return to_launch;
+    }
 }
 
 static int tab_capture_snapshot(BwSession *s, BwTab *t,
@@ -3358,23 +3830,40 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         }
     }
 
+    // If a shared headless host is already live for this executable, prefer reusing it (~2ms)
+    // over consuming/refilling a standalone warm Chrome. Otherwise allow non-blocking warm take
+    // when shared_pool is also present so concurrent opens never serialize behind standalone launches!
     if (!s && e->warm_pool && !prof_eff[0] && !exec_p && !cdp_u && headless && low_mem) {
-        s = bw_warm_pool_take(e->warm_pool, sname, e, engine, timeout_ms);
-        if (s) {
-            if (e->count == e->cap) {
-                size_t nc = e->cap ? e->cap * 2 : 8;
-                BwSession **ns = (BwSession **)realloc(e->sessions, nc * sizeof(BwSession *));
-                if (!ns) { session_destroy(s); snprintf(err, err_cap, "Out of memory"); return 0; }
-                e->sessions = ns;
-                e->cap = nc;
+        int shared_already_live = 0;
+        if (e->shared_pool) {
+            char probe_exe[4096] = {0};
+            int probe_blood = 0;
+            const char *eng_req = (engine && engine[0]) ? engine : "auto";
+            if (strcmp(eng_req, "blood") != 0 &&
+                bw_discover_browser(eng_req, NULL, 1, probe_exe, sizeof(probe_exe), &probe_blood) &&
+                !probe_blood) {
+                shared_already_live = bw_shared_pool_has_alive(e->shared_pool, probe_exe, low_mem);
             }
-            e->sessions[e->count++] = s;
+        }
+        if (!shared_already_live) {
+            s = bw_warm_pool_take(e->warm_pool, sname, e, engine, timeout_ms, e->shared_pool == NULL);
+            if (s) {
+                if (e->count == e->cap) {
+                    size_t nc = e->cap ? e->cap * 2 : 8;
+                    BwSession **ns = (BwSession **)realloc(e->sessions, nc * sizeof(BwSession *));
+                    if (!ns) { session_destroy(s); snprintf(err, err_cap, "Out of memory"); return 0; }
+                    e->sessions = ns;
+                    e->cap = nc;
+                }
+                e->sessions[e->count++] = s;
+            }
         }
     }
 
     if (!s) {
-        // Prevent two concurrent daemon sessions from colliding on Chrome's SingletonLock
+        // Prevent two concurrent daemon/MCP sessions from colliding on Chrome's SingletonLock
         // or deleting each other's DevToolsActivePort when sharing a persistent profile!
+        char claimed_prof_dir[4096] = {0};
         if (prof_eff[0] && (!cdp_u || !cdp_u[0])) {
             char cand_dir[4096] = {0};
             if (!bw_resolve_persistent_profile(prof_eff, cand_dir, sizeof(cand_dir), err, err_cap)) {
@@ -3394,10 +3883,31 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
                     return 0;
                 }
             }
+            if (e->shared_pool) {
+                char holder[256] = {0};
+                int crc = bw_shared_pool_claim_profile(e->shared_pool, sname, cand_dir, holder, sizeof(holder));
+                if (crc == 0) {
+                    snprintf(err, err_cap, "Persistent profile is already in use by active session '%s'; close it before opening another session with the same profile", holder[0] ? holder : "another session");
+                    return 0;
+                }
+                if (crc < 0) {
+                    snprintf(err, err_cap, "Out of memory");
+                    return 0;
+                }
+                snprintf(claimed_prof_dir, sizeof(claimed_prof_dir), "%s", cand_dir);
+            }
         }
         s = (BwSession *)calloc(1, sizeof(BwSession));
-        if (!s) { snprintf(err, err_cap, "Out of memory"); return 0; }
+        if (!s) {
+            if (e->shared_pool && claimed_prof_dir[0]) bw_shared_pool_release_profile(e->shared_pool, sname, claimed_prof_dir);
+            snprintf(err, err_cap, "Out of memory");
+            return 0;
+        }
         snprintf(s->name, sizeof(s->name), "%s", sname);
+        if (e->shared_pool && claimed_prof_dir[0]) {
+            s->profile_pool = e->shared_pool;
+            snprintf(s->claimed_profile_dir, sizeof(s->claimed_profile_dir), "%s", claimed_prof_dir);
+        }
         snprintf(s->opt_engine, sizeof(s->opt_engine), "%s", engine ? engine : "auto");
         snprintf(s->opt_exec, sizeof(s->opt_exec), "%s", exec_p ? exec_p : "");
         snprintf(s->opt_cdp_url, sizeof(s->opt_cdp_url), "%s", cdp_u ? cdp_u : "");
@@ -3407,12 +3917,58 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         s->cdp.cancel_cb = session_cdp_cancel_cb;
         s->cdp.cancel_ud = s;
 
-        if (!bw_cdp_launch(&s->cdp, s->opt_engine, exec_p, cdp_u, headless, low_mem,
-                           e->profile_dir[0] ? e->profile_dir : NULL,
-                           prof_eff[0] ? prof_eff : NULL,
-                           NULL, timeout_ms, err, err_cap)) {
-            free(s);
-            return 0;
+        if (e->shared_pool && !prof_eff[0] && (!cdp_u || !cdp_u[0]) && headless) {
+            const char *eng_req = (engine && engine[0]) ? engine : "auto";
+            if (strcmp(eng_req, "auto") != 0 && strcmp(eng_req, "chromium") != 0 && strcmp(eng_req, "blood") != 0) {
+                free(s);
+                snprintf(err, err_cap, "Unknown engine: %s (expected auto, chromium, or blood)", eng_req);
+                return 0;
+            }
+            char exe_path[4096] = {0};
+            int is_blood = 0;
+            if (strcmp(eng_req, "blood") != 0 &&
+                bw_discover_browser(eng_req, exec_p, 1, exe_path, sizeof(exe_path), &is_blood) &&
+                !is_blood) {
+                int connected_shared = 0;
+                for (int tries = 0; tries < 2 && !connected_shared; tries++) {
+                    BwSharedBrowser *sb = bw_shared_pool_acquire(
+                        e->shared_pool, e, sname, exe_path, low_mem,
+                        rem_timeout_ms(open_until, timeout_ms), err, err_cap);
+                    if (!sb) { free(s); return 0; }
+                    char cerr[512] = {0};
+                    if (bw_cdp_launch(&s->cdp, "chromium", NULL, sb->ws_url, 1, low_mem,
+                                      NULL, NULL, NULL, rem_timeout_ms(open_until, timeout_ms),
+                                      cerr, sizeof(cerr))) {
+                        s->shared_browser = sb;
+                        s->shared_pool = e->shared_pool;
+                        connected_shared = 1;
+                    } else {
+                        int cancelled = (e->cancel_cb && e->cancel_cb(e->cancel_ud, sname));
+                        int expired = (timeout_ms > 0 && bw_now_ms() >= open_until);
+                        if (!cancelled && !expired) {
+                            bw_shared_pool_mark_dead(e->shared_pool, sb);
+                        }
+                        bw_shared_pool_release(e->shared_pool, sb);
+                        if (cancelled || expired || tries == 1) {
+                            free(s);
+                            snprintf(err, err_cap, "%s",
+                                     cancelled ? "Operation cancelled" :
+                                     (expired ? "Timed out waiting for shared browser" :
+                                      (cerr[0] ? cerr : "Failed to connect to shared browser")));
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+        if (!s->shared_browser) {
+            if (!bw_cdp_launch(&s->cdp, s->opt_engine, exec_p, cdp_u, headless, low_mem,
+                               e->profile_dir[0] ? e->profile_dir : NULL,
+                               prof_eff[0] ? prof_eff : NULL,
+                               NULL, rem_timeout_ms(open_until, timeout_ms), err, err_cap)) {
+                session_destroy(s);
+                return 0;
+            }
         }
         s->cdp.on_event = on_cdp_event;
         s->cdp.event_ud = s;
@@ -4845,7 +5401,7 @@ static int do_wait(BwEngine *e, const BwJson *params, char *err, size_t err_cap)
         tab_unref(t);
         return 0;
     }
-    BwJson *r = frame_rt_wait(s, t, &ft, sel, "waitPrep", NULL, 0, "visible", timeout_ms, err, err_cap);
+    BwJson *r = frame_rt_wait(s, t, &ft, sel, "waitPrep", "__CHUNK__", 1, "visible", timeout_ms, err, err_cap);
     tab_unref(t);
     if (!r) return 0;
     bw_json_free(r);
@@ -5503,7 +6059,7 @@ static int do_batch(BwEngine *e, const BwJson *params, BwBuf *out, char *err, si
         if (!raw_m) raw_m = bw_json_str(bw_json_get(st, "tool"), NULL);
         if (!raw_m) raw_m = bw_json_str(bw_json_get(st, "action"), NULL);
         const char *meth = normalize_batch_method(raw_m);
-        if (!meth || strcmp(meth, "batch") == 0 ||
+        if (!meth || strcmp(meth, "batch") == 0 || strcmp(meth, "listSessions") == 0 ||
             strcmp(meth, "daemonStart") == 0 || strcmp(meth, "daemonStop") == 0 || strcmp(meth, "daemonStatus") == 0) {
             snprintf(err, err_cap, "Invalid or forbidden batch step method at index %zu", i);
             return 0;
@@ -5513,6 +6069,14 @@ static int do_batch(BwEngine *e, const BwJson *params, BwBuf *out, char *err, si
         if (sp && sp->type != BW_J_OBJ && sp->type != BW_J_NULL) {
             snprintf(err, err_cap, "batch step %zu params must be an object", i);
             return 0;
+        }
+        const char *st_sess = bw_json_str(bw_json_get((sp && sp->type == BW_J_OBJ) ? sp : st, "session"), NULL);
+        if (st_sess && st_sess[0]) {
+            const char *want_s = (def_sess && def_sess[0]) ? def_sess : "default";
+            if (strcmp(st_sess, want_s) != 0) {
+                snprintf(err, err_cap, "batch step %zu session '%s' does not match batch session '%s'", i, st_sess, want_s);
+                return 0;
+            }
         }
         step_meths[i] = meth;
         if (sp && sp->type == BW_J_OBJ) {

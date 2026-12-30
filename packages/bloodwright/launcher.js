@@ -415,6 +415,7 @@ async function launchLocal(options, pipeTransport, signal) {
       if (child.exitCode !== null || child.signalCode !== null) {
         throw new Error('Browser exited before its DevTools endpoint was ready');
       }
+      if (advertised) return { endpoint: advertised, pid: child.pid, close, startupPage };
       const activePort = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(error => {
         if (error.code !== 'ENOENT' && error.code !== 'EBUSY' && error.code !== 'EACCES' && error.code !== 'EPERM') {
           throw error;
@@ -427,7 +428,7 @@ async function launchLocal(options, pipeTransport, signal) {
       const poll = new AbortController();
       await Promise.race([
         announced,
-        delay(Math.max(0, Math.min(8, deadline - performance.now())), undefined, { signal: poll.signal }),
+        delay(Math.max(0, Math.min(2, deadline - performance.now())), undefined, { signal: poll.signal }),
       ]);
       poll.abort();
     }

@@ -1,9 +1,10 @@
 import { AsyncLocalStorage, createHook } from 'node:async_hooks';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { readdir, realpath, stat } from 'node:fs/promises';
-import { register } from 'node:module';
-import { join, relative, resolve } from 'node:path';
+import * as nodeModule from 'node:module';
+import { extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MessageChannel } from 'node:worker_threads';
 import { launchDirect } from './direct.js';
@@ -162,11 +163,58 @@ async function specFiles(paths) {
   return [...files];
 }
 
+const runnerUrl = new URL('./runner.js', import.meta.url).href;
+const specExtensions = ['.ts', '.mts', '.js', '.mjs', '/index.ts', '/index.js'];
+const missingModuleCodes = new Set(['ERR_MODULE_NOT_FOUND', 'ERR_UNSUPPORTED_DIR_IMPORT']);
+let syncLoaderHook;
 let loaderPort;
+
 async function setLoaderActive(active) {
+  if (typeof nodeModule.registerHooks === 'function') {
+    if (active) {
+      if (!syncLoaderHook) {
+        syncLoaderHook = nodeModule.registerHooks({
+          resolve(specifier, context, nextResolve) {
+            if (specifier === '@playwright/test' || specifier === 'bloodwright-core/test') {
+              return { url: runnerUrl, shortCircuit: true };
+            }
+            if (/^\.\.?\//.test(specifier) && context.parentURL?.startsWith('file:')) {
+              const url = new URL(specifier, context.parentURL);
+              if (!extname(url.pathname)) {
+                try { return nextResolve(specifier, context); }
+                catch (error) {
+                  if (!missingModuleCodes.has(error.code)) throw error;
+                  for (const extension of specExtensions) {
+                    const candidate = new URL(url);
+                    candidate.pathname = candidate.pathname.replace(/\/$/, '') + extension;
+                    try { return nextResolve(candidate.href, context); }
+                    catch (cause) { if (!missingModuleCodes.has(cause.code)) throw cause; }
+                  }
+                  throw error;
+                }
+              }
+            }
+            return nextResolve(specifier, context);
+          },
+          load(url, context, nextLoad) {
+            if (url.startsWith('file:') && /\.(?:ts|mts)$/.test(new URL(url).pathname) && !context.conditions?.includes('require')) {
+              const [major, minor] = process.versions.node.split('.').map(Number);
+              if (major === 22 && minor < 7) throw new Error('TypeScript specs require Node.js 22.7 or later');
+              return { format: 'module-typescript', source: readFileSync(new URL(url), 'utf8'), shortCircuit: true };
+            }
+            return nextLoad(url, context);
+          },
+        });
+      }
+    } else if (syncLoaderHook) {
+      syncLoaderHook.deregister();
+      syncLoaderHook = undefined;
+    }
+    return;
+  }
   if (!loaderPort) {
     const { port1, port2 } = new MessageChannel();
-    register('./runner-loader.js', import.meta.url, { data: { port: port2 }, transferList: [port2] });
+    nodeModule.register('./runner-loader.js', import.meta.url, { data: { port: port2 }, transferList: [port2] });
     loaderPort = port1;
   }
   const ack = once(loaderPort, 'message');
@@ -190,7 +238,7 @@ async function collectSpecs(files, roots) {
     return await importSpecs(files);
   } finally {
     specRoots = undefined;
-    if (loaderPort) await setLoaderActive(false);
+    if (loaderPort || syncLoaderHook) await setLoaderActive(false);
   }
 }
 
@@ -514,7 +562,9 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
     }
     if (!client) client = await launchDirect({ ...launchOptions, timeout: launchTimeout }, shutdown.signal);
     if (launchOptions.engine !== 'blood' && !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(launchOptions.executablePath ?? '')) {
-      await trackBrowserTargets(client);
+      // Pipeline Target.setDiscoverTargets in parallel with initial BrowserContext/Page creation (0 extra startup RTT).
+      // Recycling checks discoverEnabled at test close, failing closed if this hasn't resolved yet.
+      void trackBrowserTargets(client);
     }
     return client;
   })();
@@ -603,7 +653,7 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
     pendingDisposals.add(p);
     if (gate) await gate;
   }
-  function startPrewarmContext(nextPageOptions = null, targetDepth = 1) {
+  function startPrewarmContext(nextPageOptions = null, targetDepth = 1, warmRenderer = false) {
     if (!browser || closingBrowser || shutdown.signal.aborted) return;
     const cap = Math.min(2, Math.max(1, targetDepth));
     while (prewarmedQueue.length < cap) {
@@ -623,8 +673,9 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
               ...nextPageOptions,
             }, () => runtime.getStore(),
           );
-          // Pre-install zero-global motion tracker in background so page.goto() sends only Page.navigate.
-          void page.prewarmMotionTracker();
+          // Background slots pre-install motion tracker + isolated world + warm FontCache/LayoutNG.
+          // Initial i=0 slot skips blocking here because page.goto() pipelines addScriptToEvaluateOnNewDocument with Page.navigate (0 extra RTTs).
+          if (warmRenderer) await Promise.all([page.prewarmMotionTracker(), page.prewarmRenderer()]);
           return { client, browserContextId, page, pageOptions: nextPageOptions };
         } catch {
           return { client, browserContextId, page: null, pageOptions: null };
@@ -660,7 +711,7 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
             timeout, sharedBrowser: !!sharedBrowser,
             engine: launchOptions.engine, executablePath: launchOptions.executablePath,
             ...nextPageOptions,
-          }, () => runtime.getStore(), desc.motionEv, desc.motionPromise,
+          }, () => runtime.getStore(), desc.motionEv, desc.motionPromise, desc.isoWorld, desc.isoInstalled,
         );
         if (!desc.motionPromise) void freshPage.prewarmMotionTracker();
         return { client, browserContextId, page: freshPage, pageOptions: nextPageOptions };
@@ -694,6 +745,19 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
   }
   async function drainPrewarmAndDisposals() {
     closingBrowser = true;
+    // On clean exit of a shared-browser worker, every context was created with disposeOnDetach: true,
+    // so closing the worker's WebSocket immediately disposes all spare contexts inside Chromium
+    // without paying extra sequential Target.disposeBrowserContext RTTs!
+    if (sharedBrowser && !shutdown.signal.aborted && !pendingDisposals.size && !disposalErrors.length) {
+      const batch = prewarmedQueue.splice(0);
+      for (const promise of batch) {
+        void promise.then(entry => entry?.page?.dispose(), () => {});
+      }
+      ownedContexts.clear();
+      primaryTargets.clear();
+      taintedContexts.clear();
+      return;
+    }
     while (prewarmedQueue.length || pendingDisposals.size) {
       if (prewarmedQueue.length) {
         const batch = prewarmedQueue.splice(0);
@@ -758,7 +822,7 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
               context = hit;
               // Keep 1 standby slot ready while this test runs; ping-pong recycling refills the 2nd slot on close.
               if (canPrewarmNext && prewarmedQueue.length < 1) {
-                startPrewarmContext(nextPageOptions, 1);
+                startPrewarmContext(nextPageOptions, 1, true);
               }
               return context;
             }
@@ -766,7 +830,7 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
         }
         context = await browserFixture.newContext(pageOptions);
         if (canPrewarm && canPrewarmNext && prewarmedQueue.length < 1) {
-          startPrewarmContext(nextPageOptions, 1);
+          startPrewarmContext(nextPageOptions, 1, true);
         }
         return context;
       }));

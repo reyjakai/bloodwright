@@ -119,11 +119,17 @@ typedef struct {
 
 typedef struct BwEngine BwEngine;
 typedef struct BwWarmPool BwWarmPool;
+typedef struct BwSharedBrowser BwSharedBrowser;
+typedef struct BwSharedBrowserPool BwSharedBrowserPool;
 
 typedef struct {
     char            name[256];
     BwEngine       *owner;
     BwCdp           cdp;
+    BwSharedBrowser     *shared_browser;
+    BwSharedBrowserPool *shared_pool;
+    BwSharedBrowserPool *profile_pool;
+    char                 claimed_profile_dir[4096];
     int             has_browser_ctx;
     char            browser_ctx_id[128];
 
@@ -185,15 +191,23 @@ struct BwEngine {
     BwUserConfig    user_cfg;              // loaded once at engine init (zero per-open disk I/O)
     BwCancelCheckFn cancel_cb;
     void           *cancel_ud;
-    BwWarmPool     *warm_pool;  // optional shared standby browser pool (--warm / BLOODWRIGHT_WARM=1)
+    BwWarmPool     *warm_pool;    // optional shared standby browser pool (--warm / BLOODWRIGHT_WARM=1)
+    BwSharedBrowserPool *shared_pool; // shared headless Chromium host pool across concurrent sessions
 };
 
 void bw_engine_init(BwEngine *e, const char *profile_dir);
+void bw_engine_init_with_cfg(BwEngine *e, const char *profile_dir, const BwUserConfig *cfg);
 void bw_engine_close_all(BwEngine *e);
 
 // Optional shared standby Chromium pool (1 pre-launched headless browser ready for ~10ms open).
 BwWarmPool *bw_warm_pool_create(const char *profile_dir, const char *engine_hint);
 void        bw_warm_pool_destroy(BwWarmPool *pool);
+
+// Shared headless Chromium host pool: multiplexes concurrent ephemeral sessions onto 1 Chrome process
+// with isolated in-memory BrowserContexts and independent per-session WebSocket connections.
+BwSharedBrowserPool *bw_shared_pool_create(const char *profile_dir);
+void                 bw_shared_pool_begin_shutdown(BwSharedBrowserPool *pool);
+void                 bw_shared_pool_destroy(BwSharedBrowserPool *pool);
 
 // Dispatches a session method (`open`, `snapshot`, `click`, `fill`, `type`, `press`,
 // `hover`, `select`, `text`, `eval`, `screenshot`, `back`, `forward`, `reload`,

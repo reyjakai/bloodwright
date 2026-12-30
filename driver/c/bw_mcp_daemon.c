@@ -61,12 +61,15 @@ static void bw_cv_broadcast(bw_cond_t *c) { pthread_cond_broadcast(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { pthread_cond_wait(c, m); }
 #endif
 
-#define BW_APP_VERSION "0.8.0"
+#define BW_APP_VERSION "0.9.0"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16
-#define BW_MCP_WORKERS    4
+#define BW_MCP_WORKERS    8
 #define BW_MCP_MAX_SESSIONS 64
+#define BW_DAEMON_WORKERS 16
+#define BW_DAEMON_MAX_SESSIONS 64
+#define BW_DAEMON_MAX_IN_FLIGHT 64
 #ifdef _WIN32
 #define BW_MAX_DAEMON_CLIENTS 62
 #else
@@ -1553,18 +1556,20 @@ typedef struct McpWork {
 } McpWork;
 
 typedef struct McpRuntime {
-    McpConfig       cfg;
-    bw_mutex_t      mu;
-    bw_mutex_t      out_mu;
-    bw_cond_t       cv;
-    McpWork        *q_head;
-    McpWork        *q_tail;
-    int             in_flight;
-    int             eof;
-    int             shutdown;
-    McpSessionSlot *sessions[BW_MCP_MAX_SESSIONS];
-    int             session_count;
-    BwWarmPool     *warm_pool;
+    McpConfig            cfg;
+    BwUserConfig         user_cfg;
+    bw_mutex_t           mu;
+    bw_mutex_t           out_mu;
+    bw_cond_t            cv;
+    McpWork             *q_head;
+    McpWork             *q_tail;
+    int                  in_flight;
+    int                  eof;
+    int                  shutdown;
+    McpSessionSlot      *sessions[BW_MCP_MAX_SESSIONS];
+    int                  session_count;
+    BwWarmPool          *warm_pool;
+    BwSharedBrowserPool *shared_pool;
 } McpRuntime;
 
 static void mcp_write_line_sync(McpRuntime *rt, const char *data, size_t len) {
@@ -1622,13 +1627,14 @@ static McpSessionSlot *mcp_get_or_create_slot_locked(McpRuntime *rt, const char 
     if (!slot) return NULL;
     snprintf(slot->name, sizeof(slot->name), "%s", sname);
     slot->rt = rt;
-    bw_engine_init(&slot->eng, NULL);
+    bw_engine_init_with_cfg(&slot->eng, NULL, &rt->user_cfg);
     if (rt->cfg.def_profile[0]) {
         snprintf(slot->eng.default_profile, sizeof(slot->eng.default_profile), "%s", rt->cfg.def_profile);
     }
     slot->eng.cancel_cb = mcp_slot_cancel_check;
     slot->eng.cancel_ud = slot;
     slot->eng.warm_pool = rt->warm_pool;
+    slot->eng.shared_pool = rt->shared_pool;
     rt->sessions[rt->session_count++] = slot;
     return slot;
 }
@@ -1941,6 +1947,12 @@ static void *mcp_worker_main(void *arg)
         bw_json_free(w->req);
         free(w);
 
+        // Immediately release disconnected sessions so shared-host refcounts, persistent profile claims,
+        // and session slots never leak after a browser crash!
+        if (slot->eng.count > 0 && slot->eng.sessions[0] && slot->eng.sessions[0]->cdp.disconnected) {
+            bw_engine_close_all(&slot->eng);
+        }
+
         bw_mu_lock(&rt->mu);
         slot->busy = 0;
         slot->active_is_wait = 0;
@@ -2016,6 +2028,7 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
     const char *env_prof = getenv("BLOODWRIGHT_PROFILE");
     BwUserConfig mcp_ucfg;
     bw_load_user_config(&mcp_ucfg);
+    rt->user_cfg = mcp_ucfg;
     if (!rt->cfg.def_profile[0] && env_prof && env_prof[0]) {
         snprintf(rt->cfg.def_profile, sizeof(rt->cfg.def_profile), "%s", env_prof);
     } else if (!rt->cfg.def_profile[0] && mcp_ucfg.profile[0]) {
@@ -2024,6 +2037,7 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
     int has_any_prof = (rt->cfg.def_profile[0] != '\0');
     int cfg_headed = (mcp_ucfg.has_headed && mcp_ucfg.headed);
     int enable_warm = (warm != 0) || (env_warm && strcmp(env_warm, "1") == 0);
+    rt->shared_pool = bw_shared_pool_create(NULL);
     if (enable_warm && !headed && !cfg_headed && !rt->cfg.def_cdp_url[0] && !has_any_prof) {
         rt->warm_pool = bw_warm_pool_create(NULL, rt->cfg.def_engine[0] ? rt->cfg.def_engine : "auto");
     }
@@ -2050,6 +2064,7 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
         for (int i = 0; i < workers_started; i++) pthread_join(workers[i], NULL);
 #endif
         if (rt->warm_pool) { bw_warm_pool_destroy(rt->warm_pool); rt->warm_pool = NULL; }
+        if (rt->shared_pool) { bw_shared_pool_destroy(rt->shared_pool); rt->shared_pool = NULL; }
         bw_mu_destroy(&rt->mu); bw_mu_destroy(&rt->out_mu); bw_cv_destroy(&rt->cv);
         free(rt);
         return 1;
@@ -2113,7 +2128,10 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
     // On normal stdin EOF, drain all queued/in-flight requests cleanly (do NOT abort them!).
     // Only set shutdown=1 on explicit SIGINT/SIGTERM.
     rt->eof = 1;
-    if (g_stop_requested) rt->shutdown = 1;
+    if (g_stop_requested) {
+        rt->shutdown = 1;
+        if (rt->shared_pool) bw_shared_pool_begin_shutdown(rt->shared_pool);
+    }
     bw_cv_broadcast(&rt->cv);
     bw_mu_unlock(&rt->mu);
 
@@ -2133,6 +2151,10 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
     if (rt->warm_pool) {
         bw_warm_pool_destroy(rt->warm_pool);
         rt->warm_pool = NULL;
+    }
+    if (rt->shared_pool) {
+        bw_shared_pool_destroy(rt->shared_pool);
+        rt->shared_pool = NULL;
     }
     bw_mu_destroy(&rt->mu);
     bw_mu_destroy(&rt->out_mu);
@@ -2250,53 +2272,347 @@ static int send_all_sock(bw_sock_t s, const char *buf, size_t len) {
     return 1;
 }
 
-typedef struct {
-    bw_sock_t sock;
-    BwBuf     rbuf;
-    int       active;
-} DaemonClient;
+typedef struct DaemonClientConn {
+    bw_sock_t  sock;
+    bw_mutex_t write_mu;
+    BwBuf      rbuf;         // main-loop thread only
+    int        disconnected; // guarded by rt->mu
+    int        refcount;     // guarded by rt->mu; closed & freed at 0
+} DaemonClientConn;
 
-typedef struct {
-    bw_sock_t sock;
-    double    deadline_ms;
-} DaemonCancelCtx;
+struct DaemonRuntime;
 
-static int daemon_cancel_check(void *ud, const char *session_name) {
-    (void)session_name;
-    DaemonCancelCtx *ctx = (DaemonCancelCtx *)ud;
-    if (!ctx) return 0;
-    if (g_stop_requested) return 1;
-    if (ctx->deadline_ms > 0.0 && bw_now_ms() >= ctx->deadline_ms) return 1;
-    // Non-blocking peek to detect client disconnect (including RST / WSAECONNRESET!)
-    if (ctx->sock != BW_BAD_SOCK) {
+typedef struct DaemonSessionSlot {
+    char                  name[256];
+    BwEngine              eng;
+    int                   busy;            // guarded by rt->mu
+    int                   is_open;         // guarded by rt->mu
+    DaemonClientConn     *active_conn;     // guarded by rt->mu (borrowed while busy)
+    double                active_deadline; // guarded by rt->mu
+    struct DaemonRuntime *rt;
+} DaemonSessionSlot;
+
+typedef struct DaemonWork {
+    DaemonClientConn  *conn;        // holds 1 ref
+    BwJson            *req;         // owned
+    char               method[64];
+    char               sess_name[256];
+    int                is_list_sessions;
+    double             deadline_ms; // 0 = no timeout
+    struct DaemonWork *next;
+} DaemonWork;
+
+typedef struct DaemonRuntime {
+    char                 profile_dir[4200];
+    BwUserConfig         user_cfg;
+    bw_mutex_t           mu;
+    bw_cond_t            cv;
+    DaemonWork          *q_head;
+    DaemonWork          *q_tail;
+    int                  in_flight;
+    int                  shutdown;
+    double               last_activity;
+    DaemonSessionSlot   *sessions[BW_DAEMON_MAX_SESSIONS];
+    int                  session_count;
+    BwWarmPool          *warm_pool;
+    BwSharedBrowserPool *shared_pool;
+} DaemonRuntime;
+
+static void daemon_conn_unref(DaemonRuntime *rt, DaemonClientConn *conn) {
+    if (!conn) return;
+    int do_free = 0;
+    bw_mu_lock(&rt->mu);
+    conn->refcount--;
+    if (conn->refcount <= 0) do_free = 1;
+    bw_mu_unlock(&rt->mu);
+    if (do_free) {
+        if (conn->sock != BW_BAD_SOCK) {
 #ifdef _WIN32
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(ctx->sock, &rfds);
-        struct timeval tv = {0, 0};
-        int sel = select(0, &rfds, NULL, NULL, &tv);
-        if (sel > 0) {
-            char b = 0;
-            int r = recv(ctx->sock, &b, 1, MSG_PEEK);
-            if (r == 0) return 1;
-            if (r < 0 && WSAGetLastError() != WSAEWOULDBLOCK) return 1;
-        }
+            closesocket(conn->sock);
 #else
-        struct pollfd pfd;
-        pfd.fd = ctx->sock;
-        pfd.events = POLLIN | POLLHUP | POLLERR;
-        pfd.revents = 0;
-        int sel = poll(&pfd, 1, 0);
-        if (sel > 0) {
-            if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return 1;
-            char b = 0;
-            ssize_t r = recv(ctx->sock, &b, 1, MSG_PEEK | MSG_DONTWAIT);
-            if (r == 0) return 1;
-            if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return 1;
-        }
+            close(conn->sock);
 #endif
+            conn->sock = BW_BAD_SOCK;
+        }
+        bw_mu_destroy(&conn->write_mu);
+        free(conn);
+    }
+}
+
+static int daemon_conn_send(DaemonRuntime *rt, DaemonClientConn *conn, const char *data, size_t len) {
+    bw_mu_lock(&rt->mu);
+    int disc = conn->disconnected;
+    bw_mu_unlock(&rt->mu);
+    if (disc) return 0;
+    bw_mu_lock(&conn->write_mu);
+    int ok = send_all_sock(conn->sock, data, len);
+    bw_mu_unlock(&conn->write_mu);
+    if (!ok) {
+        bw_mu_lock(&rt->mu);
+        conn->disconnected = 1;
+        bw_mu_unlock(&rt->mu);
+    }
+    return ok;
+}
+
+static int daemon_slot_cancel_check(void *ud, const char *session_name) {
+    (void)session_name;
+    DaemonSessionSlot *slot = (DaemonSessionSlot *)ud;
+    if (!slot || !slot->rt) return 0;
+    DaemonRuntime *rt = slot->rt;
+    bw_mu_lock(&rt->mu);
+    int cancelled = (rt->shutdown || g_stop_requested ||
+                     (slot->active_conn && slot->active_conn->disconnected));
+    double dl = slot->active_deadline;
+    bw_mu_unlock(&rt->mu);
+    if (cancelled) return 1;
+    if (dl > 0.0 && bw_now_ms() >= dl) return 1;
+    return 0;
+}
+
+// Caller MUST hold rt->mu!
+static int daemon_has_queued_for_session_locked(DaemonRuntime *rt, const char *sname) {
+    for (DaemonWork *w = rt->q_head; w; w = w->next) {
+        if (!w->is_list_sessions && strcmp(w->sess_name, sname) == 0) return 1;
     }
     return 0;
+}
+
+// Caller MUST hold rt->mu!
+static void daemon_reclaim_idle_slots_locked(DaemonRuntime *rt) {
+    for (int i = 0; i < rt->session_count; ) {
+        DaemonSessionSlot *s = rt->sessions[i];
+        if (!s->busy && !s->is_open && s->eng.count == 0 && !daemon_has_queued_for_session_locked(rt, s->name)) {
+            bw_engine_close_all(&s->eng);
+            free(s);
+            for (int j = i + 1; j < rt->session_count; j++) rt->sessions[j - 1] = rt->sessions[j];
+            rt->session_count--;
+        } else {
+            i++;
+        }
+    }
+}
+
+// Caller MUST hold rt->mu!
+static DaemonSessionSlot *daemon_get_or_create_slot_locked(DaemonRuntime *rt, const char *sname) {
+    for (int i = 0; i < rt->session_count; i++) {
+        if (strcmp(rt->sessions[i]->name, sname) == 0) return rt->sessions[i];
+    }
+    if (rt->session_count >= BW_DAEMON_MAX_SESSIONS) {
+        daemon_reclaim_idle_slots_locked(rt);
+        if (rt->session_count >= BW_DAEMON_MAX_SESSIONS) return NULL;
+    }
+    DaemonSessionSlot *slot = (DaemonSessionSlot *)calloc(1, sizeof(DaemonSessionSlot));
+    if (!slot) return NULL;
+    snprintf(slot->name, sizeof(slot->name), "%s", sname);
+    slot->rt = rt;
+    bw_engine_init_with_cfg(&slot->eng, rt->profile_dir, &rt->user_cfg);
+    slot->eng.cancel_cb = daemon_slot_cancel_check;
+    slot->eng.cancel_ud = slot;
+    slot->eng.warm_pool = rt->warm_pool;
+    slot->eng.shared_pool = rt->shared_pool;
+    rt->sessions[rt->session_count++] = slot;
+    return slot;
+}
+
+static void daemon_exec_list_sessions(DaemonRuntime *rt, const BwJson *id, DaemonClientConn *conn) {
+    char names[BW_DAEMON_MAX_SESSIONS][256];
+    int ncount = 0;
+    DaemonSessionSlot *to_probe[BW_DAEMON_MAX_SESSIONS];
+    int probe_alive[BW_DAEMON_MAX_SESSIONS];
+    int pcount = 0;
+
+    // Single lock pass: record busy open sessions and pin idle open slots (busy=1) so
+    // concurrent reclamation cannot shift indices or free them while probing outside rt->mu!
+    bw_mu_lock(&rt->mu);
+    for (int i = 0; i < rt->session_count; i++) {
+        DaemonSessionSlot *s = rt->sessions[i];
+        if (!s->is_open) continue;
+        if (s->busy) {
+            if (ncount < BW_DAEMON_MAX_SESSIONS) {
+                snprintf(names[ncount++], sizeof(names[0]), "%s", s->name);
+            }
+        } else if (pcount < BW_DAEMON_MAX_SESSIONS) {
+            s->busy = 1;
+            to_probe[pcount++] = s;
+        }
+    }
+    bw_mu_unlock(&rt->mu);
+
+    for (int k = 0; k < pcount; k++) {
+        DaemonSessionSlot *s = to_probe[k];
+        int alive = 0;
+        if (s->eng.count > 0 && s->eng.sessions[0]) {
+            while (bw_cdp_poll(&s->eng.sessions[0]->cdp, 0) > 0) {}
+            if (s->eng.sessions[0]->cdp.disconnected) {
+                bw_engine_close_all(&s->eng);
+            } else {
+                alive = 1;
+            }
+        }
+        probe_alive[k] = alive;
+    }
+
+    if (pcount > 0) {
+        bw_mu_lock(&rt->mu);
+        for (int k = 0; k < pcount; k++) {
+            DaemonSessionSlot *s = to_probe[k];
+            s->is_open = probe_alive[k];
+            s->busy = 0;
+            if (probe_alive[k] && ncount < BW_DAEMON_MAX_SESSIONS) {
+                snprintf(names[ncount++], sizeof(names[0]), "%s", s->name);
+            }
+        }
+        daemon_reclaim_idle_slots_locked(rt);
+        bw_cv_broadcast(&rt->cv);
+        bw_mu_unlock(&rt->mu);
+    }
+
+    BwBuf resp;
+    bw_buf_init(&resp, 512);
+    bw_buf_puts(&resp, "{\"id\":");
+    bw_json_serialize(id, &resp);
+    bw_buf_puts(&resp, ",\"result\":[");
+    for (int i = 0; i < ncount; i++) {
+        if (i > 0) bw_buf_putc(&resp, ',');
+        bw_buf_put_json_cstr(&resp, names[i]);
+    }
+    bw_buf_puts(&resp, "]}\n");
+    daemon_conn_send(rt, conn, resp.data, resp.len);
+    bw_buf_free(&resp);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI daemon_worker_main(LPVOID arg)
+#else
+static void *daemon_worker_main(void *arg)
+#endif
+{
+    DaemonRuntime *rt = (DaemonRuntime *)arg;
+    for (;;) {
+        bw_mu_lock(&rt->mu);
+        DaemonWork *w = NULL;
+        DaemonSessionSlot *slot = NULL;
+        for (;;) {
+            if (rt->shutdown || g_stop_requested) {
+                bw_mu_unlock(&rt->mu);
+                goto done;
+            }
+            DaemonWork *prev = NULL, *cur = rt->q_head;
+            while (cur) {
+                if (cur->is_list_sessions) {
+                    if (prev) prev->next = cur->next;
+                    else rt->q_head = cur->next;
+                    if (rt->q_tail == cur) rt->q_tail = prev;
+                    cur->next = NULL;
+                    w = cur;
+                    slot = NULL;
+                    break;
+                }
+                DaemonSessionSlot *s = daemon_get_or_create_slot_locked(rt, cur->sess_name);
+                if (!s) {
+                    // Slot table full: dequeue and return error immediately rather than starving
+                    if (prev) prev->next = cur->next;
+                    else rt->q_head = cur->next;
+                    if (rt->q_tail == cur) rt->q_tail = prev;
+                    cur->next = NULL;
+                    w = cur;
+                    slot = NULL;
+                    break;
+                }
+                if (!s->busy) {
+                    if (prev) prev->next = cur->next;
+                    else rt->q_head = cur->next;
+                    if (rt->q_tail == cur) rt->q_tail = prev;
+                    cur->next = NULL;
+                    w = cur;
+                    slot = s;
+                    slot->busy = 1;
+                    slot->active_conn = w->conn;
+                    slot->active_deadline = w->deadline_ms;
+                    break;
+                }
+                prev = cur;
+                cur = cur->next;
+            }
+            if (w) break;
+            bw_cv_wait(&rt->cv, &rt->mu);
+        }
+        bw_mu_unlock(&rt->mu);
+
+        const BwJson *id = bw_json_get(w->req, "id");
+        if (w->is_list_sessions) {
+            daemon_exec_list_sessions(rt, id, w->conn);
+        } else if (!slot) {
+            BwBuf resp;
+            bw_buf_init(&resp, 256);
+            bw_buf_puts(&resp, "{\"id\":");
+            bw_json_serialize(id, &resp);
+            bw_buf_puts(&resp, ",\"error\":{\"message\":\"Too many active sessions\"}}\n");
+            daemon_conn_send(rt, w->conn, resp.data, resp.len);
+            bw_buf_free(&resp);
+        } else {
+            const BwJson *params = bw_json_get(w->req, "params");
+            BwJson *empty_p = NULL;
+            if (!params) { empty_p = bw_json_parse("{}", 2); params = empty_p; }
+            BwBuf res_json;
+            bw_buf_init(&res_json, 4096);
+            int has_res = 0;
+            char err[1024] = {0};
+            int ok = bw_engine_dispatch(&slot->eng, w->method, params, &res_json, &has_res, err, sizeof(err));
+            if (empty_p) bw_json_free(empty_p);
+
+            // Immediately close disconnected sessions so shared-host refcounts, persistent profile claims,
+            // and session slots never leak after a browser crash!
+            if (slot->eng.count > 0 && slot->eng.sessions[0] && slot->eng.sessions[0]->cdp.disconnected) {
+                bw_engine_close_all(&slot->eng);
+            }
+            int now_open = (slot->eng.count > 0 && slot->eng.sessions[0] && !slot->eng.sessions[0]->cdp.disconnected);
+
+            BwBuf resp;
+            bw_buf_init(&resp, res_json.len + 256);
+            bw_buf_puts(&resp, "{\"id\":");
+            bw_json_serialize(id, &resp);
+            if (ok) {
+                bw_buf_puts(&resp, ",\"result\":");
+                if (has_res && res_json.len > 0) bw_buf_append(&resp, res_json.data, res_json.len);
+                else bw_buf_puts(&resp, "null");
+                bw_buf_puts(&resp, "}\n");
+            } else {
+                bw_buf_puts(&resp, ",\"error\":{\"message\":");
+                bw_buf_put_json_cstr(&resp, err[0] ? err : "Daemon error");
+                bw_buf_puts(&resp, "}}\n");
+            }
+            bw_buf_free(&res_json);
+
+            daemon_conn_send(rt, w->conn, resp.data, resp.len);
+            bw_buf_free(&resp);
+
+            bw_mu_lock(&rt->mu);
+            slot->is_open = now_open;
+            slot->busy = 0;
+            slot->active_conn = NULL;
+            slot->active_deadline = 0.0;
+            if (!now_open && slot->eng.count == 0) daemon_reclaim_idle_slots_locked(rt);
+            bw_mu_unlock(&rt->mu);
+        }
+
+        daemon_conn_unref(rt, w->conn);
+        bw_json_free(w->req);
+        free(w);
+
+        bw_mu_lock(&rt->mu);
+        rt->in_flight--;
+        rt->last_activity = bw_now_ms();
+        bw_cv_broadcast(&rt->cv);
+        bw_mu_unlock(&rt->mu);
+    }
+done:
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
 }
 
 static int acquire_daemon_claim(const char *dir, const char *pid_file, int my_pid) {
@@ -2551,22 +2867,76 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     chmod(sock_path, 0600);
 #endif
 
-    BwEngine eng;
-    bw_engine_init(&eng, profile_dir);
+    DaemonRuntime *rt = (DaemonRuntime *)calloc(1, sizeof(DaemonRuntime));
+    if (!rt) {
+#ifdef _WIN32
+        closesocket(srv);
+        DeleteFileA(meta_file);
+        DeleteFileA(pid_file);
+#else
+        close(srv);
+        unlink(sock_path);
+        unlink(pid_file);
+#endif
+        return 1;
+    }
+    snprintf(rt->profile_dir, sizeof(rt->profile_dir), "%s", profile_dir);
+    bw_mu_init(&rt->mu);
+    bw_cv_init(&rt->cv);
+    rt->last_activity = bw_now_ms();
+    rt->shared_pool = bw_shared_pool_create(profile_dir);
+
+    BwUserConfig daemon_ucfg;
+    bw_load_user_config(&daemon_ucfg);
+    rt->user_cfg = daemon_ucfg;
     const char *env_warm = getenv("BLOODWRIGHT_WARM");
     const char *env_prof = getenv("BLOODWRIGHT_PROFILE");
-    int has_any_prof = (env_prof && env_prof[0]) || (eng.user_cfg.profile[0] != '\0');
-    int cfg_headed = (eng.user_cfg.has_headed && eng.user_cfg.headed);
+    int has_any_prof = (env_prof && env_prof[0]) || (daemon_ucfg.profile[0] != '\0');
+    int cfg_headed = (daemon_ucfg.has_headed && daemon_ucfg.headed);
     if ((warm != 0 || (env_warm && strcmp(env_warm, "1") == 0)) && !has_any_prof && !cfg_headed) {
-        eng.warm_pool = bw_warm_pool_create(profile_dir, "auto");
+        rt->warm_pool = bw_warm_pool_create(profile_dir, "auto");
     }
 
-    DaemonClient clients[BW_MAX_DAEMON_CLIENTS];
-    memset(clients, 0, sizeof(clients));
-    for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) clients[i].sock = BW_BAD_SOCK;
+#ifdef _WIN32
+    HANDLE dworkers[BW_DAEMON_WORKERS] = {0};
+    int dworkers_started = 0;
+    for (int i = 0; i < BW_DAEMON_WORKERS; i++) {
+        dworkers[i] = CreateThread(NULL, 0, daemon_worker_main, rt, 0, NULL);
+        if (dworkers[i]) dworkers_started++;
+    }
+#else
+    pthread_t dworkers[BW_DAEMON_WORKERS];
+    int dworkers_started = 0;
+    for (int i = 0; i < BW_DAEMON_WORKERS; i++) {
+        if (pthread_create(&dworkers[i], NULL, daemon_worker_main, rt) == 0) dworkers_started++;
+    }
+#endif
+    if (dworkers_started == 0) {
+        if (rt->warm_pool) bw_warm_pool_destroy(rt->warm_pool);
+        if (rt->shared_pool) bw_shared_pool_destroy(rt->shared_pool);
+        bw_mu_destroy(&rt->mu);
+        bw_cv_destroy(&rt->cv);
+        free(rt);
+#ifdef _WIN32
+        closesocket(srv);
+        DeleteFileA(meta_file);
+        DeleteFileA(pid_file);
+#else
+        close(srv);
+        unlink(sock_path);
+        unlink(pid_file);
+#endif
+        fprintf(stderr, "Failed to start daemon worker threads\n");
+        return 1;
+    }
 
-    double last_activity = bw_now_ms();
+    DaemonClientConn *clients[BW_MAX_DAEMON_CLIENTS];
+    memset(clients, 0, sizeof(clients));
+
     int stopping = 0;
+    DaemonClientConn *stop_conn = NULL;
+    BwBuf stop_resp;
+    bw_buf_init(&stop_resp, 128);
 
     while (!stopping && !g_stop_requested) {
 #ifdef _WIN32
@@ -2574,7 +2944,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         FD_ZERO(&rfds);
         FD_SET(srv, &rfds);
         for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) {
-            if (clients[i].active) FD_SET(clients[i].sock, &rfds);
+            if (clients[i]) FD_SET(clients[i]->sock, &rfds);
         }
         struct timeval tv;
         tv.tv_sec = 0;
@@ -2582,7 +2952,13 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         int sel = select(0, &rfds, NULL, NULL, &tv);
         if (sel < 0) break;
         if (sel == 0) {
-            if (idle_timeout_ms > 0 && (bw_now_ms() - last_activity) >= (double)idle_timeout_ms) break;
+            if (idle_timeout_ms > 0) {
+                bw_mu_lock(&rt->mu);
+                int idle_now = (rt->in_flight == 0 && !rt->q_head &&
+                                (bw_now_ms() - rt->last_activity) >= (double)idle_timeout_ms);
+                bw_mu_unlock(&rt->mu);
+                if (idle_now) break;
+            }
             continue;
         }
         int srv_ready = FD_ISSET(srv, &rfds);
@@ -2592,8 +2968,8 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         nfds_t nf = 0;
         pfds[nf].fd = srv; pfds[nf].events = POLLIN; pfds[nf].revents = 0; map_slot[nf] = -1; nf++;
         for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) {
-            if (clients[i].active) {
-                pfds[nf].fd = clients[i].sock;
+            if (clients[i]) {
+                pfds[nf].fd = clients[i]->sock;
                 pfds[nf].events = POLLIN;
                 pfds[nf].revents = 0;
                 map_slot[nf] = i;
@@ -2606,7 +2982,13 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
             break;
         }
         if (sel == 0) {
-            if (idle_timeout_ms > 0 && (bw_now_ms() - last_activity) >= (double)idle_timeout_ms) break;
+            if (idle_timeout_ms > 0) {
+                bw_mu_lock(&rt->mu);
+                int idle_now = (rt->in_flight == 0 && !rt->q_head &&
+                                (bw_now_ms() - rt->last_activity) >= (double)idle_timeout_ms);
+                bw_mu_unlock(&rt->mu);
+                if (idle_now) break;
+            }
             continue;
         }
         int srv_ready = (pfds[0].revents & POLLIN) != 0;
@@ -2617,7 +2999,9 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
             bw_sock_t cli = accept(srv, NULL, NULL);
             if (cli != BW_BAD_SOCK) {
                 daemon_sock_cloexec(cli);
-                last_activity = bw_now_ms();
+                bw_mu_lock(&rt->mu);
+                rt->last_activity = bw_now_ms();
+                bw_mu_unlock(&rt->mu);
 #ifdef _WIN32
                 int one = 1;
                 setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
@@ -2629,12 +3013,15 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
 #endif
                 int slot = -1;
                 for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) {
-                    if (!clients[i].active) { slot = i; break; }
+                    if (!clients[i]) { slot = i; break; }
                 }
-                if (slot >= 0) {
-                    clients[slot].sock = cli;
-                    clients[slot].active = 1;
-                    bw_buf_init(&clients[slot].rbuf, 4096);
+                DaemonClientConn *conn = (slot >= 0) ? (DaemonClientConn *)calloc(1, sizeof(DaemonClientConn)) : NULL;
+                if (conn) {
+                    conn->sock = cli;
+                    conn->refcount = 1;
+                    bw_mu_init(&conn->write_mu);
+                    bw_buf_init(&conn->rbuf, 4096);
+                    clients[slot] = conn;
                 } else {
 #ifdef _WIN32
                     closesocket(cli);
@@ -2645,11 +3032,12 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
             }
         }
 
-        // Service readable clients
+        // Service readable clients (NEVER blocks on bw_engine_dispatch!)
         for (int i = 0; i < BW_MAX_DAEMON_CLIENTS && !stopping && !g_stop_requested; i++) {
-            if (!clients[i].active) continue;
+            DaemonClientConn *conn = clients[i];
+            if (!conn) continue;
 #ifdef _WIN32
-            if (!FD_ISSET(clients[i].sock, &rfds)) continue;
+            if (!FD_ISSET(conn->sock, &rfds)) continue;
 #else
             int c_ready = 0;
             for (nfds_t k = 1; k < nf; k++) {
@@ -2659,34 +3047,30 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
 #endif
             char tmp[8192];
 #ifdef _WIN32
-            int r = recv(clients[i].sock, tmp, sizeof(tmp), 0);
+            int r = recv(conn->sock, tmp, sizeof(tmp), 0);
 #else
-            ssize_t r = recv(clients[i].sock, tmp, sizeof(tmp), 0);
+            ssize_t r = recv(conn->sock, tmp, sizeof(tmp), 0);
 #endif
-            if (r <= 0 || clients[i].rbuf.len + (size_t)r > BW_MAX_LINE_BYTES) {
-                bw_buf_free(&clients[i].rbuf);
-#ifdef _WIN32
-                closesocket(clients[i].sock);
-#else
-                close(clients[i].sock);
-#endif
-                clients[i].sock = BW_BAD_SOCK;
-                clients[i].active = 0;
+            if (r <= 0 || conn->rbuf.len + (size_t)r > BW_MAX_LINE_BYTES) {
+                bw_buf_free(&conn->rbuf);
+                clients[i] = NULL;
+                bw_mu_lock(&rt->mu);
+                conn->disconnected = 1;
+                bw_mu_unlock(&rt->mu);
+                daemon_conn_unref(rt, conn);
                 continue;
             }
-            bw_buf_append(&clients[i].rbuf, tmp, (size_t)r);
+            bw_buf_append(&conn->rbuf, tmp, (size_t)r);
 
             char *nl;
-            while ((nl = (char *)memchr(clients[i].rbuf.data, '\n', clients[i].rbuf.len)) != NULL) {
-                size_t llen = (size_t)(nl - clients[i].rbuf.data);
-                BwJson *req = bw_json_parse(clients[i].rbuf.data, llen);
-                size_t rem = clients[i].rbuf.len - (llen + 1);
-                if (rem > 0) memmove(clients[i].rbuf.data, nl + 1, rem);
-                clients[i].rbuf.len = rem;
-                clients[i].rbuf.data[rem] = '\0';
+            while ((nl = (char *)memchr(conn->rbuf.data, '\n', conn->rbuf.len)) != NULL) {
+                size_t llen = (size_t)(nl - conn->rbuf.data);
+                BwJson *req = bw_json_parse(conn->rbuf.data, llen);
+                size_t rem = conn->rbuf.len - (llen + 1);
+                if (rem > 0) memmove(conn->rbuf.data, nl + 1, rem);
+                conn->rbuf.len = rem;
+                conn->rbuf.data[rem] = '\0';
 
-                BwBuf resp;
-                bw_buf_init(&resp, 1024);
                 const BwJson *id = req ? bw_json_get(req, "id") : NULL;
                 const char *method = req ? bw_json_str(bw_json_get(req, "method"), NULL) : NULL;
                 const BwJson *params = req ? bw_json_get(req, "params") : NULL;
@@ -2694,103 +3078,196 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
 
                 if (!req || req->type != BW_J_OBJ || !id_ok || !method ||
                     (params && params->type != BW_J_OBJ)) {
+                    BwBuf resp;
+                    bw_buf_init(&resp, 256);
                     bw_buf_puts(&resp, "{\"id\":");
                     if (id_ok) bw_json_serialize(id, &resp); else bw_buf_puts(&resp, "null");
                     bw_buf_puts(&resp, ",\"error\":{\"message\":\"Invalid daemon request\"}}\n");
+                    int wok = daemon_conn_send(rt, conn, resp.data, resp.len);
+                    bw_buf_free(&resp);
+                    if (req) bw_json_free(req);
+                    if (!wok) {
+                        bw_buf_free(&conn->rbuf);
+                        clients[i] = NULL;
+                        daemon_conn_unref(rt, conn);
+                        break;
+                    }
+                    continue;
                 }
 #ifdef _WIN32
-                else if (strcmp(bw_json_str(bw_json_get(req, "token"), ""), token) != 0) {
+                if (strcmp(bw_json_str(bw_json_get(req, "token"), ""), token) != 0) {
+                    BwBuf resp;
+                    bw_buf_init(&resp, 256);
                     bw_buf_puts(&resp, "{\"id\":");
                     bw_json_serialize(id, &resp);
                     bw_buf_puts(&resp, ",\"error\":{\"message\":\"Unauthorized daemon request\"}}\n");
+                    int wok = daemon_conn_send(rt, conn, resp.data, resp.len);
+                    bw_buf_free(&resp);
+                    bw_json_free(req);
+                    if (!wok) {
+                        bw_buf_free(&conn->rbuf);
+                        clients[i] = NULL;
+                        daemon_conn_unref(rt, conn);
+                        break;
+                    }
+                    continue;
                 }
 #endif
-                else if (strcmp(method, "daemonStatus") == 0) {
+                if (strcmp(method, "daemonStatus") == 0) {
+                    BwBuf resp;
+                    bw_buf_init(&resp, 256);
                     bw_buf_puts(&resp, "{\"id\":");
                     bw_json_serialize(id, &resp);
                     bw_buf_puts(&resp, ",\"result\":{\"running\":true,\"pid\":");
                     bw_buf_put_i64(&resp, my_pid);
                     bw_buf_puts(&resp, "}}\n");
-                } else if (strcmp(method, "daemonStop") == 0) {
-                    bw_engine_close_all(&eng);
-                    if (eng.warm_pool) {
-                        bw_warm_pool_destroy(eng.warm_pool);
-                        eng.warm_pool = NULL;
+                    int wok = daemon_conn_send(rt, conn, resp.data, resp.len);
+                    bw_buf_free(&resp);
+                    bw_json_free(req);
+                    bw_mu_lock(&rt->mu);
+                    rt->last_activity = bw_now_ms();
+                    bw_mu_unlock(&rt->mu);
+                    if (!wok) {
+                        bw_buf_free(&conn->rbuf);
+                        clients[i] = NULL;
+                        daemon_conn_unref(rt, conn);
+                        break;
                     }
-                    bw_buf_puts(&resp, "{\"id\":");
-                    bw_json_serialize(id, &resp);
-                    bw_buf_puts(&resp, ",\"result\":{\"running\":false}}\n");
-                    stopping = 1;
-                } else {
-                    // Honor top-level request timeout + client disconnect cancellation!
-                    int64_t req_to = bw_json_i64(bw_json_get(req, "timeout"), 0);
-                    DaemonCancelCtx cctx;
-                    cctx.sock = clients[i].sock;
-                    cctx.deadline_ms = (req_to > 0) ? (bw_now_ms() + (double)req_to) : 0.0;
-                    eng.cancel_cb = daemon_cancel_check;
-                    eng.cancel_ud = &cctx;
-
-                    BwJson *empty_p = NULL;
-                    if (!params) { empty_p = bw_json_parse("{}", 2); params = empty_p; }
-                    BwBuf res_json;
-                    bw_buf_init(&res_json, 4096);
-                    int has_res = 0;
-                    char err[1024] = {0};
-                    int ok = bw_engine_dispatch(&eng, method, params, &res_json, &has_res, err, sizeof(err));
-                    eng.cancel_cb = NULL;
-                    eng.cancel_ud = NULL;
-                    if (empty_p) bw_json_free(empty_p);
-
-                    bw_buf_puts(&resp, "{\"id\":");
-                    bw_json_serialize(id, &resp);
-                    if (ok) {
-                        bw_buf_puts(&resp, ",\"result\":");
-                        if (has_res && res_json.len > 0) bw_buf_append(&resp, res_json.data, res_json.len);
-                        else bw_buf_puts(&resp, "null");
-                        bw_buf_puts(&resp, "}\n");
-                    } else {
-                        bw_buf_puts(&resp, ",\"error\":{\"message\":");
-                        bw_buf_put_json_cstr(&resp, err[0] ? err : "Daemon error");
-                        bw_buf_puts(&resp, "}}\n");
-                    }
-                    bw_buf_free(&res_json);
+                    continue;
                 }
-
-                int wok = send_all_sock(clients[i].sock, resp.data, resp.len);
-                bw_buf_free(&resp);
-                if (req) bw_json_free(req);
-                last_activity = bw_now_ms();
-                if (!wok) {
-                    bw_buf_free(&clients[i].rbuf);
-#ifdef _WIN32
-                    closesocket(clients[i].sock);
-#else
-                    close(clients[i].sock);
-#endif
-                    clients[i].sock = BW_BAD_SOCK;
-                    clients[i].active = 0;
+                if (strcmp(method, "daemonStop") == 0) {
+                    bw_buf_puts(&stop_resp, "{\"id\":");
+                    bw_json_serialize(id, &stop_resp);
+                    bw_buf_puts(&stop_resp, ",\"result\":{\"running\":false}}\n");
+                    bw_mu_lock(&rt->mu);
+                    conn->refcount++;
+                    bw_mu_unlock(&rt->mu);
+                    stop_conn = conn;
+                    bw_json_free(req);
+                    stopping = 1;
                     break;
                 }
-                if (stopping) break;
+
+                // Dispatch session work concurrently to the daemon worker pool!
+                DaemonWork *w = (DaemonWork *)calloc(1, sizeof(DaemonWork));
+                if (!w) {
+                    BwBuf resp;
+                    bw_buf_init(&resp, 256);
+                    bw_buf_puts(&resp, "{\"id\":");
+                    bw_json_serialize(id, &resp);
+                    bw_buf_puts(&resp, ",\"error\":{\"message\":\"Out of memory\"}}\n");
+                    int wok = daemon_conn_send(rt, conn, resp.data, resp.len);
+                    bw_buf_free(&resp);
+                    bw_json_free(req);
+                    if (!wok) {
+                        bw_buf_free(&conn->rbuf);
+                        clients[i] = NULL;
+                        daemon_conn_unref(rt, conn);
+                        break;
+                    }
+                    continue;
+                }
+                w->conn = conn;
+                w->req = req;
+                snprintf(w->method, sizeof(w->method), "%s", method);
+                w->is_list_sessions = (strcmp(method, "listSessions") == 0);
+                const char *sname = params ? bw_json_str(bw_json_get(params, "session"), NULL) : NULL;
+                snprintf(w->sess_name, sizeof(w->sess_name), "%s", (sname && sname[0]) ? sname : "default");
+                int64_t req_to = bw_json_i64(bw_json_get(req, "timeout"), 0);
+                w->deadline_ms = (req_to > 0) ? (bw_now_ms() + (double)req_to) : 0.0;
+
+                bw_mu_lock(&rt->mu);
+                if (rt->in_flight >= BW_DAEMON_MAX_IN_FLIGHT) {
+                    bw_mu_unlock(&rt->mu);
+                    BwBuf resp;
+                    bw_buf_init(&resp, 256);
+                    bw_buf_puts(&resp, "{\"id\":");
+                    bw_json_serialize(id, &resp);
+                    bw_buf_puts(&resp, ",\"error\":{\"message\":\"Too many concurrent daemon requests\"}}\n");
+                    int wok = daemon_conn_send(rt, conn, resp.data, resp.len);
+                    bw_buf_free(&resp);
+                    bw_json_free(req);
+                    free(w);
+                    if (!wok) {
+                        bw_buf_free(&conn->rbuf);
+                        clients[i] = NULL;
+                        daemon_conn_unref(rt, conn);
+                        break;
+                    }
+                    continue;
+                }
+                conn->refcount++;
+                if (rt->q_tail) { rt->q_tail->next = w; rt->q_tail = w; }
+                else { rt->q_head = rt->q_tail = w; }
+                rt->in_flight++;
+                rt->last_activity = bw_now_ms();
+                bw_cv_broadcast(&rt->cv);
+                bw_mu_unlock(&rt->mu);
             }
         }
     }
 
-    for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) {
-        if (clients[i].active) {
-            bw_buf_free(&clients[i].rbuf);
+    // Signal shutdown to all workers & abort any in-flight shared Chrome launches immediately
+    if (rt->shared_pool) bw_shared_pool_begin_shutdown(rt->shared_pool);
+    bw_mu_lock(&rt->mu);
+    rt->shutdown = 1;
+    bw_cv_broadcast(&rt->cv);
+    bw_mu_unlock(&rt->mu);
+
 #ifdef _WIN32
-            closesocket(clients[i].sock);
+    for (int i = 0; i < BW_DAEMON_WORKERS; i++) {
+        if (dworkers[i]) { WaitForSingleObject(dworkers[i], INFINITE); CloseHandle(dworkers[i]); }
+    }
 #else
-            close(clients[i].sock);
+    for (int i = 0; i < dworkers_started; i++) {
+        pthread_join(dworkers[i], NULL);
+    }
 #endif
+
+    // Discard any unstarted queued work items cleanly
+    while (rt->q_head) {
+        DaemonWork *w = rt->q_head;
+        rt->q_head = w->next;
+        daemon_conn_unref(rt, w->conn);
+        bw_json_free(w->req);
+        free(w);
+    }
+    rt->q_tail = NULL;
+
+    // Close all active sessions BEFORE destroying warm_pool & shared_pool!
+    for (int i = 0; i < rt->session_count; i++) {
+        bw_engine_close_all(&rt->sessions[i]->eng);
+        free(rt->sessions[i]);
+    }
+    rt->session_count = 0;
+    if (rt->warm_pool) {
+        bw_warm_pool_destroy(rt->warm_pool);
+        rt->warm_pool = NULL;
+    }
+    if (rt->shared_pool) {
+        bw_shared_pool_destroy(rt->shared_pool);
+        rt->shared_pool = NULL;
+    }
+
+    // Reply to daemonStop AFTER all browsers & pools are cleanly shut down!
+    if (stop_conn) {
+        if (stop_resp.len > 0) daemon_conn_send(rt, stop_conn, stop_resp.data, stop_resp.len);
+        daemon_conn_unref(rt, stop_conn);
+        stop_conn = NULL;
+    }
+    bw_buf_free(&stop_resp);
+
+    for (int i = 0; i < BW_MAX_DAEMON_CLIENTS; i++) {
+        if (clients[i]) {
+            bw_buf_free(&clients[i]->rbuf);
+            daemon_conn_unref(rt, clients[i]);
+            clients[i] = NULL;
         }
     }
-    bw_engine_close_all(&eng);
-    if (eng.warm_pool) {
-        bw_warm_pool_destroy(eng.warm_pool);
-        eng.warm_pool = NULL;
-    }
+
+    bw_mu_destroy(&rt->mu);
+    bw_cv_destroy(&rt->cv);
+    free(rt);
 #ifdef _WIN32
     closesocket(srv);
     DeleteFileA(meta_file);

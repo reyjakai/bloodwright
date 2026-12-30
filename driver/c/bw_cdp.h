@@ -123,6 +123,20 @@ int bw_cdp_launch(BwCdp *c,
                   int timeout_ms,
                   char *err_buf, size_t err_cap);
 
+// Launch a shared headless Chromium host process that exposes a loopback WebSocket endpoint
+// for multiple concurrent BwSession clients (each connecting its own WS + BrowserContext).
+// Pool teardown shuts down the process group cleanly once all sessions release it.
+int bw_cdp_launch_shared_host(BwCdp *host,
+                              const char *exe,
+                              int low_memory,
+                              const char *profile_root,
+                              int timeout_ms,
+                              char *out_ws_url, size_t ws_cap,
+                              char *err_buf, size_t err_cap);
+
+// Returns 1 if the owned browser process is still running, 0 otherwise.
+int bw_cdp_host_alive(BwCdp *host);
+
 void bw_cdp_close(BwCdp *c);
 
 // Batch multiple bw_cdp_send_async calls into a single send()/write() syscall.

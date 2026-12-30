@@ -1870,6 +1870,7 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
                                 int headless, int low_memory,
                                 const char *profile_root, const char *persistent_profile,
                                 const char *initial_url,
+                                int host_only_ws, char *out_ws_url, size_t ws_cap,
                                 int timeout_ms, char *err_buf, size_t err_cap) {
     c->is_blood = is_blood;
     char rnd[17];
@@ -1960,7 +1961,13 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
             args[argc++] = "--disable-component-extensions-with-background-pages";
             args[argc++] = "--disable-field-trial-config";
             args[argc++] = "--disable-back-forward-cache";
-            args[argc++] = "--enable-features=NetworkServiceInProcess2";
+            args[argc++] = is_hs
+                ? "--enable-features=SkipListAccountsWithoutGaiaCookies,NetworkServiceInProcess2"
+                : "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies,NetworkServiceInProcess2";
+        } else {
+            args[argc++] = is_hs
+                ? "--enable-features=SkipListAccountsWithoutGaiaCookies"
+                : "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies";
         }
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) args[argc++] = "--no-sandbox";
         args[argc++] = "--no-startup-window";
@@ -2231,6 +2238,12 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         bw_cdp_close(c);
         return 0;
     }
+    if (host_only_ws) {
+        if (out_ws_url && ws_cap > 0) snprintf(out_ws_url, ws_cap, "%s", ws_url);
+        c->connected = 0;
+        c->disconnected = 0;
+        return 1;
+    }
     int rem = (int)(until - bw_now_ms());
     if (rem < 2000) rem = 2000;
     if (!ws_connect_url(c, ws_url, rem, err_buf, err_cap)) {
@@ -2239,7 +2252,9 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     }
     return 1;
 #else
-    // Linux: use --remote-debugging-pipe (fd 3/4) for Chromium, WS for blood-browser!
+    // Linux: use --remote-debugging-pipe (fd 3/4) for dedicated Chromium sessions; when
+    // host_only_ws=1, bind loopback --remote-debugging-port=0 only so multiple concurrent
+    // sessions can attach over WS without dual-transport conflicts.
     if (persistent_profile && persistent_profile[0]) {
         if (!bw_resolve_persistent_profile(persistent_profile, c->profile_dir, sizeof(c->profile_dir), err_buf, err_cap)) {
             return 0;
@@ -2259,7 +2274,8 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         c->owns_profile = 1;
     }
 
-    int use_pipe = !is_blood;
+    int use_pipe = (!is_blood && !host_only_ws);
+    int need_stderr_ws = (is_blood || host_only_ws);
     int p_to_browser[2] = {-1, -1};
     int p_from_browser[2] = {-1, -1};
     int p_err[2] = {-1, -1};
@@ -2272,8 +2288,15 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
             bw_cdp_close(c);
             return 0;
         }
-    } else {
-        if (pipe2(p_err, O_CLOEXEC) != 0) { snprintf(err_buf, err_cap, "pipe2() failed"); bw_cdp_close(c); return 0; }
+    }
+    if (need_stderr_ws) {
+        if (pipe2(p_err, O_CLOEXEC) != 0) {
+            if (p_to_browser[0] >= 0) { close(p_to_browser[0]); close(p_to_browser[1]); }
+            if (p_from_browser[0] >= 0) { close(p_from_browser[0]); close(p_from_browser[1]); }
+            snprintf(err_buf, err_cap, "pipe2() failed");
+            bw_cdp_close(c);
+            return 0;
+        }
     }
 
     {
@@ -2297,7 +2320,12 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     } else {
         int is_hs = path_is_headless_shell(exe);
         if (headless) argv[argc++] = is_hs ? "--headless" : "--headless=new";
-        argv[argc++] = "--remote-debugging-pipe";
+        if (host_only_ws) {
+            argv[argc++] = "--remote-debugging-address=127.0.0.1";
+            argv[argc++] = "--remote-debugging-port=0";
+        } else {
+            argv[argc++] = "--remote-debugging-pipe";
+        }
         argv[argc++] = ud_arg;
         argv[argc++] = "--no-first-run";
         argv[argc++] = "--no-default-browser-check";
@@ -2338,7 +2366,13 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
             argv[argc++] = "--disable-component-extensions-with-background-pages";
             argv[argc++] = "--disable-field-trial-config";
             argv[argc++] = "--disable-back-forward-cache";
-            argv[argc++] = "--enable-features=NetworkServiceInProcess2";
+            argv[argc++] = is_hs
+                ? "--enable-features=SkipListAccountsWithoutGaiaCookies,NetworkServiceInProcess2"
+                : "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies,NetworkServiceInProcess2";
+        } else {
+            argv[argc++] = is_hs
+                ? "--enable-features=SkipListAccountsWithoutGaiaCookies"
+                : "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies";
         }
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) argv[argc++] = "--no-sandbox";
         argv[argc++] = "--no-startup-window";
@@ -2346,13 +2380,15 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     argv[argc] = NULL;
     char **clean_env = build_sanitized_posix_env();
 
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         free(clean_env);
         if (use_pipe) {
             close(p_to_browser[0]); close(p_to_browser[1]);
             close(p_from_browser[0]); close(p_from_browser[1]);
-        } else {
+        }
+        if (need_stderr_ws) {
             close(p_err[0]); close(p_err[1]);
         }
         snprintf(err_buf, err_cap, "fork() failed");
@@ -2361,14 +2397,23 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     }
     if (pid == 0) {
         setsid();
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        // Only bind PR_SET_PDEATHSIG for dedicated single-owner sessions; shared hosts may outlive
+        // the spawning thread (PR_SET_PDEATHSIG is per-TID on Linux!) and are managed by pool teardown.
+        if (!host_only_ws) {
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            if (getppid() != parent_pid) _exit(0);
+        }
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
             dup2(dn, STDIN_FILENO);
             dup2(dn, STDOUT_FILENO);
-            if (use_pipe) dup2(dn, STDERR_FILENO);
+            if (!need_stderr_ws) dup2(dn, STDERR_FILENO);
             else dup2(p_err[1], STDERR_FILENO);
             if (dn > 4) close(dn);
+        }
+        if (need_stderr_ws) {
+            close(p_err[0]);
+            if (p_err[1] > 2) close(p_err[1]);
         }
         if (use_pipe) {
             // Move p_to_browser[0] -> fd 3, p_from_browser[1] -> fd 4 carefully
@@ -2383,9 +2428,6 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
             // Clear CLOEXEC on 3 and 4
             fcntl(3, F_SETFD, 0);
             fcntl(4, F_SETFD, 0);
-        } else {
-            close(p_err[0]);
-            close(p_err[1]);
         }
         if (clean_env) execve(exe, (char *const *)argv, clean_env);
         else execv(exe, (char *const *)argv);
@@ -2404,18 +2446,21 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         c->transport = BW_CDP_PIPE;
         c->pipe_wfd = p_to_browser[1];
         c->pipe_rfd = p_from_browser[0];
-        bw_buf_init(&c->rx_raw, 65536);
-        c->rx_off = 0;
-        bw_buf_init(&c->rx_msg, 8192);
-        bw_buf_init(&c->tx_msg, 1024);
-        c->connected = 1;
-        c->disconnected = 0;
-        return 1;
+        if (!host_only_ws) {
+            bw_buf_init(&c->rx_raw, 65536);
+            c->rx_off = 0;
+            bw_buf_init(&c->rx_msg, 8192);
+            bw_buf_init(&c->tx_msg, 1024);
+            c->connected = 1;
+            c->disconnected = 0;
+            return 1;
+        }
     }
 
-    // WS fallback (blood-browser on Linux)
+    // Event-driven poll() on stderr pipe for "DevTools listening on ws://..." (zero polling latency!)
     close(p_err[1]);
     fcntl(p_err[0], F_SETFL, O_NONBLOCK);
+    int p_err_open = 1;
     char ws_url[8192] = {0};
     BwBuf errlog;
     bw_buf_init(&errlog, 4096);
@@ -2428,22 +2473,28 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
             snprintf(err_buf, err_cap, "Operation cancelled");
             break;
         }
-        char buf[2048];
-        ssize_t n = read(p_err[0], buf, sizeof(buf));
-        if (n > 0) {
-            bw_buf_append(&errlog, buf, (size_t)n);
-            const char *hit = strstr(errlog.data, "DevTools listening on ");
-            if (hit) {
-                hit += 22;
-                const char *nl = strpbrk(hit, "\r\n");
-                if (nl) {
-                    size_t wl = (size_t)(nl - hit);
-                    if (wl > 0 && wl < sizeof(ws_url)) {
-                        memcpy(ws_url, hit, wl);
-                        ws_url[wl] = '\0';
-                        break;
+        if (p_err_open) {
+            char buf[2048];
+            ssize_t n = read(p_err[0], buf, sizeof(buf));
+            if (n > 0) {
+                bw_buf_append(&errlog, buf, (size_t)n);
+                const char *hit = strstr(errlog.data, "DevTools listening on ");
+                if (hit) {
+                    hit += 22;
+                    const char *nl = strpbrk(hit, "\r\n");
+                    if (nl) {
+                        size_t wl = (size_t)(nl - hit);
+                        if (wl > 0 && wl < sizeof(ws_url)) {
+                            memcpy(ws_url, hit, wl);
+                            ws_url[wl] = '\0';
+                            break;
+                        }
                     }
                 }
+                continue;
+            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                close(p_err[0]);
+                p_err_open = 0;
             }
         }
         FILE *f = fopen(dap_path, "rb");
@@ -2467,18 +2518,42 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
             }
         }
         int status = 0;
-        if (waitpid(pid, &status, WNOHANG) == pid) {
+        pid_t wr;
+        do { wr = waitpid(pid, &status, WNOHANG); } while (wr < 0 && errno == EINTR);
+        if (wr == pid) {
+            c->pid = 0;
             snprintf(err_buf, err_cap, "Browser exited before DevTools became ready");
             break;
         }
-        bw_sleep_ms(5);
+        double rem_ms = until - bw_now_ms();
+        if (rem_ms <= 0.0) break;
+        int wait_slice = (rem_ms > 20.0) ? 20 : (int)rem_ms + 1;
+        if (p_err_open) {
+            struct pollfd pfd;
+            pfd.fd = p_err[0];
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, wait_slice);
+            if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+                close(p_err[0]);
+                p_err_open = 0;
+            }
+        } else {
+            bw_sleep_ms(wait_slice > 10 ? 10 : wait_slice);
+        }
     }
-    close(p_err[0]);
+    if (p_err_open) close(p_err[0]);
     bw_buf_free(&errlog);
     if (!ws_url[0]) {
         if (!err_buf[0]) snprintf(err_buf, err_cap, "Timed out waiting for browser DevTools URL");
         bw_cdp_close(c);
         return 0;
+    }
+    if (host_only_ws) {
+        if (out_ws_url && ws_cap > 0) snprintf(out_ws_url, ws_cap, "%s", ws_url);
+        c->connected = 0;
+        c->disconnected = 0;
+        return 1;
     }
     int rem = (int)(until - bw_now_ms());
     if (rem < 2000) rem = 2000;
@@ -2537,7 +2612,50 @@ int bw_cdp_launch(BwCdp *c,
         return 0;
     }
     return launch_local_browser(c, exe, is_blood, headless, low_memory,
-                                profile_root, persistent_profile, initial_url, timeout_ms, err_buf, err_cap);
+                                profile_root, persistent_profile, initial_url,
+                                0, NULL, 0, timeout_ms, err_buf, err_cap);
+}
+
+int bw_cdp_launch_shared_host(BwCdp *host,
+                              const char *exe,
+                              int low_memory,
+                              const char *profile_root,
+                              int timeout_ms,
+                              char *out_ws_url, size_t ws_cap,
+                              char *err_buf, size_t err_cap) {
+    int (*saved_cancel)(void *) = host->cancel_cb;
+    void *saved_cancel_ud = host->cancel_ud;
+    memset(host, 0, sizeof(*host));
+    host->cancel_cb = saved_cancel;
+    host->cancel_ud = saved_cancel_ud;
+    host->sock = BW_BAD_SOCK;
+    host->pipe_wfd = -1;
+    host->pipe_rfd = -1;
+    host->next_id = 1;
+    if (out_ws_url && ws_cap) out_ws_url[0] = '\0';
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    return launch_local_browser(host, exe, 0, 1, low_memory,
+                                profile_root, NULL, NULL,
+                                1, out_ws_url, ws_cap, timeout_ms, err_buf, err_cap);
+}
+
+int bw_cdp_host_alive(BwCdp *host) {
+    if (!host || !host->owns_process) return 0;
+#ifdef _WIN32
+    if (!host->proc_handle) return 0;
+    return WaitForSingleObject(host->proc_handle, 0) == WAIT_TIMEOUT ? 1 : 0;
+#else
+    if (host->pid <= 0) return 0;
+    int st = 0;
+    pid_t wr;
+    do { wr = waitpid(host->pid, &st, WNOHANG); } while (wr < 0 && errno == EINTR);
+    if (wr == host->pid || (wr < 0 && errno == ECHILD)) {
+        host->pid = 0;
+        return 0;
+    }
+    if (wr < 0) return 0;
+    return (kill(host->pid, 0) == 0) ? 1 : 0;
+#endif
 }
 
 #ifdef _WIN32
@@ -2639,10 +2757,11 @@ void bw_cdp_close(BwCdp *c) {
     bw_buf_reset(&c->tx_batch);
     // CRITICAL: Only send Browser.close if WE spawned the browser!
     // Never terminate an external user browser attached via cdpUrl!
+    int sent_browser_close = 0;
     if (c->owns_process && c->connected && !c->disconnected) {
         char dummy[64];
         int64_t bid = bw_cdp_send_async(c, NULL, "Browser.close", "{}", dummy, sizeof(dummy));
-        if (bid > 0) bw_cdp_forget_id(c, bid);
+        if (bid > 0) { bw_cdp_forget_id(c, bid); sent_browser_close = 1; }
     }
     if (c->transport == BW_CDP_WS && c->sock != BW_BAD_SOCK) {
         sock_close(c->sock);
@@ -2663,8 +2782,12 @@ void bw_cdp_close(BwCdp *c) {
         int need_tree_fallback = !c->job_assigned;
         int root_exited = 0;
         // Keep c->proc_handle open until AFTER kill_process_tree_win so Windows cannot recycle saved_pid!
+        // Ephemeral temp profiles need only a brief graceful window (60ms) when Browser.close was sent;
+        // shared-host (no host WS) skips waiting and terminates the Job Object immediately (<2ms);
+        // persistent user profiles keep the full 500ms flush window.
+        DWORD grace_ms = sent_browser_close ? (c->owns_profile ? 60 : 500) : 0;
         if (c->proc_handle) {
-            if (WaitForSingleObject(c->proc_handle, 500) == WAIT_OBJECT_0) {
+            if (WaitForSingleObject(c->proc_handle, grace_ms) == WAIT_OBJECT_0) {
                 root_exited = 1;
             } else {
                 TerminateProcess(c->proc_handle, 0);
@@ -2707,10 +2830,13 @@ void bw_cdp_close(BwCdp *c) {
 #else
         if (c->pid > 0) {
             kill(-c->pid, SIGTERM);
-            for (int i = 0; i < 20; i++) {
+            double wait_until = bw_now_ms() + (c->owns_profile ? 250.0 : 500.0);
+            int slp = 1;
+            while (bw_now_ms() < wait_until) {
                 int st = 0;
                 if (waitpid(c->pid, &st, WNOHANG) == c->pid) { c->pid = 0; break; }
-                bw_sleep_ms(20);
+                bw_sleep_ms(slp);
+                if (slp < 8) slp *= 2;
             }
             if (c->pid > 0) {
                 kill(-c->pid, SIGKILL);

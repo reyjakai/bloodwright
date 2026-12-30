@@ -601,7 +601,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
       const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
       assert.equal(i1.result.protocolVersion, '2025-11-25');
-      assert.equal(i1.result.serverInfo.version, '0.8.0');
+      assert.equal(i1.result.serverInfo.version, '0.9.0');
       const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
       assert.equal(i2.result.protocolVersion, '2025-06-18');
       const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
@@ -821,7 +821,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir, BLOODWRIGHT_WARM: '1' });
       try {
         const init = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
-        assert.equal(init.result.serverInfo.version, '0.8.0');
+        assert.equal(init.result.serverInfo.version, '0.9.0');
         // Allow standby Chromium to finish pre-warming
         await new Promise(r => setTimeout(r, 600));
 
@@ -1828,6 +1828,197 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
     } finally {
       await mcp.stop();
       await new Promise(r => srv.close(r));
+    }
+  });
+
+  it('exercises v0.9.0 multi-threaded daemon, shared Chrome host pool, cross-slot profile locking, MutationObserver wait & docStyleFlags ARIA parity', async () => {
+    const outDir = await mkdtemp(join(tmpdir(), 'bw-v090-out-'));
+    const ddir = await mkdtemp(join(tmpdir(), 'bw-v090-daemon-'));
+    const profDir = await mkdtemp(join(tmpdir(), 'bw-v090-prof-'));
+    const srv = createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/parallel') {
+        const id = u.searchParams.get('id') || '0';
+        const delayMs = Number(u.searchParams.get('delay') || '0');
+        setTimeout(() => {
+          res.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            'set-cookie': `sess_id=${id}; Path=/`,
+          });
+          res.end(`<!doctype html><html><head><title>Parallel ${id}</title></head><body>
+            <h1 id="hdr">Worker ${id}</h1>
+            <script>
+              const prev = localStorage.getItem('bw_iso') || 'none';
+              localStorage.setItem('bw_iso', ${JSON.stringify(id)});
+              window.__iso = { id: ${JSON.stringify(id)}, prev, cookie: document.cookie };
+            </script>
+          </body></html>`);
+        }, delayMs);
+        return;
+      }
+      if (u.pathname === '/dynamic') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>Dynamic Wait & ARIA</title>
+          <style>
+            .css-hidden { display: none; }
+            .vis-hidden { visibility: hidden; }
+            .cv-box { content-visibility: auto; }
+            .var-hidden { display: var(--h); }
+          </style>
+        </head><body style="--h: none">
+          <div class="dup">A</div><div class="dup">B</div>
+          <div id="css-hid" class="css-hidden"><button>Secret CSS Button</button></div>
+          <div id="vis-hid" class="vis-hidden"><button>Secret Vis Button</button></div>
+          <div id="var-hid" class="var-hidden"><button>Secret Var Button</button></div>
+          <div id="inline-hid" style="display:none"><button>Secret Inline Button</button></div>
+          <div id="attr-hid" hidden><button>Secret Attr Button</button></div>
+          <datalist id="dl-hid"><option value="Secret Datalist Opt">Secret Datalist Opt</option></datalist>
+          <svg width="20" height="20"><style>.svg-css-secret { fill: red; }</style><g display="none"><text>Secret SVG Text</text></g></svg>
+          <div id="cv-wrap" class="cv-box"><button id="cv-btn">CV Visible</button></div>
+          <button id="dis-btn" disabled>Disabled Action</button>
+          <div id="toggle-box" style="display:none">Revealed Box</div>
+          <div id="mount"></div>
+          <script>
+            setTimeout(() => {
+              const el = document.createElement('div');
+              el.id = 'late-node';
+              el.textContent = 'Mounted Fast';
+              document.getElementById('mount').appendChild(el);
+            }, 50);
+            setTimeout(() => {
+              document.getElementById('toggle-box').style.display = 'block';
+            }, 60);
+          </script>
+        </body></html>`);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><title>Home</title><h1>Home</h1>');
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const runEnv = {
+      ...process.env,
+      BLOODWRIGHT_DAEMON_DIR: ddir,
+      ...(process.env.BLOODWRIGHT_TEST_CHROME ? { BLOODWRIGHT_BROWSER_PATH: process.env.BLOODWRIGHT_TEST_CHROME } : {}),
+    };
+    const cliRun = (args, stdinData) => new Promise((res, rej) => {
+      const c = spawn(nativeBin, args, { env: runEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+      const o = [], e = [];
+      c.stdout.on('data', d => o.push(d));
+      c.stderr.on('data', d => e.push(d));
+      c.on('error', rej);
+      c.on('exit', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
+      if (stdinData !== undefined) c.stdin.end(stdinData);
+      else c.stdin.end();
+    });
+
+    try {
+      const stStart = await cliRun(['daemon', 'start']);
+      assert.equal(stStart.code, 0, stStart.err);
+
+      // 1. 5 parallel sessions on ONE daemon with 250ms server delay each:
+      //    Serialized would take >= 1250ms; true multi-threaded concurrency finishes much faster
+      //    AND preserves strict BrowserContext cookie/localStorage isolation across p1..p5!
+      const ids = ['p1', 'p2', 'p3', 'p4', 'p5'];
+      const t0 = performance.now();
+      const openRes = await Promise.all(ids.map(id => {
+        const steps = JSON.stringify([
+          { method: 'open', params: { url: `${base}/parallel?id=${id}&delay=250`, engine: 'chromium' } },
+          { method: 'eval', params: { expression: 'window.__iso' } },
+          { method: 'text', params: { target: '#hdr' } },
+        ]);
+        return cliRun(['--session', id, '--json', 'run', '-'], steps);
+      }));
+      const wallMs = performance.now() - t0;
+      for (let i = 0; i < ids.length; i++) {
+        assert.equal(openRes[i].code, 0, `Session ${ids[i]} failed: ${openRes[i].err || openRes[i].out}`);
+        const parsed = JSON.parse(openRes[i].out);
+        assert.equal(parsed.ok, true);
+        assert.equal(parsed.completed, 3);
+        const iso = parsed.results[1].result.value;
+        assert.equal(iso.id, ids[i]);
+        assert.equal(iso.prev, 'none', `BrowserContext leaked localStorage into ${ids[i]}`);
+        assert.equal(iso.cookie, `sess_id=${ids[i]}`, `BrowserContext leaked cookie into ${ids[i]}`);
+        assert.equal(parsed.results[2].result.text, `Worker ${ids[i]}`);
+      }
+      assert.ok(wallMs < 1150 || process.env.CI, `Expected 5x250ms parallel daemon sessions to execute concurrently, took ${wallMs.toFixed(1)}ms`);
+
+      // listSessions reports all 5 open sessions accurately
+      const listed = await cliRun(['--json', 'sessions']);
+      assert.equal(listed.code, 0, listed.err);
+      const sessArr = JSON.parse(listed.out);
+      for (const id of ids) assert.ok(sessArr.includes(id), `Missing ${id} in ${JSON.stringify(sessArr)}`);
+
+      // Batch cross-session mismatch is cleanly rejected
+      const badBatch = await cliRun(['--session', 'p1', '--json', 'run', '-'], JSON.stringify([
+        { method: 'text', params: { session: 'p2', target: '#hdr' } },
+      ]));
+      assert.notEqual(badBatch.code, 0);
+      assert.match(badBatch.err + badBatch.out, /does not match batch session/);
+
+      // Close all 5 sessions concurrently; listSessions becomes empty
+      const closes = await Promise.all(ids.map(id => cliRun(['--session', id, 'close'])));
+      for (const c of closes) assert.equal(c.code, 0, c.err);
+      const afterClose = JSON.parse((await cliRun(['--json', 'sessions'])).out);
+      assert.deepEqual(afterClose, []);
+
+      // 2. Cross-slot persistent profile collision guard on multi-threaded daemon!
+      const pOpen1 = await cliRun(['--session', 'prof1', 'open', `${base}/`, '--engine', 'chromium', '--profile', profDir]);
+      assert.equal(pOpen1.code, 0, pOpen1.err);
+      const pOpen2 = await cliRun(['--session', 'prof2', 'open', `${base}/`, '--engine', 'chromium', '--profile', profDir]);
+      assert.notEqual(pOpen2.code, 0, 'Second concurrent session sharing persistent profile must be rejected');
+      assert.match(pOpen2.err + pOpen2.out, /Persistent profile is already in use by active session 'prof1'/);
+      assert.equal((await cliRun(['--session', 'prof1', 'close'])).code, 0);
+      const pOpen2After = await cliRun(['--session', 'prof2', 'open', `${base}/`, '--engine', 'chromium', '--profile', profDir]);
+      assert.equal(pOpen2After.code, 0, pOpen2After.err);
+      assert.equal((await cliRun(['--session', 'prof2', 'close'])).code, 0);
+
+      // 3. MutationObserver wait (dynamic insertion + CSS visibility toggle + strict multi-match error) & docStyleFlags ARIA parity
+      const dynSteps = JSON.stringify([
+        { method: 'open', params: { url: `${base}/dynamic`, engine: 'chromium' } },
+        { method: 'wait', params: { target: '#late-node', timeout: 3000 } },
+        { method: 'text', params: { target: '#late-node' } },
+        { method: 'wait', params: { target: '#toggle-box', timeout: 3000 } },
+        { method: 'snapshot', params: {} },
+      ]);
+      const dynRun = await cliRun(['--session', 'dyn', '--json', 'run', '-'], dynSteps);
+      assert.equal(dynRun.code, 0, dynRun.err || dynRun.out);
+      const dynJson = JSON.parse(dynRun.out);
+      assert.equal(dynJson.ok, true);
+      assert.equal(dynJson.results[2].result.text, 'Mounted Fast');
+      const dynSnap = dynJson.results[4].result.text;
+      assert.ok(!dynSnap.includes('Secret CSS Button'), 'CSS display:none must stay hidden');
+      assert.ok(!dynSnap.includes('Secret Vis Button'), 'CSS visibility:hidden must stay hidden');
+      assert.ok(!dynSnap.includes('Secret Var Button'), 'CSS var(--h) display:none must stay hidden');
+      assert.ok(!dynSnap.includes('Secret Inline Button'), 'Inline display:none must stay hidden');
+      assert.ok(!dynSnap.includes('Secret Attr Button'), 'hidden attr must stay hidden');
+      assert.ok(!dynSnap.includes('Secret Datalist Opt'), 'UA-hidden datalist option must stay hidden');
+      assert.ok(!dynSnap.includes('svg-css-secret'), 'SVG lowercase <style> must stay hidden');
+      assert.ok(!dynSnap.includes('Secret SVG Text'), 'SVG display=none must stay hidden');
+      assert.match(dynSnap, /button "CV Visible"/);
+      assert.match(dynSnap, /button "Disabled Action" \[ref=e\d+\] \[disabled\]/);
+
+      // Short timeout wait (<= 200ms) must preserve diagnostic selector error instead of raw CDP timeout
+      const shortWait = await cliRun(['--session', 'dyn', 'wait', '#never-exists-short', '--timeout', '120']);
+      assert.notEqual(shortWait.code, 0);
+      assert.match(shortWait.err + shortWait.out, /No element matched selector "#never-exists-short"/);
+
+      // Strict multi-match selector in MutationObserver wait must fail promptly with strict error
+      const tStrict = performance.now();
+      const strictWait = await cliRun(['--session', 'dyn', 'wait', '.dup', '--timeout', '4000']);
+      const strictMs = performance.now() - tStrict;
+      assert.notEqual(strictWait.code, 0);
+      assert.match(strictWait.err + strictWait.out, /matched multiple elements|Strict mode/i);
+      assert.ok(strictMs < 2000, `Strict mode violation in wait should fail immediately, took ${strictMs.toFixed(0)}ms`);
+
+      assert.equal((await cliRun(['--session', 'dyn', 'close'])).code, 0);
+    } finally {
+      await cliRun(['daemon', 'stop']).catch(() => {});
+      await new Promise(r => srv.close(r));
+      await rm(ddir, { recursive: true, force: true }).catch(() => {});
+      await rm(profDir, { recursive: true, force: true }).catch(() => {});
+      await rm(outDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 });
