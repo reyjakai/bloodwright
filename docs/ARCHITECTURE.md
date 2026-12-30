@@ -1,10 +1,10 @@
 # Architecture and roadmap
 
 <p align="center">
-  <img src="assets/architecture.png" alt="Inside Bloodwright v0.9.0 — Architecture & Speed Engine" width="100%">
+  <img src="assets/architecture.png" alt="Inside Bloodwright v0.10.0 — Architecture & Speed Engine" width="100%">
 </p>
 
-Bloodwright `v0.9.0` targets any browser that exposes Chrome DevTools Protocol (CDP), pairing a standalone **1.34 MB native Blood + C binary** (`driver/`) featuring a **16-worker multi-threaded daemon + `BwSharedBrowserPool`** (sharing 1 headless Chromium host across concurrent sessions with isolated in-memory `BrowserContext`s, `3.27 MB` active driver RSS, zero Node.js runtime) with a **beast-mode parallel E2E runner** (`bloodwright test`) featuring synchronous `module.registerHooks`, persistent isolated-world inspection, smart `:hover` CSS analysis, fail-closed ping-pong page recycling, and a zero-copy raw `node:net` RFC 6455 `TCP_NODELAY` WebSocket client. The JS/TS and Python SDKs also preserve full drop-in Playwright APIs over local or remote CDP browsers.
+Bloodwright `v0.10.0` targets any browser that exposes Chrome DevTools Protocol (CDP), pairing a standalone **1.35 MB native Blood + C binary** (`driver/`) featuring a **16-worker multi-threaded daemon + `BwSharedBrowserPool`** (sharing 1 headless Chromium host across concurrent sessions with isolated in-memory `BrowserContext`s, fast sole-ref Job-Object teardown, SWAR 64-bit JSON/Base64, opt-in `--keep-warm` idle keep-alive with automatic reaping, `3.27 MB` active driver RSS, zero Node.js runtime) with a **threaded beast-mode parallel E2E runner** (`bloodwright test`) featuring opt-in `--threads` (`node:worker_threads`), proactive `browserReady` push, synchronous `module.registerHooks`, persistent isolated-world inspection, smart `:hover` CSS analysis, fail-closed ping-pong page recycling, and a zero-copy raw `node:net` RFC 6455 `TCP_NODELAY` WebSocket client. The JS/TS and Python SDKs also preserve full drop-in Playwright APIs over local or remote CDP browsers.
 
 ## Blood and Blood Browser
 
