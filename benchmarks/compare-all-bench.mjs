@@ -556,7 +556,7 @@ async function runThimorrowStepTask(base, task) {
         { op: 'click', selector: '#ent-edit-420' },
         { op: 'fill', selector: '#ent-note', value: NOTE_60 },
         { op: 'click', selector: '#ent-save' },
-        { op: 'expectText', selector: '#ent-result', value: NOTE_60 },
+        { op: 'expectText', selector: '#ent-result', value: 'Committed: ' + NOTE_60 },
       ];
     } else {
       actions = [
@@ -578,7 +578,7 @@ async function runThimorrowStepTask(base, task) {
         { op: 'click', selector: '#ent-edit-420' },
         { op: 'fill', selector: '#ent-note', value: NOTE_60 },
         { op: 'click', selector: '#ent-save' },
-        { op: 'expectText', selector: '#ent-result', value: NOTE_60 },
+        { op: 'expectText', selector: '#ent-result', value: 'Committed: ' + NOTE_60 },
       ];
     }
     const raw = await mcp.call('browser_step', { observe: 'full', actions });
