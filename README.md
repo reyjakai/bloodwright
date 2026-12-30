@@ -42,6 +42,10 @@ Standard MCP browser servers (`@playwright/mcp`, Node.js wrappers) pay a massive
 - **Zero-Copy `browser_batch` Dispatch & Fused Snapshots** — dispatches batch steps with borrowed stack `BwJsonKV` views (no intermediate JSON serialize/re-parse), optional fused `snapshot: "full" | "diff"` directly on action tools, `--disable-renderer-accessibility` in headless native C, and zero-alloc reusable TX/RX CDP buffers.
 - **Native Network Interception (`browser_route` & `blockAssets`), JS Dialogs (`browser_dialog`), File Uploads (`browser_upload`) & Set-of-Mark Screenshots (`annotate: true`)** — **27 MCP tools** total, full cross-origin OOPIF & iframe support (`browser_frames`, unified `@eN` refs, `--frame`), persistent `--profile` sign-in sessions, `config.json`, Windows PowerShell-proof `eval -` / `eval --file`, and hardened Job Object / process-group cleanup.
 
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="Inside Bloodwright v0.8.0 — Architecture & Speed Engine (Native Blood + C MCP/CLI Engine and Beast-Mode Parallel E2E Runner)" width="100%">
+</p>
+
 ---
 
 ## Install
@@ -215,7 +219,7 @@ See [docs/AGENTS.md](docs/AGENTS.md) and [skills/bloodwright/SKILL.md](skills/bl
 
 ## Playwright Parity
 
-Every optimization is verified against real `playwright-core` on the same Chromium build (**73/73** Linux core tests + **5/5** `optional-playwright`, **70/70** Windows `chrome-headless-shell` tests, **9/9** full site-isolated Microsoft Edge OOPIF tests, **24/24** Official Microsoft Playwright TodoMVC TypeScript specs, **6/6** GitHub Actions CI jobs including strict Playwright parity evals, and unanimous **PASS (0 Critical, 0 Major, 0 Minor)** from two independent systems-safety & parity auditors):
+Every optimization is verified against real `playwright-core` on the same Chromium build (**75/75** Linux core tests + **5/5** `optional-playwright`, **70/70** Windows `chrome-headless-shell` tests, **9/9** full site-isolated Microsoft Edge OOPIF tests, **24/24** Official Microsoft Playwright TodoMVC TypeScript specs, **6/6** GitHub Actions CI jobs including strict Playwright parity evals, and unanimous **PASS (0 Critical, 0 Major, 0 Minor)** from two independent systems-safety & parity auditors):
 
 - **Network Interception, Dialogs & File Uploads**: Native `browser_route` / `page.route()` + `unroute()` (Playwright glob semantics, LIFO ordering, `abort`/`fulfill`/`fallback`, `Uint8Array` binary bodies, `blockAssets`, OOPIF support), `browser_dialog` / `page.on('dialog', ...)` (`alert`/`confirm`/`prompt`/`beforeunload`, `events.once(page, 'dialog')` deferred accept), and `browser_upload` / `locator.setInputFiles()` across Shadow DOM and OOPIFs.
 - **Cross-Origin Frames & OOPIFs**: Unified snapshot & `@eN` refs across site-isolated OOPIFs and in-process cross-origin/`data:`/sandboxed iframes, `frames`/`browser_frames`, `--frame` targeting by index/ID/name/URL/selector, and scrolled document-coordinate hit verification with host-overlay auto-wait.

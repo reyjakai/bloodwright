@@ -1,6 +1,10 @@
 # Architecture and roadmap
 
-Bloodwright targets browsers that expose Chrome DevTools Protocol (CDP), not a single engine. The Phase 2 adapters preserve Playwright APIs by using the stock driver with a locally discovered or remote CDP browser. Raw CDP clients bypass the driver for smaller workloads that don't need the Playwright API. The planned native Blood driver will target CDP backends, including Chrome and Chromium, without relying on a particular browser's implementation.
+<p align="center">
+  <img src="assets/architecture.png" alt="Inside Bloodwright v0.8.0 — Architecture & Speed Engine" width="100%">
+</p>
+
+Bloodwright `v0.8.0` targets any browser that exposes Chrome DevTools Protocol (CDP), pairing a standalone **1.3 MB native Blood + C binary** (`driver/`) for MCP, CLI, and daemon workloads (`3.27 MB` active RSS, zero Node.js runtime) with a **beast-mode parallel E2E runner** (`bloodwright test`) featuring zero-vsync verified clicks, fail-closed ping-pong page recycling, and a raw `node:net` RFC 6455 `TCP_NODELAY` WebSocket client. The JS/TS and Python SDKs also preserve full drop-in Playwright APIs over local or remote CDP browsers.
 
 ## Blood and Blood Browser
 
@@ -11,9 +15,9 @@ Yahia Bakour's [Blood Browser](https://github.com/context-dot-dev/blood-browser)
 ## Playwright integration boundary
 
 ```text
-Current: Playwright API → stock Playwright driver → CDP → selected browser
-Current: raw CDP client ─────────────────────────→ CDP → selected browser
-Planned: Playwright API → native Blood driver ────→ CDP → selected browser
+Native MCP / CLI / Daemon: AI Agent or CLI ──→ native Blood + C binary (1.3 MB) ──→ CDP ──→ selected browser
+Parallel E2E Runner:       @playwright/test ─→ file-affinity workers + raw WS   ──→ CDP ──→ selected browser
+Drop-in SDK Adapters:      Playwright API  ──→ bloodwright-core / Python SDK    ──→ CDP ──→ selected browser
 ```
 
 The [Playwright](https://github.com/microsoft/playwright) research inventory counted **34 top-level client/server RPC channels** and **116 distinct Chromium CDP commands across 20 domains**. Those counts are a snapshot, not protocol limits. The adapters launch locally with a temporary profile and a loopback-only ephemeral CDP port, or attach over WebSocket to an existing browser without taking ownership. The future native server targets the higher-level Playwright RPC object model: it replaces the Node.js driver while continuing to talk CDP to different browser backends.
