@@ -8,6 +8,29 @@
 
 #define BW_CONSOLE_RING_CAP 256
 #define BW_NET_RING_CAP     256
+#define BW_DIALOG_RING_CAP  64
+#define BW_MAX_ROUTES       32
+
+typedef struct {
+    char   type[32];
+    char   message[1024];
+    char   default_prompt[512];
+    char   url[1024];
+    int    accepted;
+    char   prompt_text[512];
+    double ts;
+} BwDialogEntry;
+
+typedef struct {
+    int    id;
+    char   url_pattern[512];
+    char   resource_type[32];
+    int    is_fulfill;      // 0 = abort, 1 = fulfill
+    int    status;
+    char   content_type[128];
+    char  *body;
+    size_t body_len;
+} BwRouteRule;
 
 typedef struct {
     char   level[16];
@@ -36,6 +59,7 @@ typedef struct {
     char    title[512];
     char    name[256];
     int     attached_ready;
+    int     fetch_enabled;
     int64_t rt_context_id;
     int64_t main_context_id;
 } BwOopif;
@@ -87,6 +111,10 @@ typedef struct {
     BwNetEntry     *net_ring;
     size_t          net_head;
     size_t          net_count;
+    BwDialogEntry  *dialog_ring;
+    size_t          dialog_head;
+    size_t          dialog_count;
+    int             fetch_enabled;
 } BwTab;
 
 typedef struct BwEngine BwEngine;
@@ -131,6 +159,19 @@ typedef struct {
     int             nav_seen_commit;
     int             nav_seen_same_doc;
     char            nav_last_loader[128];
+
+    // Native dialog auto-handling policy (default: accept beforeunload, dismiss alert/confirm/prompt)
+    int             dialog_has_policy;
+    int             dialog_accept;
+    char            dialog_prompt[512];
+
+    // Native request interception / route mocking table (0 bytes body unless fulfill rule added)
+    BwRouteRule     routes[BW_MAX_ROUTES];
+    size_t          route_count;
+    int             next_route_id;
+    int             block_assets;
+    // Per-session 11-char random event token replacing "__BW_MEV_01" in motion/runtime scripts
+    char            motion_ev[16];
 } BwSession;
 
 typedef int (*BwCancelCheckFn)(void *ud, const char *session_name);

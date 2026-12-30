@@ -21,8 +21,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <sys/stat.h>
 #else
 #include <pthread.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #define _strdup strdup
@@ -100,8 +102,263 @@ static void tab_unref(BwTab *t) {
         free(t->ref_ranges);
         free(t->console_ring);
         free(t->net_ring);
+        free(t->dialog_ring);
         free(t);
     }
+}
+
+static void tab_push_dialog(BwTab *t, const char *type, const char *msg, const char *def_prompt,
+                            const char *url, int accepted, const char *prompt_text, double ts) {
+    if (!t) return;
+    if (!t->dialog_ring) {
+        t->dialog_ring = (BwDialogEntry *)calloc(BW_DIALOG_RING_CAP, sizeof(BwDialogEntry));
+        if (!t->dialog_ring) return;
+    }
+    size_t idx = t->dialog_head;
+    BwDialogEntry *de = &t->dialog_ring[idx];
+    snprintf(de->type, sizeof(de->type), "%s", type ? type : "");
+    snprintf(de->message, sizeof(de->message), "%s", msg ? msg : "");
+    snprintf(de->default_prompt, sizeof(de->default_prompt), "%s", def_prompt ? def_prompt : "");
+    snprintf(de->url, sizeof(de->url), "%s", url ? url : "");
+    de->accepted = accepted ? 1 : 0;
+    snprintf(de->prompt_text, sizeof(de->prompt_text), "%s", prompt_text ? prompt_text : "");
+    de->ts = ts;
+    t->dialog_head = (t->dialog_head + 1) % BW_DIALOG_RING_CAP;
+    if (t->dialog_count < BW_DIALOG_RING_CAP) t->dialog_count++;
+}
+
+static int bw_glob_match(const char *pat, const char *str) {
+    if (!pat || !str) return 0;
+    if (strcmp(pat, "*") == 0 || strcmp(pat, "**") == 0) return 1;
+    const char *p = pat, *s = str;
+    const char *star_p = NULL, *star_s = NULL;
+    while (*s) {
+        if (*p == '*') {
+            while (*p == '*') p++;
+            star_p = p;
+            star_s = s;
+        } else if (*p == '?' || *p == *s) {
+            p++; s++;
+        } else if (star_p) {
+            p = star_p;
+            s = ++star_s;
+        } else {
+            return 0;
+        }
+    }
+    while (*p == '*') p++;
+    return (*p == '\0');
+}
+
+static int str_ieq_local(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static int bw_str_has_ctrl(const char *s, size_t len) {
+    if (!s) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7f) return 1;
+    }
+    return 0;
+}
+
+static int bw_is_regular_file(const char *path) {
+    if (!path || !path[0]) return 0;
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(path, &st) != 0) return 0;
+    return ((st.st_mode & _S_IFMT) == _S_IFREG);
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return S_ISREG(st.st_mode);
+#endif
+}
+
+static void session_ensure_motion_ev(BwSession *s) {
+    if (!s || s->motion_ev[0]) return;
+    char hex[16] = {0};
+    bw_random_hex(hex, 5);
+    snprintf(s->motion_ev, sizeof(s->motion_ev), "_%.10s", hex);
+}
+
+static char *bw_dup_with_motion_ev(const char *src, const char *ev_tok) {
+    if (!src) return NULL;
+    size_t len = strlen(src);
+    char *copy = (char *)malloc(len + 1);
+    if (!copy) return NULL;
+    memcpy(copy, src, len + 1);
+    if (ev_tok && strlen(ev_tok) == 11) {
+        char *p = copy;
+        while ((p = strstr(p, "__BW_MEV_01")) != NULL) {
+            memcpy(p, ev_tok, 11);
+            p += 11;
+        }
+    }
+    return copy;
+}
+
+static const char *const BW_ASSET_PATTERNS[] = {
+    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.ico", "*.bmp",
+    "*.woff", "*.woff2", "*.ttf", "*.otf", "*.eot",
+    "*.mp4", "*.webm", "*.mp3", "*.wav", "*.ogg",
+    "*google-analytics*", "*googletagmanager*", "*doubleclick.net*",
+    "*connect.facebook.net*", "*hotjar.com*", "*segment.io*", "*mixpanel.com*",
+    NULL
+};
+
+static int url_matches_asset_patterns(const char *url) {
+    if (!url || !url[0]) return 0;
+    for (int k = 0; BW_ASSET_PATTERNS[k]; k++) {
+        if (bw_glob_match(BW_ASSET_PATTERNS[k], url)) return 1;
+    }
+    return 0;
+}
+
+static int session_needs_fetch(const BwSession *s) {
+    if (!s) return 0;
+    for (size_t i = 0; i < s->route_count; i++) {
+        if (s->routes[i].is_fulfill || s->routes[i].resource_type[0]) return 1;
+    }
+    return 0;
+}
+
+static int tab_find_oopif_by_tid(const BwTab *t, const char *tid);
+
+static int session_apply_routes_to_sid(BwSession *s, BwTab *t, const char *cdp_sid,
+                                       int *io_fetch_enabled, int is_oopif, const char *oopif_tid,
+                                       int timeout_ms, char *err, size_t err_cap) {
+    if (!s || !t || !cdp_sid || !cdp_sid[0] || t->closed || s->cdp.is_blood || s->cdp.disconnected) return 1;
+    char sid_copy[128];
+    snprintf(sid_copy, sizeof(sid_copy), "%s", cdp_sid);
+    int want_fetch = session_needs_fetch(s);
+
+    // When Fetch.enable is active, clear Network.setBlockedURLs so Blink never blocks a URL
+    // ahead of Fetch.requestPaused (preserving strict LIFO route precedence, e.g. a fulfill mock
+    // overriding an older abort rule or blockAssets!). When Fetch is inactive, use Network.setBlockedURLs
+    // directly for 0.00ms zero-IPC blocking.
+    BwBuf bp;
+    bw_buf_init(&bp, 512);
+    int ok = bw_buf_puts(&bp, "{\"urls\":[");
+    if (!want_fetch) {
+        int first = 1;
+        for (size_t i = 0; i < s->route_count && ok; i++) {
+            if (!s->routes[i].is_fulfill && !s->routes[i].resource_type[0]) {
+                if (!first) ok &= bw_buf_putc(&bp, ',');
+                first = 0;
+                ok &= bw_buf_put_json_cstr(&bp, s->routes[i].url_pattern);
+            }
+        }
+        if (s->block_assets) {
+            for (int k = 0; BW_ASSET_PATTERNS[k] && ok; k++) {
+                if (!first) ok &= bw_buf_putc(&bp, ',');
+                first = 0;
+                ok &= bw_buf_put_json_cstr(&bp, BW_ASSET_PATTERNS[k]);
+            }
+        }
+    }
+    ok &= bw_buf_puts(&bp, "]}");
+    if (!ok) { bw_buf_free(&bp); snprintf(err, err_cap, "Out of memory"); return 0; }
+    BwJson *r = bw_cdp_call(&s->cdp, sid_copy, "Network.setBlockedURLs", bp.data, timeout_ms, err, err_cap);
+    bw_buf_free(&bp);
+    if (!r) {
+        if (t->closed || (is_oopif && tab_find_oopif_by_tid(t, oopif_tid) < 0)) return 1;
+        return 0;
+    }
+    bw_json_free(r);
+
+    // Re-check liveness after CDP pump (Target.targetDestroyed / detachedFromTarget may have fired!)
+    if (t->closed || s->cdp.disconnected) return 1;
+    int cur_fetch = 0;
+    if (is_oopif) {
+        int oi = tab_find_oopif_by_tid(t, oopif_tid);
+        if (oi < 0) return 1;
+        cur_fetch = t->oopifs[oi].fetch_enabled;
+    } else {
+        cur_fetch = io_fetch_enabled ? *io_fetch_enabled : t->fetch_enabled;
+    }
+
+    if (want_fetch && !cur_fetch) {
+        BwJson *fr = bw_cdp_call(&s->cdp, sid_copy, "Fetch.enable",
+                                 "{\"patterns\":[{\"urlPattern\":\"*\"}]}", timeout_ms, err, err_cap);
+        if (!fr) {
+            if (t->closed || (is_oopif && tab_find_oopif_by_tid(t, oopif_tid) < 0)) return 1;
+            return 0;
+        }
+        bw_json_free(fr);
+        if (t->closed) return 1;
+        if (is_oopif) {
+            int oi = tab_find_oopif_by_tid(t, oopif_tid);
+            if (oi >= 0) t->oopifs[oi].fetch_enabled = 1;
+        } else if (io_fetch_enabled) {
+            *io_fetch_enabled = 1;
+        }
+    } else if (!want_fetch && cur_fetch) {
+        BwJson *fr = bw_cdp_call(&s->cdp, sid_copy, "Fetch.disable", "{}", timeout_ms, err, err_cap);
+        if (!fr) {
+            if (t->closed || (is_oopif && tab_find_oopif_by_tid(t, oopif_tid) < 0)) return 1;
+            return 0;
+        }
+        bw_json_free(fr);
+        if (t->closed) return 1;
+        if (is_oopif) {
+            int oi = tab_find_oopif_by_tid(t, oopif_tid);
+            if (oi >= 0) t->oopifs[oi].fetch_enabled = 0;
+        } else if (io_fetch_enabled) {
+            *io_fetch_enabled = 0;
+        }
+    }
+    return 1;
+}
+
+static int session_apply_routes_to_tab(BwSession *s, BwTab *t, int timeout_ms, char *err, size_t err_cap) {
+    if (!s || !t || !t->attached || t->closed || s->cdp.is_blood || s->cdp.disconnected) return 1;
+    tab_ref(t);
+    int ok = session_apply_routes_to_sid(s, t, t->session_id, &t->fetch_enabled, 0, NULL, timeout_ms, err, err_cap);
+    if (ok && !t->closed && t->oopif_count > 0) {
+        size_t n_oo = t->oopif_count;
+        char (*tids)[128] = (char (*)[128])calloc(n_oo, 128);
+        if (tids) {
+            for (size_t k = 0; k < n_oo; k++) snprintf(tids[k], 128, "%s", t->oopifs[k].target_id);
+            for (size_t k = 0; k < n_oo && ok && !t->closed; k++) {
+                int oi = tab_find_oopif_by_tid(t, tids[k]);
+                if (oi >= 0 && t->oopifs[oi].attached_ready && t->oopifs[oi].session_id[0]) {
+                    char oerr[256] = {0};
+                    (void)session_apply_routes_to_sid(s, t, t->oopifs[oi].session_id, NULL, 1, tids[k],
+                                                      timeout_ms, oerr, sizeof(oerr));
+                }
+            }
+            free(tids);
+        }
+    }
+    tab_unref(t);
+    return ok;
+}
+
+static int session_sync_routes_all_tabs(BwSession *s, int timeout_ms, char *err, size_t err_cap) {
+    if (!s || s->tab_count == 0) return 1;
+    size_t n = s->tab_count;
+    BwTab **snap = (BwTab **)malloc(n * sizeof(BwTab *));
+    if (!snap) { snprintf(err, err_cap, "Out of memory"); return 0; }
+    for (size_t i = 0; i < n; i++) {
+        snap[i] = s->tabs[i];
+        tab_ref(snap[i]);
+    }
+    int ok = 1;
+    for (size_t i = 0; i < n; i++) {
+        if (ok && snap[i] && snap[i]->attached && !snap[i]->closed) {
+            if (!session_apply_routes_to_tab(s, snap[i], timeout_ms, err, err_cap)) ok = 0;
+        }
+    }
+    for (size_t i = 0; i < n; i++) tab_unref(snap[i]);
+    free(snap);
+    return ok;
 }
 
 static int str_contains_ci_local(const char *hay, const char *needle) {
@@ -530,8 +787,9 @@ static void on_cdp_event(void *ud, const char *session_id,
             }
             return;
         }
-        // Fall through for JS dialogs & console errors so OOPIF dialogs auto-dismiss and logs are captured!
+        // Fall through for JS dialogs, Fetch route interception & console errors so OOPIF dialogs/routes/logs work!
         if (strcmp(method, "Page.javascriptDialogOpening") != 0 &&
+            strcmp(method, "Fetch.requestPaused") != 0 &&
             strcmp(method, "Runtime.consoleAPICalled") != 0 &&
             strcmp(method, "Runtime.exceptionThrown") != 0) {
             return;
@@ -539,12 +797,106 @@ static void on_cdp_event(void *ud, const char *session_id,
     }
 
     if (strcmp(method, "Page.javascriptDialogOpening") == 0) {
-        // Match Playwright: accept `beforeunload` ("Leave page"), dismiss alert/confirm/prompt.
+        // Record dialog in ring buffer and apply configured policy (default Playwright:
+        // accept `beforeunload`, dismiss alert/confirm/prompt).
         const char *dtype = bw_json_str(bw_json_get(params, "type"), "");
-        const char *payload = (strcmp(dtype, "beforeunload") == 0) ? "{\"accept\":true}" : "{\"accept\":false}";
+        const char *dmsg  = bw_json_str(bw_json_get(params, "message"), "");
+        const char *ddef  = bw_json_str(bw_json_get(params, "defaultPrompt"), "");
+        const char *durl  = bw_json_str(bw_json_get(params, "url"), "");
+        int accept = s->dialog_has_policy ? s->dialog_accept : (strcmp(dtype, "beforeunload") == 0 ? 1 : 0);
+        const char *ptxt = (s->dialog_has_policy && accept && strcmp(dtype, "prompt") == 0) ? s->dialog_prompt : "";
+        tab_push_dialog(t, dtype, dmsg, ddef, durl, accept, ptxt, bw_now_ms());
+        BwBuf dp;
+        bw_buf_init(&dp, 128);
+        int ok = bw_buf_puts(&dp, accept ? "{\"accept\":true" : "{\"accept\":false");
+        if (ok && accept && strcmp(dtype, "prompt") == 0 && ptxt[0]) {
+            ok &= bw_buf_puts(&dp, ",\"promptText\":");
+            ok &= bw_buf_put_json_cstr(&dp, ptxt);
+        }
+        ok &= bw_buf_putc(&dp, '}');
         char dummy[64];
+        const char *payload = (ok && dp.data) ? dp.data : (accept ? "{\"accept\":true}" : "{\"accept\":false}");
         int64_t id = bw_cdp_send_async(&s->cdp, session_id, "Page.handleJavaScriptDialog",
                                        payload, dummy, sizeof(dummy));
+        bw_buf_free(&dp);
+        if (id > 0) bw_cdp_forget_id(&s->cdp, id);
+        return;
+    }
+
+    if (strcmp(method, "Fetch.requestPaused") == 0) {
+        const char *rid = bw_json_str(bw_json_get(params, "requestId"), "");
+        const char *url = bw_json_str(bw_json_get(bw_json_get(params, "request"), "url"), "");
+        const char *rtype = bw_json_str(bw_json_get(params, "resourceType"), "");
+        if (!rid[0]) return;
+        const BwRouteRule *hit = NULL;
+        for (size_t i = s->route_count; i > 0; i--) {
+            const BwRouteRule *rr = &s->routes[i - 1];
+            if (rr->resource_type[0] && !str_ieq_local(rr->resource_type, rtype)) continue;
+            if (bw_glob_match(rr->url_pattern, url)) { hit = rr; break; }
+        }
+        int block_by_asset = (!hit && s->block_assets && url_matches_asset_patterns(url));
+        char dummy[64];
+        int64_t id = 0;
+        int send_oom_fail = 0;
+        if (!hit && !block_by_asset) {
+            BwBuf fp;
+            bw_buf_init(&fp, 128);
+            int ok = bw_buf_puts(&fp, "{\"requestId\":") &&
+                     bw_buf_put_json_cstr(&fp, rid) &&
+                     bw_buf_putc(&fp, '}');
+            if (ok && fp.data) id = bw_cdp_send_async(&s->cdp, session_id, "Fetch.continueRequest", fp.data, dummy, sizeof(dummy));
+            else send_oom_fail = 1;
+            bw_buf_free(&fp);
+        } else if (block_by_asset || !hit->is_fulfill) {
+            BwBuf fp;
+            bw_buf_init(&fp, 160);
+            int ok = bw_buf_puts(&fp, "{\"requestId\":") &&
+                     bw_buf_put_json_cstr(&fp, rid) &&
+                     bw_buf_puts(&fp, ",\"errorReason\":\"BlockedByClient\"}");
+            if (ok && fp.data) id = bw_cdp_send_async(&s->cdp, session_id, "Fetch.failRequest", fp.data, dummy, sizeof(dummy));
+            else send_oom_fail = 1;
+            bw_buf_free(&fp);
+        } else {
+            char *b64 = NULL;
+            size_t b64_len = 0;
+            if (hit->body_len > 0) {
+                size_t b64_cap = ((hit->body_len + 2) / 3) * 4 + 4;
+                b64 = (char *)malloc(b64_cap);
+                if (!b64) {
+                    send_oom_fail = 1;
+                } else {
+                    b64_len = bw_base64_encode((const uint8_t *)hit->body, hit->body_len, b64);
+                    b64[b64_len] = '\0';
+                }
+            }
+            if (!send_oom_fail) {
+                BwBuf fp;
+                bw_buf_init(&fp, b64_len + 256);
+                int ok = bw_buf_puts(&fp, "{\"requestId\":") &&
+                         bw_buf_put_json_cstr(&fp, rid) &&
+                         bw_buf_puts(&fp, ",\"responseCode\":") &&
+                         bw_buf_put_i64(&fp, hit->status > 0 ? hit->status : 200) &&
+                         bw_buf_puts(&fp, ",\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":") &&
+                         bw_buf_put_json_cstr(&fp, hit->content_type[0] ? hit->content_type : "text/plain; charset=utf-8") &&
+                         bw_buf_puts(&fp, "}]");
+                if (ok && b64) {
+                    ok = bw_buf_puts(&fp, ",\"body\":") && bw_buf_put_json_str(&fp, b64, b64_len);
+                }
+                if (ok) ok = bw_buf_putc(&fp, '}');
+                if (ok && fp.data) {
+                    id = bw_cdp_send_async(&s->cdp, session_id, "Fetch.fulfillRequest", fp.data, dummy, sizeof(dummy));
+                } else {
+                    send_oom_fail = 1;
+                }
+                bw_buf_free(&fp);
+            }
+            free(b64);
+        }
+        if (send_oom_fail && strlen(rid) < 128 && !strchr(rid, '"') && !strchr(rid, '\\')) {
+            char fallback[256];
+            snprintf(fallback, sizeof(fallback), "{\"requestId\":\"%s\",\"errorReason\":\"Failed\"}", rid);
+            id = bw_cdp_send_async(&s->cdp, session_id, "Fetch.failRequest", fallback, dummy, sizeof(dummy));
+        }
         if (id > 0) bw_cdp_forget_id(&s->cdp, id);
         return;
     }
@@ -778,13 +1130,29 @@ static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_na
     snprintf(t->session_id, sizeof(t->session_id), "%s", sid);
     bw_json_free(r);
 
-    // Build addScriptToEvaluateOnNewDocument params JSON (dedicated isolated world on Chromium!)
-    BwBuf sp;
-    bw_buf_init(&sp, strlen(BW_RUNTIME_JS) + 96);
+    // Build addScriptToEvaluateOnNewDocument params JSON with per-session random motion event token
+    session_ensure_motion_ev(s);
+    char *rt_src = bw_dup_with_motion_ev(BW_RUNTIME_JS, s->motion_ev);
+    char *mt_src = bw_dup_with_motion_ev(BW_MOTION_TRACKER_JS, s->motion_ev);
+    if (!rt_src || !mt_src) {
+        free(rt_src); free(mt_src);
+        t->session_id[0] = '\0';
+        snprintf(err, err_cap, "Out of memory");
+        return 0;
+    }
+    BwBuf sp, mp;
+    bw_buf_init(&sp, strlen(rt_src) + 96);
     bw_buf_puts(&sp, "{\"source\":");
-    bw_buf_put_json_cstr(&sp, BW_RUNTIME_JS);
+    bw_buf_put_json_cstr(&sp, rt_src);
     if (!s->cdp.is_blood) bw_buf_puts(&sp, ",\"worldName\":\"__bw_rt\"");
     bw_buf_putc(&sp, '}');
+
+    bw_buf_init(&mp, strlen(mt_src) + 32);
+    bw_buf_puts(&mp, "{\"source\":");
+    bw_buf_put_json_cstr(&mp, mt_src);
+    bw_buf_putc(&mp, '}');
+    free(rt_src);
+    free(mt_src);
 
     // Only fuse Page.navigate into attach on freshly created Chromium targets (where main frameId == targetId)
     int do_fused_nav = (t->is_fresh_target && s->cdp.owns_process && !s->cdp.is_blood &&
@@ -796,10 +1164,10 @@ static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_na
 
     // Batch ALL setup commands into ONE single send()/write() syscall and wait for them
     // to finish BEFORE Page.navigate so Network.enable + Runtime.enable + __bw_rt +
-    // Target.setAutoAttach (for cross-origin OOPIFs!) are guaranteed active from byte 0!
+    // motion tracker + Target.setAutoAttach (for cross-origin OOPIFs!) are guaranteed active from byte 0!
     int enable_net = !s->cdp.is_blood;
     bw_cdp_batch_begin(&s->cdp);
-    int64_t ids[7] = {0, 0, 0, 0, 0, 0, 0};
+    int64_t ids[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int n_ids = 0;
     int64_t prev_id = 0;
     prev_id = bw_cdp_send_async(&s->cdp, t->session_id, "Page.enable", "{}", err, err_cap);
@@ -814,6 +1182,8 @@ static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_na
         prev_id = prev_id ? bw_cdp_send_async(&s->cdp, t->session_id, "Target.setAutoAttach",
                                               "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}", err, err_cap) : 0;
         ids[n_ids++] = prev_id;
+        prev_id = prev_id ? bw_cdp_send_async(&s->cdp, t->session_id, "Page.addScriptToEvaluateOnNewDocument", mp.data, err, err_cap) : 0;
+        ids[n_ids++] = prev_id;
     }
     prev_id = prev_id ? bw_cdp_send_async(&s->cdp, t->session_id, "Page.addScriptToEvaluateOnNewDocument", sp.data, err, err_cap) : 0;
     ids[n_ids++] = prev_id;
@@ -822,6 +1192,7 @@ static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_na
         ids[n_ids++] = prev_id;
     }
     bw_buf_free(&sp);
+    bw_buf_free(&mp);
     int all_ok = 1;
     for (int k = 0; k < n_ids; k++) if (ids[k] <= 0) all_ok = 0;
     if (!all_ok) {
@@ -866,6 +1237,12 @@ static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_na
 
     t->attached = 1;
     t->is_fresh_target = 0;
+    if ((s->route_count > 0 || s->block_assets) && !s->cdp.is_blood) {
+        if (!session_apply_routes_to_tab(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) {
+            if (do_fused_nav) s->nav_waiting = 0;
+            return 0;
+        }
+    }
     if (do_fused_nav) {
         BwBuf np;
         bw_buf_init(&np, strlen(initial_nav_url) + 32);
@@ -1489,29 +1866,51 @@ static int oopif_ensure_ready(BwSession *s, BwTab *t, int oopif_idx, int timeout
     snprintf(tid, sizeof(tid), "%s", t->oopifs[oopif_idx].target_id);
     double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
 
-    BwBuf sp;
-    bw_buf_init(&sp, strlen(BW_RUNTIME_JS) + 96);
+    session_ensure_motion_ev(s);
+    char *rt_src = bw_dup_with_motion_ev(BW_RUNTIME_JS, s->motion_ev);
+    char *mt_src = bw_dup_with_motion_ev(BW_MOTION_TRACKER_JS, s->motion_ev);
+    if (!rt_src || !mt_src) {
+        free(rt_src); free(mt_src);
+        snprintf(err, err_cap, "Out of memory");
+        return 0;
+    }
+    BwBuf sp, mp;
+    bw_buf_init(&sp, strlen(rt_src) + 96);
     bw_buf_puts(&sp, "{\"source\":");
-    bw_buf_put_json_cstr(&sp, BW_RUNTIME_JS);
+    bw_buf_put_json_cstr(&sp, rt_src);
     if (!s->cdp.is_blood) bw_buf_puts(&sp, ",\"worldName\":\"__bw_rt\"");
     bw_buf_putc(&sp, '}');
 
+    bw_buf_init(&mp, strlen(mt_src) + 32);
+    bw_buf_puts(&mp, "{\"source\":");
+    bw_buf_put_json_cstr(&mp, mt_src);
+    bw_buf_putc(&mp, '}');
+    free(rt_src);
+    free(mt_src);
+
     bw_cdp_batch_begin(&s->cdp);
-    int64_t ids[5] = {0, 0, 0, 0, 0};
+    int64_t ids[7] = {0, 0, 0, 0, 0, 0, 0};
     int n_ids = 0;
     int64_t prev = 0;
     prev = bw_cdp_send_async(&s->cdp, sid, "Page.enable", "{}", err, err_cap);
     ids[n_ids++] = prev;
     prev = prev ? bw_cdp_send_async(&s->cdp, sid, "Runtime.enable", "{}", err, err_cap) : 0;
     ids[n_ids++] = prev;
+    if (!s->cdp.is_blood) {
+        prev = prev ? bw_cdp_send_async(&s->cdp, sid, "Network.enable", "{\"maxTotalBufferSize\":0,\"maxResourceBufferSize\":0}", err, err_cap) : 0;
+        ids[n_ids++] = prev;
+    }
     prev = prev ? bw_cdp_send_async(&s->cdp, sid, "Target.setAutoAttach",
                                     "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}", err, err_cap) : 0;
+    ids[n_ids++] = prev;
+    prev = prev ? bw_cdp_send_async(&s->cdp, sid, "Page.addScriptToEvaluateOnNewDocument", mp.data, err, err_cap) : 0;
     ids[n_ids++] = prev;
     prev = prev ? bw_cdp_send_async(&s->cdp, sid, "Page.addScriptToEvaluateOnNewDocument", sp.data, err, err_cap) : 0;
     ids[n_ids++] = prev;
     prev = prev ? bw_cdp_send_async(&s->cdp, sid, "Page.getFrameTree", "{}", err, err_cap) : 0;
     ids[n_ids++] = prev;
     bw_buf_free(&sp);
+    bw_buf_free(&mp);
 
     int all_ok = 1;
     for (int k = 0; k < n_ids; k++) if (ids[k] <= 0) all_ok = 0;
@@ -1551,6 +1950,10 @@ static int oopif_ensure_ready(BwSession *s, BwTab *t, int oopif_idx, int timeout
         bw_json_free(ft);
     }
     t->oopifs[idx].attached_ready = 1;
+    if ((s->route_count > 0 || s->block_assets) && !s->cdp.is_blood) {
+        char rerr[256] = {0};
+        (void)session_apply_routes_to_sid(s, t, sid, NULL, 1, tid, rem_timeout_ms(until, timeout_ms), rerr, sizeof(rerr));
+    }
     return 1;
 }
 
@@ -2103,7 +2506,11 @@ static BwJson *frame_rt_eval_ensure(BwSession *s, BwTab *t, const BwFrameTarget 
         const BwJson *val = bw_json_get(bw_json_get(r, "result"), "value");
         if (val && bw_json_bool(bw_json_get(val, "__needRt"), 0)) {
             bw_json_free(r);
-            BwJson *inj = sid_eval_ctx(s, ft->session_id, BW_RUNTIME_JS, cid, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
+            session_ensure_motion_ev(s);
+            char *rt_src = bw_dup_with_motion_ev(BW_RUNTIME_JS, s->motion_ev);
+            if (!rt_src) { snprintf(err, err_cap, "Out of memory"); return NULL; }
+            BwJson *inj = sid_eval_ctx(s, ft->session_id, rt_src, cid, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
+            free(rt_src);
             if (!inj) {
                 if (attempt < 2 && !t->closed && !s->cdp.disconnected &&
                     (strstr(err, "Cannot find context") || strstr(err, "Execution context was destroyed"))) {
@@ -2232,6 +2639,10 @@ static void session_destroy(BwSession *s) {
         bw_buf_free(&p);
     }
     bw_cdp_close(&s->cdp);
+    for (size_t i = 0; i < s->route_count; i++) {
+        free(s->routes[i].body);
+        s->routes[i].body = NULL;
+    }
     for (size_t i = 0; i < s->tab_count; i++) tab_unref(s->tabs[i]);
     free(s->tabs);
     free(s);
@@ -2780,6 +3191,8 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     int headless       = has_headless ? bw_json_bool(bw_json_get(params, "headless"), 1)
                                       : (ucfg->has_headed ? !ucfg->headed : 1);
     int low_mem        = bw_json_bool(bw_json_get(params, "lowMemory"), 1);
+    int has_blk_assets = bw_json_has(params, "blockAssets");
+    int block_assets   = has_blk_assets ? bw_json_bool(bw_json_get(params, "blockAssets"), 0) : 0;
     int timeout_ms     = opt_timeout_eng(e, params);
     double open_until  = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
     const char *prof_eff = (profile && profile[0]) ? profile : "";
@@ -2913,6 +3326,15 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
             e->cap = nc;
         }
         e->sessions[e->count++] = s;
+    }
+
+    if (has_blk_assets && s->block_assets != block_assets) {
+        int prev_blk = s->block_assets;
+        s->block_assets = block_assets;
+        if (!session_sync_routes_all_tabs(s, rem_timeout_ms(open_until, timeout_ms), err, err_cap)) {
+            s->block_assets = prev_blk;
+            return 0;
+        }
     }
 
     BwTab *t = session_active_tab(s);
@@ -3891,13 +4313,43 @@ static int do_screenshot(BwEngine *e, const BwJson *params, BwBuf *out, char *er
 
     const char *path = bw_json_str(bw_json_get(params, "path"), NULL);
     int full_page = bw_json_bool(bw_json_get(params, "fullPage"), 0);
+    int annotate = bw_json_bool(bw_json_get(params, "annotate"), 0);
+    int64_t annotated_refs = 0;
+
+    BwFrameTarget mft;
+    memset(&mft, 0, sizeof(mft));
+    snprintf(mft.session_id, sizeof(mft.session_id), "%s", t->session_id);
+    snprintf(mft.frame_id, sizeof(mft.frame_id), "%s", t->frame_id);
+    mft.is_main = 1;
+    if (annotate) {
+        const char *ann_expr = full_page
+            ? "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.annotate(true,true):{__needRt:true}"
+            : "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.annotate(true,false):{__needRt:true}";
+        BwJson *ar = frame_rt_eval_ensure(s, t, &mft, ann_expr, 0, timeout_ms, err, err_cap);
+        if (!ar) { tab_unref(t); return 0; }
+        annotated_refs = bw_json_i64(bw_json_get(bw_json_get(bw_json_get(ar, "result"), "value"), "count"), 0);
+        bw_json_free(ar);
+    }
 
     BwBuf sp;
     bw_buf_init(&sp, 256);
     bw_buf_puts(&sp, "{\"format\":\"png\"");
     if (full_page) {
         BwJson *lm = bw_cdp_call(&s->cdp, t->session_id, "Page.getLayoutMetrics", "{}", timeout_ms, err, err_cap);
-        if (!lm) { bw_buf_free(&sp); tab_unref(t); return 0; }
+        if (!lm) {
+            if (annotate && !t->closed && !s->cdp.disconnected) {
+                // Fire-and-forget cleanup (bypasses cancel_cb so overlay is never orphaned!)
+                BwBuf cp; bw_buf_init(&cp, 192);
+                bw_buf_puts(&cp, "{\"expression\":\"globalThis.__bw_rt_v3&&globalThis.__bw_rt_v3.annotate(false,false)\"");
+                if (t->rt_context_id > 0 && !s->cdp.is_blood) { bw_buf_puts(&cp, ",\"contextId\":"); bw_buf_put_i64(&cp, t->rt_context_id); }
+                bw_buf_putc(&cp, '}');
+                char dummy[64];
+                int64_t cid = bw_cdp_send_async(&s->cdp, t->session_id, "Runtime.evaluate", cp.data, dummy, sizeof(dummy));
+                if (cid > 0) bw_cdp_forget_id(&s->cdp, cid);
+                bw_buf_free(&cp);
+            }
+            bw_buf_free(&sp); tab_unref(t); return 0;
+        }
         const BwJson *cs = bw_json_get(lm, "cssContentSize");
         if (!cs) cs = bw_json_get(lm, "contentSize");
         double w = bw_json_f64(bw_json_get(cs, "width"), 1280.0);
@@ -3912,6 +4364,23 @@ static int do_screenshot(BwEngine *e, const BwJson *params, BwBuf *out, char *er
     bw_buf_putc(&sp, '}');
     BwJson *r = bw_cdp_call(&s->cdp, t->session_id, "Page.captureScreenshot", sp.data, timeout_ms, err, err_cap);
     bw_buf_free(&sp);
+    if (annotate && !t->closed && !s->cdp.disconnected) {
+        if (r) {
+            char cerr[128];
+            BwJson *cr = frame_rt_eval_ensure(s, t, &mft, "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.annotate(false,false):{}", 0, 2000, cerr, sizeof(cerr));
+            if (cr) bw_json_free(cr);
+        } else {
+            // Fire-and-forget cleanup when capture failed or was cancelled so overlay is never orphaned
+            BwBuf cp; bw_buf_init(&cp, 192);
+            bw_buf_puts(&cp, "{\"expression\":\"globalThis.__bw_rt_v3&&globalThis.__bw_rt_v3.annotate(false,false)\"");
+            if (t->rt_context_id > 0 && !s->cdp.is_blood) { bw_buf_puts(&cp, ",\"contextId\":"); bw_buf_put_i64(&cp, t->rt_context_id); }
+            bw_buf_putc(&cp, '}');
+            char dummy[64];
+            int64_t cid = bw_cdp_send_async(&s->cdp, t->session_id, "Runtime.evaluate", cp.data, dummy, sizeof(dummy));
+            if (cid > 0) bw_cdp_forget_id(&s->cdp, cid);
+            bw_buf_free(&cp);
+        }
+    }
     if (!r) { tab_unref(t); return 0; }
 
     const BwJson *dv = bw_json_get(r, "data");
@@ -3949,12 +4418,20 @@ static int do_screenshot(BwEngine *e, const BwJson *params, BwBuf *out, char *er
 
         bw_buf_puts(out, "{\"path\":");
         bw_buf_put_json_cstr(out, path);
+        if (annotate) {
+            bw_buf_puts(out, ",\"annotatedRefs\":");
+            bw_buf_put_i64(out, annotated_refs);
+        }
         bw_buf_putc(out, '}');
         return 1;
     }
 
     bw_buf_puts(out, "{\"base64\":");
     bw_buf_put_json_str(out, dv->u.str.s, dv->u.str.len);
+    if (annotate) {
+        bw_buf_puts(out, ",\"annotatedRefs\":");
+        bw_buf_put_i64(out, annotated_refs);
+    }
     bw_buf_putc(out, '}');
     bw_json_free(r);
     tab_unref(t);
@@ -4401,6 +4878,423 @@ static int do_network(BwEngine *e, const BwJson *params, BwBuf *out, char *err, 
     return 1;
 }
 
+static void write_routes_json(const BwSession *s, BwBuf *out, int added_id) {
+    bw_buf_puts(out, "{\"session\":");
+    bw_buf_put_json_cstr(out, s->name);
+    if (added_id > 0) {
+        bw_buf_puts(out, ",\"id\":");
+        bw_buf_put_i64(out, added_id);
+    }
+    bw_buf_puts(out, ",\"count\":");
+    bw_buf_put_i64(out, (int64_t)s->route_count);
+    bw_buf_puts(out, ",\"blockAssets\":");
+    bw_buf_puts(out, s->block_assets ? "true" : "false");
+    bw_buf_puts(out, ",\"routes\":[");
+    for (size_t i = 0; i < s->route_count; i++) {
+        const BwRouteRule *rr = &s->routes[i];
+        if (i > 0) bw_buf_putc(out, ',');
+        bw_buf_puts(out, "{\"id\":");
+        bw_buf_put_i64(out, rr->id);
+        bw_buf_puts(out, ",\"urlPattern\":");
+        bw_buf_put_json_cstr(out, rr->url_pattern);
+        bw_buf_puts(out, ",\"mode\":");
+        bw_buf_put_json_cstr(out, rr->is_fulfill ? "fulfill" : "abort");
+        if (rr->resource_type[0]) {
+            bw_buf_puts(out, ",\"resourceType\":");
+            bw_buf_put_json_cstr(out, rr->resource_type);
+        }
+        if (rr->is_fulfill) {
+            bw_buf_puts(out, ",\"status\":");
+            bw_buf_put_i64(out, rr->status);
+            bw_buf_puts(out, ",\"contentType\":");
+            bw_buf_put_json_cstr(out, rr->content_type);
+        }
+        bw_buf_putc(out, '}');
+    }
+    bw_buf_puts(out, "]}");
+}
+
+static int do_route(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
+    BwTab *t = NULL;
+    BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
+    if (!s) return 0;
+    int timeout_ms = opt_timeout_eng(e, params);
+    if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
+
+    const BwJson *jpat = bw_json_get(params, "urlPattern");
+    const char *pat = (jpat && jpat->type == BW_J_STR) ? jpat->u.str.s : NULL;
+    size_t pat_len = (jpat && jpat->type == BW_J_STR) ? jpat->u.str.len : 0;
+    if (pat && bw_str_has_ctrl(pat, pat_len)) {
+        tab_unref(t);
+        snprintf(err, err_cap, "Invalid urlPattern: control characters are not allowed");
+        return 0;
+    }
+    const BwJson *jrtype = bw_json_get(params, "resourceType");
+    const char *rtype = (jrtype && jrtype->type == BW_J_STR) ? jrtype->u.str.s : "";
+    size_t rtype_len = (jrtype && jrtype->type == BW_J_STR) ? jrtype->u.str.len : 0;
+    if (rtype_len > 0 && bw_str_has_ctrl(rtype, rtype_len)) {
+        tab_unref(t);
+        snprintf(err, err_cap, "Invalid resourceType: control characters are not allowed");
+        return 0;
+    }
+    const BwJson *jctype = bw_json_get(params, "contentType");
+    const char *ctype = (jctype && jctype->type == BW_J_STR) ? jctype->u.str.s : "text/plain; charset=utf-8";
+    size_t ctype_len = (jctype && jctype->type == BW_J_STR) ? jctype->u.str.len : strlen(ctype);
+    if (bw_str_has_ctrl(ctype, ctype_len)) {
+        tab_unref(t);
+        snprintf(err, err_cap, "Invalid contentType: CR/LF and control characters are not allowed");
+        return 0;
+    }
+
+    const char *action = bw_json_str(bw_json_get(params, "action"), (pat && pat[0]) ? "add" : "list");
+    int has_blk = bw_json_has(params, "blockAssets");
+    int new_blk = has_blk ? bw_json_bool(bw_json_get(params, "blockAssets"), 0) : s->block_assets;
+    int prev_blk = s->block_assets;
+
+    int added_id = 0;
+    if (strcmp(action, "add") == 0) {
+        if (!pat || !pat[0]) {
+            tab_unref(t);
+            snprintf(err, err_cap, "route add requires urlPattern");
+            return 0;
+        }
+        if (s->route_count >= BW_MAX_ROUTES) {
+            tab_unref(t);
+            snprintf(err, err_cap, "Maximum of %d active routes reached", BW_MAX_ROUTES);
+            return 0;
+        }
+        int has_mode = bw_json_has(params, "mode");
+        int has_body = bw_json_has(params, "body");
+        int has_status = bw_json_has(params, "status");
+        int has_ctype = bw_json_has(params, "contentType");
+        const char *mode = bw_json_str(bw_json_get(params, "mode"),
+                                       (has_body || has_status || has_ctype) ? "fulfill" : "abort");
+        int is_fulfill = (strcmp(mode, "fulfill") == 0);
+        if (!is_fulfill && strcmp(mode, "abort") != 0) {
+            tab_unref(t);
+            snprintf(err, err_cap, "Invalid route mode: use 'abort' or 'fulfill'");
+            return 0;
+        }
+        if (!is_fulfill && has_mode && (has_body || has_status || has_ctype)) {
+            tab_unref(t);
+            snprintf(err, err_cap, "body, status, and contentType are only valid when mode is 'fulfill'");
+            return 0;
+        }
+        int status = (int)bw_json_i64(bw_json_get(params, "status"), 200);
+        if (status < 100 || status > 599) {
+            tab_unref(t);
+            snprintf(err, err_cap, "Invalid route status: must be 100..599");
+            return 0;
+        }
+        const BwJson *jbody = bw_json_get(params, "body");
+        const char *body_s = (jbody && jbody->type == BW_J_STR) ? jbody->u.str.s : "";
+        size_t body_l = (jbody && jbody->type == BW_J_STR) ? jbody->u.str.len : 0;
+        if (body_l > 524288) {
+            tab_unref(t);
+            snprintf(err, err_cap, "Route fulfill body exceeds 512 KiB limit");
+            return 0;
+        }
+        char *body_copy = NULL;
+        if (is_fulfill && body_l > 0) {
+            body_copy = (char *)malloc(body_l + 1);
+            if (!body_copy) { tab_unref(t); snprintf(err, err_cap, "Out of memory"); return 0; }
+            memcpy(body_copy, body_s, body_l);
+            body_copy[body_l] = '\0';
+        }
+        // Commit transactionally; roll back on CDP sync failure
+        BwRouteRule *rr = &s->routes[s->route_count];
+        memset(rr, 0, sizeof(*rr));
+        rr->id = ++s->next_route_id;
+        snprintf(rr->url_pattern, sizeof(rr->url_pattern), "%s", pat);
+        snprintf(rr->resource_type, sizeof(rr->resource_type), "%s", rtype);
+        rr->is_fulfill = is_fulfill;
+        rr->status = status;
+        snprintf(rr->content_type, sizeof(rr->content_type), "%s", ctype);
+        rr->body = body_copy;
+        rr->body_len = is_fulfill ? body_l : 0;
+        s->route_count++;
+        s->block_assets = new_blk;
+        added_id = rr->id;
+        if (!session_sync_routes_all_tabs(s, timeout_ms, err, err_cap)) {
+            s->route_count--;
+            free(rr->body);
+            memset(rr, 0, sizeof(*rr));
+            s->block_assets = prev_blk;
+            tab_unref(t);
+            return 0;
+        }
+    } else if (strcmp(action, "remove") == 0) {
+        int rem_id = (int)bw_json_i64(bw_json_get(params, "id"), 0);
+        if (rem_id <= 0 && (!pat || !pat[0])) {
+            tab_unref(t);
+            snprintf(err, err_cap, "route remove requires id >= 1 or urlPattern");
+            return 0;
+        }
+        BwRouteRule backup[BW_MAX_ROUTES];
+        size_t backup_count = s->route_count;
+        memcpy(backup, s->routes, backup_count * sizeof(BwRouteRule));
+        BwRouteRule removed[BW_MAX_ROUTES];
+        size_t rem_count = 0;
+        size_t dst = 0;
+        for (size_t i = 0; i < s->route_count; i++) {
+            int match = (rem_id > 0 && s->routes[i].id == rem_id) ||
+                        (pat && pat[0] && strcmp(s->routes[i].url_pattern, pat) == 0);
+            if (match) removed[rem_count++] = s->routes[i];
+            else s->routes[dst++] = s->routes[i];
+        }
+        s->route_count = dst;
+        s->block_assets = new_blk;
+        if (!session_sync_routes_all_tabs(s, timeout_ms, err, err_cap)) {
+            memcpy(s->routes, backup, backup_count * sizeof(BwRouteRule));
+            s->route_count = backup_count;
+            s->block_assets = prev_blk;
+            tab_unref(t);
+            return 0;
+        }
+        for (size_t i = 0; i < rem_count; i++) free(removed[i].body);
+    } else if (strcmp(action, "clear") == 0) {
+        BwRouteRule backup[BW_MAX_ROUTES];
+        size_t backup_count = s->route_count;
+        memcpy(backup, s->routes, backup_count * sizeof(BwRouteRule));
+        s->route_count = 0;
+        s->block_assets = has_blk ? new_blk : 0;
+        if (!session_sync_routes_all_tabs(s, timeout_ms, err, err_cap)) {
+            memcpy(s->routes, backup, backup_count * sizeof(BwRouteRule));
+            s->route_count = backup_count;
+            s->block_assets = prev_blk;
+            tab_unref(t);
+            return 0;
+        }
+        for (size_t i = 0; i < backup_count; i++) free(backup[i].body);
+    } else if (strcmp(action, "list") == 0) {
+        if (has_blk && new_blk != prev_blk) {
+            s->block_assets = new_blk;
+            if (!session_sync_routes_all_tabs(s, timeout_ms, err, err_cap)) {
+                s->block_assets = prev_blk;
+                tab_unref(t);
+                return 0;
+            }
+        }
+    } else {
+        tab_unref(t);
+        snprintf(err, err_cap, "Invalid route action: use add, remove, clear, or list");
+        return 0;
+    }
+
+    write_routes_json(s, out, added_id);
+    tab_unref(t);
+    return 1;
+}
+
+static int do_dialog(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
+    BwTab *t = NULL;
+    BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
+    if (!s) return 0;
+    int timeout_ms = opt_timeout_eng(e, params);
+    if (!tab_ensure_attached(s, t, timeout_ms, err, err_cap)) { tab_unref(t); return 0; }
+    while (bw_cdp_poll(&s->cdp, 0) > 0) {}
+
+    int has_accept = bw_json_has(params, "accept");
+    int has_prompt = bw_json_has(params, "promptText");
+    int has_reset = bw_json_bool(bw_json_get(params, "reset"), 0);
+    if (has_reset && (has_accept || has_prompt)) {
+        tab_unref(t);
+        snprintf(err, err_cap, "dialog reset cannot be combined with accept or promptText");
+        return 0;
+    }
+    const char *action = bw_json_str(bw_json_get(params, "action"),
+                                     (has_accept || has_prompt || has_reset) ? "configure" : "list");
+    int clear = bw_json_bool(bw_json_get(params, "clear"), 0) || (strcmp(action, "clear") == 0);
+
+    if (strcmp(action, "configure") == 0) {
+        if (has_reset) {
+            s->dialog_has_policy = 0;
+            s->dialog_accept = 0;
+            s->dialog_prompt[0] = '\0';
+        } else {
+            s->dialog_has_policy = 1;
+            s->dialog_accept = bw_json_bool(bw_json_get(params, "accept"), 1);
+            const char *pt = bw_json_str(bw_json_get(params, "promptText"), "");
+            snprintf(s->dialog_prompt, sizeof(s->dialog_prompt), "%s", pt);
+        }
+    } else if (strcmp(action, "list") == 0 || strcmp(action, "clear") == 0) {
+        if (has_accept || has_prompt || has_reset) {
+            tab_unref(t);
+            snprintf(err, err_cap, "accept, promptText, and reset are only valid for dialog configure");
+            return 0;
+        }
+    } else {
+        tab_unref(t);
+        snprintf(err, err_cap, "Invalid dialog action: use list, clear, or configure");
+        return 0;
+    }
+
+    bw_buf_puts(out, "{\"session\":");
+    bw_buf_put_json_cstr(out, s->name);
+    bw_buf_puts(out, ",\"policy\":{\"custom\":");
+    bw_buf_puts(out, s->dialog_has_policy ? "true" : "false");
+    bw_buf_puts(out, ",\"accept\":");
+    bw_buf_puts(out, s->dialog_accept ? "true" : "false");
+    bw_buf_puts(out, ",\"promptText\":");
+    bw_buf_put_json_cstr(out, s->dialog_prompt);
+    bw_buf_puts(out, "},\"count\":");
+    bw_buf_put_i64(out, (int64_t)t->dialog_count);
+    bw_buf_puts(out, ",\"dialogs\":[");
+    if (t->dialog_ring && t->dialog_count > 0) {
+        size_t start = (t->dialog_head + BW_DIALOG_RING_CAP - t->dialog_count) % BW_DIALOG_RING_CAP;
+        for (size_t i = 0; i < t->dialog_count; i++) {
+            const BwDialogEntry *de = &t->dialog_ring[(start + i) % BW_DIALOG_RING_CAP];
+            if (i > 0) bw_buf_putc(out, ',');
+            bw_buf_puts(out, "{\"type\":");
+            bw_buf_put_json_cstr(out, de->type);
+            bw_buf_puts(out, ",\"message\":");
+            bw_buf_put_json_cstr(out, de->message);
+            if (de->default_prompt[0]) {
+                bw_buf_puts(out, ",\"defaultPrompt\":");
+                bw_buf_put_json_cstr(out, de->default_prompt);
+            }
+            bw_buf_puts(out, ",\"url\":");
+            bw_buf_put_json_cstr(out, de->url);
+            bw_buf_puts(out, ",\"accepted\":");
+            bw_buf_puts(out, de->accepted ? "true" : "false");
+            if (de->prompt_text[0]) {
+                bw_buf_puts(out, ",\"promptText\":");
+                bw_buf_put_json_cstr(out, de->prompt_text);
+            }
+            bw_buf_puts(out, ",\"timestamp\":");
+            bw_buf_put_f64(out, de->ts);
+            bw_buf_putc(out, '}');
+        }
+    }
+    bw_buf_puts(out, "]}");
+
+    if (clear) {
+        t->dialog_head = 0;
+        t->dialog_count = 0;
+    }
+    tab_unref(t);
+    return 1;
+}
+
+static int do_upload(BwEngine *e, const BwJson *params, BwBuf *out, char *err, size_t err_cap) {
+    BwTab *t = NULL;
+    BwSession *s = engine_get_active(e, opt_session(params), &t, err, err_cap);
+    if (!s) return 0;
+    int timeout_ms = opt_timeout_eng(e, params);
+    double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
+    if (!tab_ensure_attached(s, t, rem_timeout_ms(until, timeout_ms), err, err_cap)) { tab_unref(t); return 0; }
+
+    const char *target = bw_json_str(bw_json_get(params, "target"), NULL);
+    const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
+    const BwJson *files = bw_json_get(params, "files");
+    if (!target || !target[0]) { tab_unref(t); snprintf(err, err_cap, "upload requires target"); return 0; }
+    if (!files || files->type != BW_J_ARR || files->u.arr.len > 64) {
+        tab_unref(t);
+        snprintf(err, err_cap, "upload requires files array (0..64 paths)");
+        return 0;
+    }
+
+    // Validate every path exists and is a regular file (empty array clears file input, matching Playwright)
+    BwBuf files_json;
+    bw_buf_init(&files_json, 256);
+    bw_buf_putc(&files_json, '[');
+    for (size_t i = 0; i < files->u.arr.len; i++) {
+        const BwJson *fi = files->u.arr.items[i];
+        if (!fi || fi->type != BW_J_STR || fi->u.str.len == 0 || !fi->u.str.s[0] ||
+            memchr(fi->u.str.s, '\0', fi->u.str.len) != NULL) {
+            bw_buf_free(&files_json); tab_unref(t);
+            snprintf(err, err_cap, "upload files[%zu] must be a non-empty file path", i);
+            return 0;
+        }
+        if (!bw_is_regular_file(fi->u.str.s)) {
+            bw_buf_free(&files_json); tab_unref(t);
+            snprintf(err, err_cap, "Upload file does not exist or is not a regular file");
+            return 0;
+        }
+        if (i > 0) bw_buf_putc(&files_json, ',');
+        bw_buf_put_json_str(&files_json, fi->u.str.s, fi->u.str.len);
+    }
+    bw_buf_putc(&files_json, ']');
+
+    BwFrameTarget ft;
+    int ref_num = parse_ref_num(target);
+    if (!resolve_frame_target(s, t, frame_spec, ref_num, &ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) {
+        bw_buf_free(&files_json); tab_unref(t);
+        return 0;
+    }
+
+    // Ensure __bw_rt_v3 is installed in target frame and get remote objectId of <input type="file">
+    if (!frame_ensure_rt_world(s, t, &ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) {
+        bw_buf_free(&files_json); tab_unref(t);
+        return 0;
+    }
+    int64_t ctx_id = s->cdp.is_blood ? 0 : frame_get_rt_cid(t, &ft);
+    BwJson *chk = sid_eval_ctx(s, ft.session_id, "Boolean(globalThis.__bw_rt_v3)", ctx_id, 0, 1,
+                               rem_timeout_ms(until, timeout_ms), err, err_cap);
+    if (!chk) { bw_buf_free(&files_json); tab_unref(t); return 0; }
+    int has_rt = bw_json_bool(bw_json_get(bw_json_get(chk, "result"), "value"), 0);
+    bw_json_free(chk);
+    if (!has_rt) {
+        session_ensure_motion_ev(s);
+        char *rt_src = bw_dup_with_motion_ev(BW_RUNTIME_JS, s->motion_ev);
+        if (!rt_src) { bw_buf_free(&files_json); tab_unref(t); snprintf(err, err_cap, "Out of memory"); return 0; }
+        BwJson *inj = sid_eval_ctx(s, ft.session_id, rt_src, ctx_id, 0, 0,
+                                   rem_timeout_ms(until, timeout_ms), err, err_cap);
+        free(rt_src);
+        if (!inj) { bw_buf_free(&files_json); tab_unref(t); return 0; }
+        bw_json_free(inj);
+    }
+    BwBuf expr;
+    bw_buf_init(&expr, strlen(target) + 128);
+    bw_buf_puts(&expr, "globalThis.__bw_rt_v3.resolveFileInput(");
+    bw_buf_put_i64(&expr, ref_num);
+    bw_buf_putc(&expr, ',');
+    bw_buf_put_json_cstr(&expr, target);
+    bw_buf_putc(&expr, ',');
+    bw_buf_puts(&expr, is_plain_css(target) ? "true)" : "false)");
+    BwJson *er = sid_eval_ctx(s, ft.session_id, expr.data, ctx_id, 0, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
+    bw_buf_free(&expr);
+    if (!er) { bw_buf_free(&files_json); tab_unref(t); return 0; }
+    const char *oid = bw_json_str(bw_json_get(bw_json_get(er, "result"), "objectId"), "");
+    if (!oid[0]) {
+        bw_json_free(er); bw_buf_free(&files_json); tab_unref(t);
+        snprintf(err, err_cap, "Failed to resolve file input element");
+        return 0;
+    }
+
+    BwBuf sp;
+    bw_buf_init(&sp, files_json.len + strlen(oid) + 64);
+    bw_buf_puts(&sp, "{\"objectId\":");
+    bw_buf_put_json_cstr(&sp, oid);
+    bw_buf_puts(&sp, ",\"files\":");
+    bw_buf_append(&sp, files_json.data, files_json.len);
+    bw_buf_putc(&sp, '}');
+    bw_buf_free(&files_json);
+
+    BwJson *sr = bw_cdp_call(&s->cdp, ft.session_id, "DOM.setFileInputFiles", sp.data,
+                             rem_timeout_ms(until, timeout_ms), err, err_cap);
+    bw_buf_free(&sp);
+    // Always release remote objectId
+    char dummy[64];
+    BwBuf rp;
+    bw_buf_init(&rp, strlen(oid) + 32);
+    bw_buf_puts(&rp, "{\"objectId\":");
+    bw_buf_put_json_cstr(&rp, oid);
+    bw_buf_putc(&rp, '}');
+    int64_t rid = bw_cdp_send_async(&s->cdp, ft.session_id, "Runtime.releaseObject", rp.data, dummy, sizeof(dummy));
+    if (rid > 0) bw_cdp_forget_id(&s->cdp, rid);
+    bw_buf_free(&rp);
+    bw_json_free(er);
+    tab_unref(t);
+    if (!sr) return 0;
+    bw_json_free(sr);
+
+    bw_buf_puts(out, "{\"ok\":true,\"files\":");
+    bw_buf_put_i64(out, (int64_t)files->u.arr.len);
+    bw_buf_putc(out, '}');
+    return 1;
+}
+
 static const char *normalize_batch_method(const char *raw) {
     if (!raw || !raw[0]) return NULL;
     if (strncmp(raw, "browser_", 8) == 0) raw += 8;
@@ -4464,6 +5358,20 @@ static int do_batch(BwEngine *e, const BwJson *params, BwBuf *out, char *err, si
         }
     }
 
+    // Zero-copy stack values for inherited session / timeout (zero JSON re-serialize/re-parse!)
+    BwJson sess_val, to_val;
+    memset(&sess_val, 0, sizeof(sess_val));
+    memset(&to_val, 0, sizeof(to_val));
+    if (def_sess && def_sess[0]) {
+        sess_val.type = BW_J_STR;
+        sess_val.u.str.s = (char *)def_sess;
+        sess_val.u.str.len = strlen(def_sess);
+    }
+    if (has_def_to) {
+        to_val.type = BW_J_NUM;
+        to_val.u.n = (double)def_to;
+    }
+
     BwBuf results_arr;
     bw_buf_init(&results_arr, 2048);
     bw_buf_putc(&results_arr, '[');
@@ -4480,11 +5388,16 @@ static int do_batch(BwEngine *e, const BwJson *params, BwBuf *out, char *err, si
         const BwJson *src_obj = step_objs[i];
         int has_nested = step_has_nested[i];
 
-        // Merge step params with inherited session/timeout (or flat keys if no nested params/arguments)
-        BwBuf psrc;
-        bw_buf_init(&psrc, 512);
-        bw_buf_putc(&psrc, '{');
-        int first = 1;
+        // Zero-copy merged BwJson view borrowing existing pairs directly
+        size_t max_pairs = (src_obj ? src_obj->u.obj.len : 0) + 2;
+        BwJsonKV stack_pairs[32];
+        BwJsonKV *pairs = (max_pairs <= 32) ? stack_pairs : (BwJsonKV *)malloc(max_pairs * sizeof(BwJsonKV));
+        if (!pairs) {
+            bw_buf_free(&results_arr);
+            snprintf(err, err_cap, "Out of memory");
+            return 0;
+        }
+        size_t plen = 0;
         int step_has_sess = 0, step_has_to = 0;
         if (src_obj) {
             for (size_t k = 0; k < src_obj->u.obj.len; k++) {
@@ -4495,41 +5408,32 @@ static int do_batch(BwEngine *e, const BwJson *params, BwBuf *out, char *err, si
                 }
                 if (strcmp(key, "session") == 0) step_has_sess = 1;
                 if (strcmp(key, "timeout") == 0) step_has_to = 1;
-                if (!first) bw_buf_putc(&psrc, ',');
-                first = 0;
-                bw_buf_put_json_cstr(&psrc, key);
-                bw_buf_putc(&psrc, ':');
-                bw_json_serialize(src_obj->u.obj.pairs[k].val, &psrc);
+                pairs[plen++] = src_obj->u.obj.pairs[k];
             }
         }
         if (!step_has_sess && def_sess && def_sess[0]) {
-            if (!first) bw_buf_putc(&psrc, ',');
-            first = 0;
-            bw_buf_puts(&psrc, "\"session\":");
-            bw_buf_put_json_cstr(&psrc, def_sess);
+            pairs[plen].key = (char *)"session";
+            pairs[plen].val = &sess_val;
+            plen++;
         }
         if (!step_has_to && has_def_to) {
-            if (!first) bw_buf_putc(&psrc, ',');
-            first = 0;
-            bw_buf_puts(&psrc, "\"timeout\":");
-            bw_buf_put_i64(&psrc, def_to);
+            pairs[plen].key = (char *)"timeout";
+            pairs[plen].val = &to_val;
+            plen++;
         }
-        bw_buf_putc(&psrc, '}');
-
-        BwJson *eff = bw_json_parse(psrc.data, psrc.len);
-        bw_buf_free(&psrc);
-        if (!eff) {
-            bw_buf_free(&results_arr);
-            snprintf(err, err_cap, "Out of memory");
-            return 0;
-        }
+        BwJson eff;
+        memset(&eff, 0, sizeof(eff));
+        eff.type = BW_J_OBJ;
+        eff.u.obj.pairs = pairs;
+        eff.u.obj.len = plen;
+        eff.u.obj.cap = max_pairs;
 
         BwBuf step_out;
         bw_buf_init(&step_out, 512);
         int has_res = 0;
         char serr[1024] = {0};
-        int sok = bw_engine_dispatch(e, meth, eff, &step_out, &has_res, serr, sizeof(serr));
-        bw_json_free(eff);
+        int sok = bw_engine_dispatch(e, meth, &eff, &step_out, &has_res, serr, sizeof(serr));
+        if (pairs != stack_pairs) free(pairs);
 
         if (i > 0) bw_buf_putc(&results_arr, ',');
         bw_buf_puts(&results_arr, "{\"index\":");
@@ -4613,6 +5517,9 @@ int bw_engine_dispatch(BwEngine *e,
     if (strcmp(method, "wait") == 0)         { if (out_has_result) *out_has_result = 0; return do_wait(e, params, err_buf, err_cap); }
     if (strcmp(method, "console") == 0)      return do_console(e, params, out_json, err_buf, err_cap);
     if (strcmp(method, "network") == 0)      return do_network(e, params, out_json, err_buf, err_cap);
+    if (strcmp(method, "route") == 0)        return do_route(e, params, out_json, err_buf, err_cap);
+    if (strcmp(method, "dialog") == 0)       return do_dialog(e, params, out_json, err_buf, err_cap);
+    if (strcmp(method, "upload") == 0)       return do_upload(e, params, out_json, err_buf, err_cap);
     if (strcmp(method, "batch") == 0)        return do_batch(e, params, out_json, err_buf, err_cap);
     if (strcmp(method, "status") == 0)       return do_status(e, params, out_json);
     if (strcmp(method, "listSessions") == 0) return do_list_sessions(e, out_json);

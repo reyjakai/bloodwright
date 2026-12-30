@@ -1,10 +1,207 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { resolve as resolvePath } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { DirectPage } from './direct-session.js';
 import { operationTimeout } from './launcher.js';
 import { matchesAriaSnapshot, parseAriaSnapshot } from './runner-aria.js';
+
+function buildMotionTrackerSource(ev) {
+  const q = JSON.stringify(ev + '_q');
+  const p = JSON.stringify(ev + '_p');
+  const ei = JSON.stringify(ev + '_i');
+  const eo = JSON.stringify(ev + '_o');
+  return `(() => {
+  'use strict';
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const _perf = window.performance;
+  const _pNow = (_perf && typeof Performance !== 'undefined' && Performance.prototype.now) ? Performance.prototype.now : () => Date.now();
+  const _now = () => (_perf ? _pNow.call(_perf) : Date.now());
+  const _raf = window.requestAnimationFrame;
+  const _caf = window.cancelAnimationFrame;
+  const _st  = window.setTimeout;
+  const _ct  = window.clearTimeout;
+  const _si  = window.setInterval;
+  const _ci  = window.clearInterval;
+  const _pd  = Event.prototype.preventDefault;
+  const _sAdd = Set.prototype.add;
+  const _sDel = Set.prototype.delete;
+  const _sSize = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
+  const _slice = Array.prototype.slice;
+  const _apply = Function.prototype.apply;
+  const _call  = Function.prototype.call;
+  const _toNum = Number;
+  const _isFin = Number.isFinite;
+  const activeRafs = new Set();
+  const activeShort = new Set();
+  const activeIntv = new Set();
+  let lastRafAt = -1e9, lastTimerAt = -1e9, lastScrollAt = -1e9, internalDepth = 0;
+  if (typeof _raf === 'function') {
+    window.requestAnimationFrame = function(cb) {
+      const recv = this == null ? window : this;
+      if (internalDepth > 0 || typeof cb !== 'function') return _apply.call(_raf, recv, arguments);
+      let id = 0;
+      id = _call.call(_raf, recv, function(ts) {
+        _sDel.call(activeRafs, id);
+        lastRafAt = _now();
+        try { return cb(ts); } finally { lastRafAt = _now(); }
+      });
+      if (id) _sAdd.call(activeRafs, id | 0);
+      return id;
+    };
+  }
+  if (typeof _caf === 'function') {
+    window.cancelAnimationFrame = function(id) {
+      _sDel.call(activeRafs, id | 0);
+      return _apply.call(_caf, this == null ? window : this, arguments);
+    };
+  }
+  if (typeof _st === 'function') {
+    window.setTimeout = function(cb, delay) {
+      const recv = this == null ? window : this;
+      if (internalDepth > 0) return _apply.call(_st, recv, arguments);
+      const ms = arguments.length >= 2 ? _toNum(delay) : 0;
+      const isShort = !_isFin(ms) || ms <= 250 || ms > 2147483647;
+      if (typeof cb !== 'function') {
+        if (isShort) {
+          const clamped = (!_isFin(ms) || ms < 0 || ms > 2147483647) ? 0 : ms;
+          const exp = _now() + clamped;
+          if (exp > lastTimerAt) lastTimerAt = exp;
+        }
+        const fwd = _slice.call(arguments);
+        if (arguments.length >= 2) fwd[1] = ms;
+        return _apply.call(_st, recv, fwd);
+      }
+      const args = arguments.length > 2 ? _slice.call(arguments, 2) : null;
+      let id = 0;
+      id = _call.call(_st, recv, function() {
+        if (isShort) _sDel.call(activeShort, id);
+        lastTimerAt = _now();
+        try { return args ? _apply.call(cb, window, args) : _call.call(cb, window); } finally { lastTimerAt = _now(); }
+      }, ms);
+      if (isShort && id) _sAdd.call(activeShort, id | 0);
+      return id;
+    };
+  }
+  if (typeof _ct === 'function') {
+    window.clearTimeout = function(id) {
+      const n = id | 0;
+      _sDel.call(activeShort, n);
+      _sDel.call(activeIntv, n);
+      return _apply.call(_ct, this == null ? window : this, arguments);
+    };
+  }
+  if (typeof _si === 'function') {
+    window.setInterval = function(cb, delay) {
+      const recv = this == null ? window : this;
+      if (internalDepth > 0) return _apply.call(_si, recv, arguments);
+      const ms = arguments.length >= 2 ? _toNum(delay) : 0;
+      const isShort = !_isFin(ms) || ms <= 250 || ms > 2147483647;
+      let id = 0;
+      if (typeof cb === 'function') {
+        const args = arguments.length > 2 ? _slice.call(arguments, 2) : null;
+        id = _call.call(_si, recv, function() {
+          lastTimerAt = _now();
+          try { return args ? _apply.call(cb, window, args) : _call.call(cb, window); } finally { lastTimerAt = _now(); }
+        }, ms);
+      } else {
+        const fwd = _slice.call(arguments);
+        if (arguments.length >= 2) fwd[1] = ms;
+        id = _apply.call(_si, recv, fwd);
+      }
+      if (isShort && id) _sAdd.call(activeIntv, id | 0);
+      return id;
+    };
+  }
+  if (typeof _ci === 'function') {
+    window.clearInterval = function(id) {
+      const n = id | 0;
+      _sDel.call(activeIntv, n);
+      _sDel.call(activeShort, n);
+      return _apply.call(_ci, this == null ? window : this, arguments);
+    };
+  }
+  window.addEventListener('scroll', () => { lastScrollAt = _now(); }, { capture: true, passive: true });
+  document.addEventListener(${ei}, () => { internalDepth++; });
+  document.addEventListener(${eo}, () => { if (internalDepth > 0) internalDepth--; });
+  document.addEventListener(${p}, ev => { _pd.call(ev); });
+  document.addEventListener(${q}, ev => {
+    const now = _now();
+    if (document.readyState !== 'complete') return;
+    if (document.fonts && document.fonts.status === 'loading') return;
+    if (_sSize.call(activeRafs) > 0 || _sSize.call(activeIntv) > 0 || _sSize.call(activeShort) > 0) return;
+    if (now < lastRafAt || now < lastTimerAt || now < lastScrollAt) return;
+    if ((now - lastRafAt) < 60 || (now - lastTimerAt) < 60 || (now - lastScrollAt) < 60) return;
+    _pd.call(ev);
+  });
+})()`;
+}
+
+// Single-pass Playwright URL glob-to-regex converter (zero ReDoS, proper * vs **, literal ?).
+function globToRegex(pat) {
+  let out = '^';
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i];
+    if (ch === '*') {
+      let stars = 1;
+      while (i + 1 < pat.length && pat[i + 1] === '*') { stars++; i++; }
+      if (stars >= 2) {
+        if (pat[i + 1] === '/') { out += '(?:.*/)?'; i++; }
+        else out += '.*';
+      } else {
+        out += '[^/]*';
+      }
+    } else if (/[.+^${}()|[\]\\?]/.test(ch)) {
+      out += '\\' + ch;
+    } else {
+      out += ch;
+    }
+  }
+  return new RegExp(out + '$');
+}
+
+function matchesRoutePattern(pattern, url, baseURL) {
+  if (typeof pattern === 'function') {
+    let parsed;
+    try { parsed = new URL(url); } catch { return false; }
+    return Boolean(pattern(parsed));
+  }
+  if (pattern instanceof RegExp) {
+    pattern.lastIndex = 0;
+    return pattern.test(url);
+  }
+  if (typeof pattern === 'string') {
+    if (pattern === '*' || pattern === '**' || pattern === '**/*') return true;
+    const effective = (baseURL && pattern.startsWith('/')) ? new URL(pattern, baseURL).href : pattern;
+    return globToRegex(effective).test(url);
+  }
+  return false;
+}
+
+function sameRoutePattern(a, b) {
+  if (a === b) return true;
+  if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+  return false;
+}
+
+const abortErrorMap = {
+  aborted: 'Aborted',
+  accessdenied: 'AccessDenied',
+  addressunreachable: 'AddressUnreachable',
+  blockedbyclient: 'BlockedByClient',
+  blockedbyresponse: 'BlockedByResponse',
+  connectionaborted: 'ConnectionAborted',
+  connectionclosed: 'ConnectionClosed',
+  connectionfailed: 'ConnectionFailed',
+  connectionrefused: 'ConnectionRefused',
+  connectionreset: 'ConnectionReset',
+  failed: 'Failed',
+  internetdisconnected: 'InternetDisconnected',
+  namenotresolved: 'NameNotResolved',
+  timedout: 'TimedOut',
+};
 
 const assertionTimeout = 5_000;
 const normalize = value => String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -46,7 +243,7 @@ async function poll(probe, timeout, message, signal, strict = false) {
   throw new Error(typeof message === 'function' ? message() : message);
 }
 
-async function inspect({ selectors, operation, value, remaining, previous }) {
+async function inspect({ selectors, operation, value, remaining, previous, motionEv }) {
   const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
   const match = (text, query) => {
     text = normalize(text);
@@ -146,6 +343,17 @@ async function inspect({ selectors, operation, value, remaining, previous }) {
   if (operation === 'classes') return nodes.map(el => el.getAttribute('class') ?? '');
   if (operation === 'state') return { count: nodes.length, visible: nodes.length === 1 && visible(nodes[0]) };
   if (operation === 'element') return nodes.length === 1 ? nodes[0] : nodes.length;
+  if (operation === 'fileInput') {
+    if (nodes.length !== 1) return nodes.length;
+    const target = nodes[0];
+    if (target.tagName !== 'INPUT' || (target.type || '').toLowerCase() !== 'file') {
+      throw new Error('Node is not an HTMLInputElement of type file');
+    }
+    if (value > 1 && !target.multiple) {
+      throw new Error('Non-multiple file input can only accept single file');
+    }
+    return target;
+  }
   if (nodes.length !== 1) return { count: nodes.length };
   const [el] = nodes;
   if (operation === 'css') {
@@ -257,39 +465,76 @@ async function inspect({ selectors, operation, value, remaining, previous }) {
     }
     return false;
   };
+  const probeDocMotion = doc => {
+    if (!motionEv || !doc) return 0;
+    const present = new Event(motionEv + '_p', { cancelable: true });
+    doc.dispatchEvent(present);
+    if (!present.defaultPrevented) return 0;
+    if (doc.readyState !== 'complete') return -1;
+    if (doc.fonts && doc.fonts.status === 'loading') return -1;
+    const ev = new Event(motionEv + '_q', { cancelable: true });
+    doc.dispatchEvent(ev);
+    return ev.defaultPrevented ? 1 : -1;
+  };
+  const probeTreeMotion = node => {
+    let w = node.ownerDocument && node.ownerDocument.defaultView;
+    let sawTracked = false;
+    while (w) {
+      const st = probeDocMotion(w.document);
+      if (st < 0) return -1;
+      if (st === 1) sawTracked = true;
+      if (w === window.top) break;
+      if (!w.frameElement) return -1;
+      try { w = w.parent; } catch { return -1; }
+    }
+    return sawTracked ? 1 : 0;
+  };
   const animBefore = hasAnim(el);
-  const stable = await new Promise(resolve => {
-    const initialBox = (!scrolled && !animBefore) ? box() : undefined;
-    const timer = remaining === undefined ? undefined : setTimeout(() => {
-      cancelAnimationFrame(frame);
-      resolve();
-    }, Math.max(0, remaining));
-    const compare = first => {
-      const second = box();
-      if (!sameBox(first, second)) {
-        clearTimeout(timer);
-        resolve(undefined);
-        return;
-      }
-      if (initialBox && hasAnim(el)) {
-        frame = requestAnimationFrame(() => {
+  const treeMotion = probeTreeMotion(el);
+  let stable;
+  if (!scrolled && !animBefore && treeMotion === 1) {
+    stable = box();
+  } else {
+    const enterInt = () => { if (motionEv) document.dispatchEvent(new Event(motionEv + '_i')); };
+    const exitInt = () => { if (motionEv) document.dispatchEvent(new Event(motionEv + '_o')); };
+    const internalRaf = cb => { enterInt(); try { return requestAnimationFrame(cb); } finally { exitInt(); } };
+    const internalSt = (cb, ms) => { enterInt(); try { return setTimeout(cb, ms); } finally { exitInt(); } };
+    stable = await new Promise(resolve => {
+      // When motion tracker proved active motion (treeMotion === -1), always require 2 full rAFs
+      // (catches setTimeout(12ms) / rAF / setInterval animations). When tracker is absent (treeMotion === 0,
+      // e.g. setContent without goto), preserve the 1-rAF initialBox path.
+      const initialBox = (!scrolled && !animBefore && treeMotion === 0) ? box() : undefined;
+      const timer = remaining === undefined ? undefined : internalSt(() => {
+        cancelAnimationFrame(frame);
+        resolve();
+      }, Math.max(0, remaining));
+      const compare = first => {
+        const second = box();
+        if (!sameBox(first, second)) {
           clearTimeout(timer);
-          const third = box();
-          resolve(sameBox(second, third) ? third : undefined);
-        });
-        return;
-      }
-      clearTimeout(timer);
-      resolve(second);
-    };
-    let frame = requestAnimationFrame(() => {
-      if (initialBox) compare(initialBox);
-      else {
-        const first = box();
-        frame = requestAnimationFrame(() => compare(first));
-      }
+          resolve(undefined);
+          return;
+        }
+        if (initialBox && hasAnim(el)) {
+          frame = internalRaf(() => {
+            clearTimeout(timer);
+            const third = box();
+            resolve(sameBox(second, third) ? third : undefined);
+          });
+          return;
+        }
+        clearTimeout(timer);
+        resolve(second);
+      };
+      let frame = internalRaf(() => {
+        if (initialBox) compare(initialBox);
+        else {
+          const first = box();
+          frame = internalRaf(() => compare(first));
+        }
+      });
     });
-  });
+  }
   if (!el.isConnected) return { count: 0 };
   if (!stable) return blocked('element position not stable');
   if (!visible(el)) return blocked('element not visible');
@@ -377,6 +622,11 @@ function mediaParams({ media, colorScheme, reducedMotion }) {
 
 export class Page extends DirectPage {
   #inspector;
+  #routes = [];
+  #fetchEnabled = false;
+  #fetchSync = Promise.resolve();
+  #motionEv = '_m' + randomBytes(5).toString('hex');
+  #motionPromise;
 
   constructor(client, targetId, options, getScope) {
     super(client, targetId);
@@ -390,6 +640,8 @@ export class Page extends DirectPage {
         const inspector = this.#inspector;
         this.#inspector = undefined;
         if (inspector) void inspector.then(id => this.release(id), () => {});
+      } else if (method === 'Fetch.requestPaused') {
+        void this.#handleFetchPaused(params);
       }
     });
     Object.assign(this.keyboard, {
@@ -448,6 +700,184 @@ export class Page extends DirectPage {
     }
   }
 
+  async #safeSend(method, params) {
+    if (this.isClosed()) return;
+    try {
+      await super.send(method, params);
+    } catch {
+      // Ignore teardown / target-closed CDP errors on background route/cleanup calls
+    }
+  }
+
+  async #safeRelease(objectId) {
+    if (!objectId || this.isClosed()) return;
+    await this.#safeSend('Runtime.releaseObject', { objectId });
+  }
+
+  #isChromium() {
+    return this.options.engine !== 'blood'
+      && !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(this.options.executablePath ?? '');
+  }
+
+  #ensureMotionTracker() {
+    if (!this.#isChromium()) return Promise.resolve();
+    if (!this.#motionPromise) {
+      const p = this.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: buildMotionTrackerSource(this.#motionEv),
+      }).catch(err => {
+        if (this.#motionPromise === p) this.#motionPromise = undefined;
+        throw err;
+      });
+      this.#motionPromise = p;
+    }
+    return this.#motionPromise;
+  }
+
+  async #handleFetchPaused(params) {
+    const { requestId, request, resourceType } = params ?? {};
+    if (!requestId) return;
+    const url = request?.url ?? '';
+    let settled = false;
+    try {
+      const baseURL = this.options.baseURL;
+      const matching = [];
+      for (let i = this.#routes.length - 1; i >= 0; i--) {
+        let hit = false;
+        try { hit = matchesRoutePattern(this.#routes[i].pattern, url, baseURL); } catch { hit = false; }
+        if (hit) matching.push(this.#routes[i]);
+      }
+      if (matching.length === 0) {
+        settled = true;
+        await this.#safeSend('Fetch.continueRequest', { requestId });
+        return;
+      }
+      const rawHeaders = request?.headers ?? {};
+      const lowerHeaders = Object.fromEntries(Object.entries(rawHeaders).map(([k, v]) => [k.toLowerCase(), String(v)]));
+      const reqObj = {
+        url: () => url,
+        method: () => request?.method ?? 'GET',
+        headers: () => ({ ...lowerHeaders }),
+        postData: () => request?.postData ?? null,
+        resourceType: () => (resourceType ?? '').toLowerCase(),
+      };
+      const continueRequest = async (overrides = {}) => {
+        if (settled) return;
+        const req = { requestId };
+        if (overrides.url) req.url = overrides.url;
+        if (overrides.method) req.method = overrides.method;
+        if (overrides.postData !== undefined) {
+          const buf = Buffer.isBuffer(overrides.postData) ? overrides.postData
+            : overrides.postData instanceof Uint8Array ? Buffer.from(overrides.postData.buffer, overrides.postData.byteOffset, overrides.postData.byteLength)
+            : Buffer.from(String(overrides.postData));
+          req.postData = buf.toString('base64');
+        }
+        if (overrides.headers) {
+          req.headers = Object.entries(overrides.headers).map(([name, value]) => ({ name, value: String(value) }));
+        }
+        settled = true;
+        await this.#safeSend('Fetch.continueRequest', req);
+      };
+      const abortRequest = async (errorCode = 'failed') => {
+        if (settled) return;
+        const errorReason = abortErrorMap[String(errorCode).toLowerCase()] ?? 'Failed';
+        settled = true;
+        await this.#safeSend('Fetch.failRequest', { requestId, errorReason });
+      };
+      const fulfillRequest = async ({ status = 200, headers = {}, contentType, body = '', json } = {}) => {
+        if (settled) return;
+        const hdrs = { ...headers };
+        let payload = body;
+        if (json !== undefined) {
+          payload = JSON.stringify(json);
+          if (!Object.keys(hdrs).some(k => k.toLowerCase() === 'content-type')) hdrs['content-type'] = 'application/json';
+        }
+        if (contentType) {
+          for (const k of Object.keys(hdrs)) {
+            if (k.toLowerCase() === 'content-type') delete hdrs[k];
+          }
+          hdrs['content-type'] = contentType;
+        }
+        const responseHeaders = Object.entries(hdrs).map(([name, value]) => ({ name, value: String(value) }));
+        const raw = Buffer.isBuffer(payload) ? payload
+          : payload instanceof Uint8Array ? Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength)
+          : Buffer.from(String(payload));
+        const b64 = raw.toString('base64');
+        settled = true;
+        await this.#safeSend('Fetch.fulfillRequest', {
+          requestId, responseCode: status, responseHeaders, body: b64,
+        });
+      };
+
+      let idx = 0;
+      const runNext = async () => {
+        if (settled) return;
+        if (idx >= matching.length) {
+          await continueRequest();
+          return;
+        }
+        const entry = matching[idx++];
+        let fellBack = false;
+        const route = {
+          request: () => reqObj,
+          abort: abortRequest,
+          continue: continueRequest,
+          fulfill: fulfillRequest,
+          fallback: async () => {
+            if (settled || fellBack) return;
+            fellBack = true;
+            await runNext();
+          },
+        };
+        try {
+          await entry.handler(route, reqObj);
+        } catch (err) {
+          if (this.listenerCount('pageerror') > 0) this.emit('pageerror', err);
+          if (!settled) await abortRequest('failed');
+          return;
+        }
+        if (!settled && !fellBack) await continueRequest();
+      };
+      await runNext();
+    } catch {
+      if (!settled) await this.#safeSend('Fetch.failRequest', { requestId, errorReason: 'Failed' });
+    }
+  }
+
+  #syncFetchState() {
+    const run = async () => {
+      if (this.isClosed()) return;
+      const want = this.#routes.length > 0;
+      if (want && !this.#fetchEnabled) {
+        await super.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
+        this.#fetchEnabled = true;
+      } else if (!want && this.#fetchEnabled) {
+        await this.#safeSend('Fetch.disable', {});
+        this.#fetchEnabled = false;
+      }
+    };
+    const next = this.#fetchSync.then(run, run);
+    this.#fetchSync = next.catch(() => {});
+    return next;
+  }
+
+  async route(pattern, handler) {
+    if (typeof handler !== 'function') throw new TypeError('Route handler must be a function');
+    const entry = { pattern, handler };
+    this.#routes.push(entry);
+    try {
+      await this.#syncFetchState();
+    } catch (error) {
+      const i = this.#routes.indexOf(entry);
+      if (i >= 0) this.#routes.splice(i, 1);
+      throw error;
+    }
+  }
+
+  async unroute(pattern, handler) {
+    this.#routes = this.#routes.filter(r => !sameRoutePattern(r.pattern, pattern) || (handler && r.handler !== handler));
+    await this.#syncFetchState();
+  }
+
   send(method, params) {
     this.signal?.throwIfAborted();
     return super.send(method, params);
@@ -469,13 +899,14 @@ export class Page extends DirectPage {
   }
 
   async inspect(args, { returnByValue = true, userGesture = true } = {}) {
+    const payload = this.#motionPromise ? { ...args, motionEv: this.#motionEv } : args;
     for (let attempt = 0; ; attempt++) {
       const inspector = this.#inspector ??= this.#installInspector();
       let response;
       try {
         response = await this.send('Runtime.callFunctionOn', {
           objectId: await inspector, functionDeclaration: callInspector,
-          arguments: [{ value: args }], awaitPromise: true, returnByValue, userGesture,
+          arguments: [{ value: payload }], awaitPromise: true, returnByValue, userGesture,
         });
       } catch (error) {
         if (this.#inspector === inspector) this.#inspector = undefined;
@@ -500,6 +931,8 @@ export class Page extends DirectPage {
 
   async addInitScript(script, arg) {
     if (typeof script === 'object') script = script.content ?? await readFile(script.path, 'utf8');
+    // Ensure motion tracker registers BEFORE user init scripts so their timers/rAFs are tracked too
+    await this.#ensureMotionTracker().catch(() => {});
     await this.send('Page.addScriptToEvaluateOnNewDocument', { source: scriptSource(script, arg) });
   }
 
@@ -516,20 +949,33 @@ export class Page extends DirectPage {
 
   setContent(html, { timeout = this.options.timeout } = {}) {
     return this.trackStep('page.setContent()', async () => {
-      await this.evaluate((html) => {
+      const state = await this.evaluate((html) => {
         document.open();
         document.write(html);
         document.close();
+        return document.readyState;
       }, html);
-      await poll(async () => await this.evaluate('document.readyState') === 'complete' || undefined,
-        timeout, 'Timed out waiting for page content to load', this.signal);
+      if (state !== 'complete') {
+        await poll(async () => await this.evaluate('document.readyState') === 'complete' || undefined,
+          timeout, 'Timed out waiting for page content to load', this.signal);
+      }
     });
   }
 
   goto(url, { timeout = this.options.timeout } = {}) {
-    return this.trackStep('page.goto()', () =>
-      super.goto(this.options.baseURL ? new URL(url, this.options.baseURL).href : url, { timeout }));
+    const targetUrl = this.options.baseURL ? new URL(url, this.options.baseURL).href : url;
+    return this.trackStep('page.goto()', async () => {
+      if (this.#isChromium()) {
+        // Pipeline zero-global motion tracker right before Page.navigate (0 extra RTTs, runs from byte 0).
+        const install = this.#ensureMotionTracker().catch(() => {});
+        await Promise.all([install, super.goto(targetUrl, { timeout })]);
+        return;
+      }
+      await super.goto(targetUrl, { timeout });
+    });
   }
+
+  releaseObjectSafe(objectId) { return this.#safeRelease(objectId); }
 
   reload(options) { return this.trackStep('page.reload()', () => super.reload(options)); }
 
@@ -730,6 +1176,35 @@ export class Locator {
     return this.#step('press', async step => {
       await this.#find('focus', undefined, options, step);
       await this.page.press(key);
+    });
+  }
+
+  setInputFiles(files, { timeout = this.page.options.timeout } = {}) {
+    return this.#step('setInputFiles', async step => {
+      const rawList = Array.isArray(files) ? files : [files];
+      const list = rawList.map(p => {
+        if (typeof p !== 'string' || !p.trim()) {
+          throw new TypeError('setInputFiles requires non-empty string file paths');
+        }
+        return resolvePath(p);
+      });
+      for (const filePath of list) {
+        const info = await stat(filePath);
+        if (!info.isFile()) throw new Error('Upload path is not a regular file: ' + filePath);
+      }
+      const element = await poll(async () => {
+        const result = await this.page.inspect({ selectors: this.selectors, operation: 'fileInput', value: list.length }, {
+          returnByValue: false, userGesture: false,
+        });
+        if (result.objectId) return result;
+        this.#unique({ count: result.value });
+        step.reason = 'element not found';
+      }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + step.reason, this.page.signal);
+      try {
+        await this.page.send('DOM.setFileInputFiles', { objectId: element.objectId, files: list });
+      } finally {
+        await this.page.releaseObjectSafe(element.objectId);
+      }
     });
   }
 

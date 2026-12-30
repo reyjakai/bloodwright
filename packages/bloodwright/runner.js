@@ -497,7 +497,11 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
       browser: () => browserValue,
       async newPage() {
         const page = await Page.create(
-          client, browserContextId, { timeout, sharedBrowser: !!sharedBrowser, ...pageOptions }, () => runtime.getStore(),
+          client, browserContextId, {
+            timeout, sharedBrowser: !!sharedBrowser,
+            engine: launchOptions.engine, executablePath: launchOptions.executablePath,
+            ...pageOptions,
+          }, () => runtime.getStore(),
         );
         pages.add(page);
         page.context = () => context;

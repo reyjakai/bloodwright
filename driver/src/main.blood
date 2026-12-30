@@ -41,7 +41,7 @@ pub shareable extern service BwIpc {
     fn run_daemon(daemon_dir: [u8], idle_timeout_ms: i32, warm: i32) -> i32 = "bw_run_daemon"
 }
 
-const APP_VERSION: str = "0.5.0"
+const APP_VERSION: str = "0.6.0"
 
 @derive(std.Json)
 priv struct Version {
@@ -228,6 +228,54 @@ priv struct SessionStVal {
 @derive(std.Json)
 priv struct SessionStEnv {
     priv result: SessionStVal
+}
+
+@derive(std.Json)
+priv struct RouteItem {
+    priv id: i64
+    priv urlPattern: str
+    priv mode: str
+}
+
+@derive(std.Json)
+priv struct RouteVal {
+    priv count: i64
+    priv blockAssets: bool
+    priv routes: Vec<RouteItem>
+}
+
+@derive(std.Json)
+priv struct RouteEnv {
+    priv result: RouteVal
+}
+
+@derive(std.Json)
+priv struct DialogItem {
+    priv type: str
+    priv message: str
+    priv accepted: bool
+}
+
+@derive(std.Json)
+priv struct DialogVal {
+    priv count: i64
+    priv dialogs: Vec<DialogItem>
+}
+
+@derive(std.Json)
+priv struct DialogEnv {
+    priv result: DialogVal
+}
+
+@derive(std.Json)
+priv struct UploadVal {
+    priv ok: bool
+    priv files: i64
+}
+
+@derive(std.Json)
+priv struct UploadEnv {
+    priv result: UploadVal
 }
 
 priv fn write_out(s: str) needs { BwIpc } {
@@ -531,6 +579,17 @@ priv fn build_params(
     diff: bool,
     interactive: bool,
     full_page: bool,
+    annotate: bool,
+    block_assets: bool,
+    route_mode: str,
+    route_body: str,
+    route_ctype: str,
+    route_rtype: str,
+    route_status: i32,
+    dialog_accept_set: bool,
+    dialog_accept: bool,
+    dialog_prompt: str,
+    dialog_reset: bool,
     level: str,
     net_filter: str,
     clear_ring: bool,
@@ -552,11 +611,54 @@ priv fn build_params(
         if !engine.is_empty() { fields.push("\"engine\":${json_quote(engine)}") }
         if !wait_until.is_empty() { fields.push("\"waitUntil\":${json_quote(wait_until)}") }
         if headed { fields.push("\"headless\":false") }
+        if block_assets { fields.push("\"blockAssets\":true") }
         if !cdp_url.is_empty() { fields.push("\"cdpUrl\":${json_quote(cdp_url)}") }
         if !profile.is_empty() {
             let rp = resolve_profile_arg(profile)
             fields.push("\"profile\":${json_quote(rp)}")
         }
+    } else if method == "route" {
+        if pos.len() >= 1u64 {
+            let act = pos[0u64]
+            if act == "list" || act == "clear" {
+                fields.push("\"action\":${json_quote(act)}")
+            } else if act == "remove" {
+                fields.push("\"action\":\"remove\"")
+                if pos.len() >= 2u64 {
+                    if is_nonneg_int_str(pos[1u64]) { fields.push("\"id\":${pos[1u64]}") }
+                    else { fields.push("\"urlPattern\":${json_quote(pos[1u64])}") }
+                }
+            } else if act == "add" && pos.len() >= 2u64 {
+                fields.push("\"action\":\"add\"")
+                fields.push("\"urlPattern\":${json_quote(pos[1u64])}")
+            } else {
+                fields.push("\"action\":\"add\"")
+                fields.push("\"urlPattern\":${json_quote(act)}")
+            }
+        }
+        if !route_mode.is_empty() { fields.push("\"mode\":${json_quote(route_mode)}") }
+        if !route_body.is_empty() { fields.push("\"body\":${json_quote(route_body)}") }
+        if !route_ctype.is_empty() { fields.push("\"contentType\":${json_quote(route_ctype)}") }
+        if !route_rtype.is_empty() { fields.push("\"resourceType\":${json_quote(route_rtype)}") }
+        if route_status > 0 { fields.push("\"status\":${route_status}") }
+        if block_assets { fields.push("\"blockAssets\":true") }
+    } else if method == "dialog" {
+        if pos.len() >= 1u64 { fields.push("\"action\":${json_quote(pos[0u64])}") }
+        if dialog_accept_set { fields.push(if dialog_accept { "\"accept\":true" } else { "\"accept\":false" }) }
+        if !dialog_prompt.is_empty() { fields.push("\"promptText\":${json_quote(dialog_prompt)}") }
+        if dialog_reset { fields.push("\"reset\":true") }
+        if clear_ring { fields.push("\"clear\":true") }
+    } else if method == "upload" {
+        if pos.len() >= 1u64 { fields.push("\"target\":${json_quote(pos[0u64])}") }
+        let farr: str = "["
+        let fi: u64 = 1u64
+        while fi < pos.len() {
+            let ap = resolve_abs(pos[fi])
+            if fi > 1u64 { farr = "${farr},${json_quote(ap)}" }
+            else { farr = "${farr}${json_quote(ap)}" }
+            fi += 1u64
+        }
+        fields.push("\"files\":${farr}]")
     } else if method == "reload" {
         if !wait_until.is_empty() { fields.push("\"waitUntil\":${json_quote(wait_until)}") }
     } else if method == "snapshot" {
@@ -602,6 +704,7 @@ priv fn build_params(
             fields.push("\"path\":${json_quote(ap)}")
         }
         if full_page { fields.push("\"fullPage\":true") }
+        if annotate { fields.push("\"annotate\":true") }
     } else if method == "newTab" {
         if pos.len() >= 1u64 { fields.push("\"url\":${json_quote(pos[0u64])}") }
     } else if method == "switchTab" || method == "closeTab" {
@@ -719,6 +822,40 @@ priv fn format_human(method: str, resp: str) -> str {
             }
             return out
         }
+    } else if method == "route" {
+        if (try std.json.decode<RouteEnv>(resp)) is .Ok(v) {
+            if v.result.routes.is_empty() {
+                if v.result.blockAssets { return "(0 custom routes; blockAssets=true)" }
+                return "(no routes)"
+            }
+            let out: str = ""
+            let i: u64 = 0u64
+            while i < v.result.routes.len() {
+                let r = v.result.routes[i]
+                let line = "#${r.id} [${r.mode}] ${r.urlPattern}"
+                out = if i == 0u64 { line } else { "${out}\n${line}" }
+                i += 1u64
+            }
+            return out
+        }
+    } else if method == "dialog" {
+        if (try std.json.decode<DialogEnv>(resp)) is .Ok(v) {
+            if v.result.dialogs.is_empty() { return "(no dialogs)" }
+            let out: str = ""
+            let i: u64 = 0u64
+            while i < v.result.dialogs.len() {
+                let d = v.result.dialogs[i]
+                let act = if d.accepted { "accepted" } else { "dismissed" }
+                let line = "[${d.type}] (${act}) ${d.message}"
+                out = if i == 0u64 { line } else { "${out}\n${line}" }
+                i += 1u64
+            }
+            return out
+        }
+    } else if method == "upload" {
+        if (try std.json.decode<UploadEnv>(resp)) is .Ok(v) {
+            return "Uploaded ${v.result.files} file(s)"
+        }
     } else if method == "batch" {
         if (try std.json.decode<BatchEnv>(resp)) is .Ok(v) {
             if v.result.ok {
@@ -798,12 +935,23 @@ pub fn main() -> u8
         let coord_y: str = ""
         let level: str = ""
         let net_filter: str = ""
+        let route_mode: str = ""
+        let route_body: str = ""
+        let route_ctype: str = ""
+        let route_rtype: str = ""
+        let route_status: i32 = 0
+        let dialog_accept: bool = false
+        let dialog_dismiss: bool = false
+        let dialog_prompt: str = ""
+        let dialog_reset: bool = false
         let json_out: bool = false
         let headed: bool = false
         let force_click: bool = false
         let diff: bool = false
         let interactive: bool = false
         let full_page: bool = false
+        let annotate: bool = false
+        let block_assets: bool = false
         let warm_mode: bool = false
         let clear_ring: bool = false
         let continue_on_err: bool = false
@@ -825,12 +973,43 @@ pub fn main() -> u8
             else if a == "--diff" || a == "-d" { diff = true }
             else if a == "--interactive" || a == "-i" { interactive = true }
             else if a == "--full-page" { full_page = true }
+            else if a == "--annotate" { annotate = true }
+            else if a == "--block-assets" { block_assets = true }
+            else if a == "--accept" { dialog_accept = true }
+            else if a == "--dismiss" { dialog_dismiss = true }
+            else if a == "--reset" { dialog_reset = true }
             else if a == "--no-sandbox" { no_sandbox = true }
             else if a == "--warm" { warm_mode = true }
             else if a == "--clear" { clear_ring = true }
             else if a == "--errors" { net_filter = "errors" }
             else if a == "--continue-on-error" { continue_on_err = true }
-            else if a == "--profile" {
+            else if a == "--mode" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --mode\n"); return 1u8 }
+                i += 1u64; route_mode = raw_args[i].clone()
+                if route_mode != "abort" && route_mode != "fulfill" {
+                    write_err("bloodwright: Invalid --mode value: ${route_mode} (expected abort or fulfill)\n")
+                    return 1u8
+                }
+            } else if a == "--body" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --body\n"); return 1u8 }
+                i += 1u64; route_body = raw_args[i].clone()
+            } else if a == "--content-type" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --content-type\n"); return 1u8 }
+                i += 1u64; route_ctype = raw_args[i].clone()
+            } else if a == "--resource-type" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --resource-type\n"); return 1u8 }
+                i += 1u64; route_rtype = raw_args[i].clone()
+            } else if a == "--status" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --status\n"); return 1u8 }
+                i += 1u64
+                if !is_nonneg_int_str(raw_args[i]) { write_err("bloodwright: Invalid --status value\n"); return 1u8 }
+                let sv: u64 = std.num.parse_u64(raw_args[i]) ?? 0u64
+                if sv < 100u64 || sv > 599u64 { write_err("bloodwright: Invalid --status value (100..599)\n"); return 1u8 }
+                route_status = sv.to_i32()
+            } else if a == "--prompt" {
+                if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --prompt\n"); return 1u8 }
+                i += 1u64; dialog_prompt = raw_args[i].clone()
+            } else if a == "--profile" {
                 if i + 1u64 >= raw_args.len() { write_err("bloodwright: Missing value for --profile\n"); return 1u8 }
                 i += 1u64; profile = raw_args[i].clone()
             } else if a == "--frame" {
@@ -937,7 +1116,7 @@ pub fn main() -> u8
         }
 
         if want_help || (pos.is_empty() && !want_ver) {
-            write_out("Usage: bloodwright [options] <command>\n  open [--profile <name|dir>] [--headed] | snapshot [--frame <f>] | frames\n  click [--force] [--x N --y N] [--frame <f>] | hover | fill | type | press | select | text\n  eval <expr|-|--file path> [--frame <f>] | screenshot | console | network | run <steps.json|->\n  back | forward | reload | tabs | tab new|switch|close | wait | status | sessions | close\n  daemon start [--warm]|stop|status | probe [--no-sandbox] | mcp [--warm] [--profile <name|dir>] | test\n")
+            write_out("Usage: bloodwright [options] <command>\n  open [--profile <name|dir>] [--headed] [--block-assets] | snapshot [--frame <f>] | frames\n  click [--force] [--x N --y N] [--frame <f>] | hover | fill | type | press | select | text\n  eval <expr|-|--file path> [--frame <f>] | screenshot [--full-page] [--annotate] | upload <target> <file...>\n  route [add <pat>|remove <id|pat>|clear|list] | dialog [list|clear|configure --accept|--dismiss] | console | network | run <steps.json|->\n  back | forward | reload | tabs | tab new|switch|close | wait | status | sessions | close\n  daemon start [--warm]|stop|status | probe [--no-sandbox] | mcp [--warm] [--profile <name|dir>] | test\n")
             return 0u8
         }
         if want_ver {
@@ -958,7 +1137,7 @@ pub fn main() -> u8
                 write_err("bloodwright: mcp does not accept positional arguments\n")
                 return 1u8
             }
-            if diff || interactive || full_page || no_sandbox || force_click || !frame_spec.is_empty() || !eval_file.is_empty() || !coord_x.is_empty() || !coord_y.is_empty() || !wait_until.is_empty() || !daemon_dir.is_empty() || json_out || !level.is_empty() || !net_filter.is_empty() || clear_ring || ring_limit > 0 || continue_on_err {
+            if diff || interactive || full_page || annotate || block_assets || !route_mode.is_empty() || !route_body.is_empty() || !route_ctype.is_empty() || !route_rtype.is_empty() || route_status > 0 || dialog_accept || dialog_dismiss || !dialog_prompt.is_empty() || dialog_reset || no_sandbox || force_click || !frame_spec.is_empty() || !eval_file.is_empty() || !coord_x.is_empty() || !coord_y.is_empty() || !wait_until.is_empty() || !daemon_dir.is_empty() || json_out || !level.is_empty() || !net_filter.is_empty() || clear_ring || ring_limit > 0 || continue_on_err {
                 write_err("bloodwright: Invalid option for mcp\n")
                 return 1u8
             }
@@ -999,7 +1178,7 @@ pub fn main() -> u8
             method = "listSessions"
         } else if verb == "run" {
             method = "batch"
-        } else if verb != "open" && verb != "snapshot" && verb != "frames" && verb != "click" && verb != "fill" && verb != "type" && verb != "press" && verb != "hover" && verb != "select" && verb != "text" && verb != "eval" && verb != "screenshot" && verb != "back" && verb != "forward" && verb != "reload" && verb != "tabs" && verb != "wait" && verb != "status" && verb != "close" && verb != "console" && verb != "network" {
+        } else if verb != "open" && verb != "snapshot" && verb != "frames" && verb != "click" && verb != "fill" && verb != "type" && verb != "press" && verb != "hover" && verb != "select" && verb != "text" && verb != "eval" && verb != "screenshot" && verb != "back" && verb != "forward" && verb != "reload" && verb != "tabs" && verb != "wait" && verb != "status" && verb != "close" && verb != "console" && verb != "network" && verb != "route" && verb != "dialog" && verb != "upload" {
             write_err("bloodwright: Unknown command: ${verb}\n")
             return 1u8
         }
@@ -1033,7 +1212,7 @@ pub fn main() -> u8
             write_err("bloodwright: --x and --y must both be provided together\n")
             return 1u8
         }
-        if !frame_spec.is_empty() && method != "snapshot" && method != "click" && method != "hover" && method != "fill" && method != "type" && method != "press" && method != "select" && method != "text" && method != "eval" && method != "wait" {
+        if !frame_spec.is_empty() && method != "snapshot" && method != "click" && method != "hover" && method != "fill" && method != "type" && method != "press" && method != "select" && method != "text" && method != "eval" && method != "wait" && method != "upload" {
             write_err("bloodwright: --frame is not valid for ${method}\n")
             return 1u8
         }
@@ -1045,8 +1224,36 @@ pub fn main() -> u8
             write_err("bloodwright: --filter and --errors are only valid for network\n")
             return 1u8
         }
-        if (clear_ring || ring_limit > 0) && method != "console" && method != "network" {
-            write_err("bloodwright: --clear and --limit are only valid for console or network\n")
+        if clear_ring && method != "console" && method != "network" && method != "dialog" {
+            write_err("bloodwright: --clear is only valid for console, network, or dialog\n")
+            return 1u8
+        }
+        if ring_limit > 0 && method != "console" && method != "network" {
+            write_err("bloodwright: --limit is only valid for console or network\n")
+            return 1u8
+        }
+        if (annotate || full_page) && method != "screenshot" {
+            write_err("bloodwright: --full-page and --annotate are only valid for screenshot\n")
+            return 1u8
+        }
+        if block_assets && method != "open" && method != "route" {
+            write_err("bloodwright: --block-assets is only valid for open or route\n")
+            return 1u8
+        }
+        if (!route_mode.is_empty() || !route_body.is_empty() || !route_ctype.is_empty() || !route_rtype.is_empty() || route_status > 0) && method != "route" {
+            write_err("bloodwright: route options are only valid for route\n")
+            return 1u8
+        }
+        if (dialog_accept || dialog_dismiss || !dialog_prompt.is_empty() || dialog_reset) && method != "dialog" {
+            write_err("bloodwright: dialog options are only valid for dialog\n")
+            return 1u8
+        }
+        if dialog_accept && dialog_dismiss {
+            write_err("bloodwright: --accept and --dismiss cannot be used together\n")
+            return 1u8
+        }
+        if dialog_reset && (dialog_accept || dialog_dismiss || !dialog_prompt.is_empty()) {
+            write_err("bloodwright: --reset cannot be combined with --accept, --dismiss, or --prompt\n")
             return 1u8
         }
         if continue_on_err && method != "batch" {
@@ -1055,10 +1262,6 @@ pub fn main() -> u8
         }
         if (diff || interactive) && method != "snapshot" {
             write_err("bloodwright: --diff and --interactive are only valid for snapshot\n")
-            return 1u8
-        }
-        if full_page && method != "screenshot" {
-            write_err("bloodwright: --full-page is only valid for screenshot\n")
             return 1u8
         }
         if (headed || !engine.is_empty() || !cdp_url.is_empty()) && method != "open" {
@@ -1125,6 +1328,37 @@ pub fn main() -> u8
         } else if method == "press" && (cmd_args.len() < 1u64 || cmd_args.len() > 2u64) {
             write_err("bloodwright: press requires 1 or 2 arguments\n")
             return 1u8
+        } else if method == "upload" && cmd_args.len() < 1u64 {
+            write_err("bloodwright: upload requires a target selector and zero or more file paths\n")
+            return 1u8
+        } else if method == "route" {
+            if cmd_args.len() > 2u64 {
+                write_err("bloodwright: route accepts at most 2 positional arguments\n")
+                return 1u8
+            }
+            if cmd_args.len() == 1u64 {
+                let a0 = cmd_args[0u64]
+                if a0 == "add" || a0 == "remove" {
+                    write_err("bloodwright: route ${a0} requires a pattern or id argument\n")
+                    return 1u8
+                }
+            } else if cmd_args.len() == 2u64 {
+                let a0 = cmd_args[0u64]
+                if a0 != "add" && a0 != "remove" {
+                    write_err("bloodwright: Invalid route subcommand '${a0}' with extra argument\n")
+                    return 1u8
+                }
+                if a0 == "remove" && is_nonneg_int_str(cmd_args[1u64]) {
+                    let rid: u64 = std.num.parse_u64(cmd_args[1u64]) ?? 0u64
+                    if rid == 0u64 {
+                        write_err("bloodwright: route remove id must be >= 1\n")
+                        return 1u8
+                    }
+                }
+            }
+        } else if method == "dialog" && cmd_args.len() > 1u64 {
+            write_err("bloodwright: dialog accepts at most 1 positional argument\n")
+            return 1u8
         } else if (method == "text" || method == "screenshot" || method == "newTab") && cmd_args.len() > 1u64 {
             write_err("bloodwright: ${method} accepts at most 1 argument\n")
             return 1u8
@@ -1183,7 +1417,8 @@ pub fn main() -> u8
             }
             read_last_resp(flen)
         } else {
-            build_params(rpc_method, cmd_args.view_of(), session, engine, wait_until, headed, cdp_url, profile, frame_spec, force_click, coord_x, coord_y, diff, interactive, full_page, level, net_filter, clear_ring, ring_limit, eff_to)
+            let dialog_accept_set: bool = dialog_accept || dialog_dismiss
+            build_params(rpc_method, cmd_args.view_of(), session, engine, wait_until, headed, cdp_url, profile, frame_spec, force_click, coord_x, coord_y, diff, interactive, full_page, annotate, block_assets, route_mode, route_body, route_ctype, route_rtype, route_status, dialog_accept_set, dialog_accept, dialog_prompt, dialog_reset, level, net_filter, clear_ring, ring_limit, eff_to)
         }
 
         let db = std.bytes.of_str(ddir)

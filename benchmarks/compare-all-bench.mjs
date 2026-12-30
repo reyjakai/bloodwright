@@ -4,7 +4,7 @@
 //   Playwright (@playwright/mcp, playwright-api, @playwright/test)
 //   vs Thimorrow/bloodwright (latest main ec84778c: named MCP, browser_step batch, parallel test runner)
 //   vs raihankhan-rk/bloodwright (latest v0.4.0 07fca3a1: MCP, fused batch MCP, parallel test runner)
-//   vs reyjakai/bloodwright v0.5.0 (native cold MCP, --warm MCP, browser_batch, shared-Chrome test runner)
+//   vs reyjakai/bloodwright v0.6.0 (native cold MCP, --warm MCP, browser_batch, shared-Chrome test runner)
 
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
@@ -904,9 +904,9 @@ try {
       { name: 'raihankhan-mcp', fn: t => runBwStyleMcpTask(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
       { name: 'raihankhan-batch', fn: t => runRaihankhanBatchTask(bwEnv, srv.base, t) },
       { name: 'playwright-api', fn: t => runPlaywrightApiTask(srv.base, t) },
-      { name: 'v0.5.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
-      { name: 'v0.5.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
-      { name: 'v0.5.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
+      { name: 'v0.6.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
+      { name: 'v0.6.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
+      { name: 'v0.6.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
     ];
 
     for (const task of tasks) {
@@ -980,14 +980,14 @@ try {
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.5.0',
+          name: 'reyjakai/bloodwright v0.6.0',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.5.0 (--share-browser)',
+          name: 'reyjakai/bloodwright v0.6.0 (--share-browser)',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--share-browser', '--executable-path', CHROME, specDir],
           cwd: specDir,

@@ -155,7 +155,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.equal(init.result.serverInfo.name, 'bloodwright');
 
       const listed = await mcp.rpc('tools/list', {});
-      assert.equal(listed.result.tools.length, 24);
+      assert.equal(listed.result.tools.length, 27);
       const openTool = listed.result.tools.find(t => t.name === 'browser_open');
       assert.deepEqual(openTool.inputSchema.properties.waitUntil.enum, ['load', 'domcontentloaded', 'commit']);
       assert.equal(openTool.inputSchema.additionalProperties, false);
@@ -601,7 +601,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
       const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
       assert.equal(i1.result.protocolVersion, '2025-11-25');
-      assert.equal(i1.result.serverInfo.version, '0.5.0');
+      assert.equal(i1.result.serverInfo.version, '0.6.0');
       const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
       assert.equal(i2.result.protocolVersion, '2025-06-18');
       const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
@@ -821,7 +821,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir, BLOODWRIGHT_WARM: '1' });
       try {
         const init = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
-        assert.equal(init.result.serverInfo.version, '0.5.0');
+        assert.equal(init.result.serverInfo.version, '0.6.0');
         // Allow standby Chromium to finish pre-warming
         await new Promise(r => setTimeout(r, 600));
 
@@ -1607,6 +1607,176 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const navObj = JSON.parse(navClick.content[0].text);
       assert.equal(navObj.ok, true);
       assert.equal(typeof navObj.snapshot, 'string');
+
+      await mcp.callTool('browser_close', {});
+    } finally {
+      await mcp.stop();
+      await new Promise(r => srv.close(r));
+    }
+  });
+
+  it('exercises v0.6.0 zero-rAF motion tracker, browser_route, browser_dialog, browser_upload, and annotated screenshots', async (t) => {
+    const outDir = await mkdtemp(join(tmpdir(), 'bw-v060-out-'));
+    const outsideDir = await mkdtemp(join(tmpdir(), 'bw-v060-outside-'));
+    t.after(async () => {
+      await rm(outDir, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    });
+    const sampleFile = join(outDir, 'hello.txt');
+    const outsideFile = join(outsideDir, 'secret.txt');
+    await writeFile(sampleFile, 'bloodwright-v0.6.0-upload');
+    await writeFile(outsideFile, 'do-not-read');
+
+    let blockedHits = 0;
+    const srv = createServer((req, res) => {
+      if (req.url === '/tracker.js') {
+        blockedHits++;
+        res.writeHead(200, { 'content-type': 'application/javascript' });
+        res.end('window.__trackerRan = true;');
+        return;
+      }
+      if (req.url === '/api/data') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"source":"real"}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><head><title>v0.6.0 Suite</title></head><body>
+        <div><button id="static-btn" onclick="window.__staticClicks=(window.__staticClicks||0)+1">Static</button></div>
+        <div><button id="timeout-anim" style="position:relative;left:0" onclick="window.__toSettled=window.__toDone">Chained Timeout</button></div>
+        <div><button id="alert-btn" onclick="alert('hi-alert'); window.__confirmRes=confirm('ok?'); window.__promptRes=prompt('who?','guest');">Dialogs</button></div>
+        <div><input id="file-in" type="file" onchange="window.__uploaded=[...this.files].map(f=>f.name)"></div>
+        <div id="api-out"></div>
+        <script>
+          window.__toDone = false;
+          let step = 0;
+          function moveTo() {
+            step++;
+            document.getElementById('timeout-anim').style.left = (step * 15) + 'px';
+            if (step < 5) setTimeout(moveTo, 12);
+            else window.__toDone = true;
+          }
+          window.__startChainedTimeout = () => { step = 0; window.__toDone = false; setTimeout(moveTo, 12); };
+          window.__fetchApi = async () => {
+            const r = await fetch('/api/data');
+            const j = await r.json();
+            document.getElementById('api-out').textContent = j.source + ':' + r.status;
+          };
+          window.__loadTracker = () => new Promise(resolve => {
+            const s = document.createElement('script');
+            s.src = '/tracker.js';
+            s.onload = () => resolve('loaded');
+            s.onerror = () => resolve('blocked');
+            document.head.appendChild(s);
+          });
+        </script>
+      </body></html>`);
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir }, ['--engine', 'chromium', '--timeout', '5000']);
+    try {
+      await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
+      const opened = await mcp.callTool('browser_open', { url: base + '/', snapshot: 'full' });
+      assert.notEqual(opened.isError, true);
+
+      // 1. Zero-global verification: motion tracker exposes ZERO properties on window
+      const leaked = JSON.parse((await mcp.callTool('browser_eval', {
+        expression: 'Reflect.ownKeys(window).filter(k => String(k).includes("__bw"))'
+      })).content[0].text).value;
+      assert.deepEqual(leaked, []);
+
+      // 2. Fast static click + chained setTimeout(12ms) animation safety!
+      assert.equal((await mcp.callTool('browser_click', { target: '#static-btn' })).content[0].text, 'OK');
+      assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__staticClicks' })).content[0].text).value, 1);
+
+      await mcp.callTool('browser_eval', { expression: 'window.__startChainedTimeout()' });
+      assert.equal((await mcp.callTool('browser_click', { target: '#timeout-anim' })).content[0].text, 'OK');
+      assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__toSettled' })).content[0].text).value, true);
+
+      // 3. browser_route: pure abort (Network.setBlockedURLs) + fulfill JSON mock + LIFO over blockAssets + CRLF/bounds security
+      const crlfBad = await mcp.callTool('browser_route', {
+        action: 'add', urlPattern: '*/api/*', mode: 'fulfill', contentType: 'text/plain\r\nX-Evil: 1', body: 'x'
+      });
+      assert.equal(crlfBad.isError, true);
+      const idBad = await mcp.callTool('browser_route', { action: 'remove', id: 0 });
+      assert.equal(idBad.isError, true);
+      const stBad = await mcp.callTool('browser_route', { action: 'add', urlPattern: '*/x*', mode: 'fulfill', status: 999, body: 'x' });
+      assert.equal(stBad.isError, true);
+
+      const rAbort = JSON.parse((await mcp.callTool('browser_route', { action: 'add', urlPattern: '*tracker.js*', mode: 'abort', blockAssets: true })).content[0].text);
+      assert.ok(rAbort.id >= 1);
+      const rFulfill = JSON.parse((await mcp.callTool('browser_route', {
+        action: 'add', urlPattern: '*/api/data*', mode: 'fulfill', status: 201,
+        contentType: 'application/json', body: '{"source":"mocked"}'
+      })).content[0].text);
+      assert.equal(rFulfill.count, 2);
+
+      // LIFO precedence: newer fulfill mock on *.png overrides blockAssets!
+      await mcp.callTool('browser_route', {
+        action: 'add', urlPattern: '*/mock-logo.png*', mode: 'fulfill', status: 200,
+        contentType: 'text/plain', body: 'png-mock-ok'
+      });
+      const pngBody = JSON.parse((await mcp.callTool('browser_eval', {
+        expression: '(async () => (await fetch("/mock-logo.png")).text())()'
+      })).content[0].text).value;
+      assert.equal(pngBody, 'png-mock-ok');
+
+      const trRes = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__loadTracker()' })).content[0].text).value;
+      assert.equal(trRes, 'blocked');
+      assert.equal(blockedHits, 0);
+
+      await mcp.callTool('browser_eval', { expression: 'window.__fetchApi()' });
+      assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'document.getElementById("api-out").textContent' })).content[0].text).value, 'mocked:201');
+
+      const rClr = JSON.parse((await mcp.callTool('browser_route', { action: 'clear' })).content[0].text);
+      assert.equal(rClr.count, 0);
+      await mcp.callTool('browser_eval', { expression: 'window.__fetchApi()' });
+      assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'document.getElementById("api-out").textContent' })).content[0].text).value, 'real:200');
+
+      // 4. browser_dialog: conflict check + configure accept + promptText, trigger alert/confirm/prompt, inspect ring buffer
+      const dlgConflict = await mcp.callTool('browser_dialog', { reset: true, accept: true });
+      assert.equal(dlgConflict.isError, true);
+      const cfgDlg = JSON.parse((await mcp.callTool('browser_dialog', { action: 'configure', accept: true, promptText: 'Ada' })).content[0].text);
+      assert.equal(cfgDlg.policy.custom, true);
+      assert.equal(cfgDlg.policy.accept, true);
+      assert.equal((await mcp.callTool('browser_click', { target: '#alert-btn' })).content[0].text, 'OK');
+      const dlgRes = JSON.parse((await mcp.callTool('browser_eval', { expression: '({ c: window.__confirmRes, p: window.__promptRes })' })).content[0].text).value;
+      assert.deepEqual(dlgRes, { c: true, p: 'Ada' });
+      const dlgList = JSON.parse((await mcp.callTool('browser_dialog', { action: 'list', clear: true })).content[0].text);
+      assert.equal(dlgList.count, 3);
+      assert.deepEqual(dlgList.dialogs.map(d => [d.type, d.message]), [['alert', 'hi-alert'], ['confirm', 'ok?'], ['prompt', 'who?']]);
+      const dlgAfter = JSON.parse((await mcp.callTool('browser_dialog', { action: 'list' })).content[0].text);
+      assert.equal(dlgAfter.count, 0);
+
+      // 5. browser_upload: allowed file works, empty clears, missing file does not leak host path, outside-dir & DOS device rejected
+      const upOk = JSON.parse((await mcp.callTool('browser_upload', { target: '#file-in', files: [sampleFile] })).content[0].text);
+      assert.equal(upOk.ok, true);
+      assert.equal(upOk.files, 1);
+      assert.deepEqual(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__uploaded' })).content[0].text).value, ['hello.txt']);
+      const upClr = JSON.parse((await mcp.callTool('browser_upload', { target: '#file-in', files: [] })).content[0].text);
+      assert.equal(upClr.ok, true);
+      assert.equal(upClr.files, 0);
+      const upMiss = await mcp.callTool('browser_upload', { target: '#file-in', files: [join(outDir, 'no-such-file.txt')] });
+      assert.equal(upMiss.isError, true);
+      assert.ok(!upMiss.content[0].text.includes(outDir), 'Missing upload error must not leak host directory');
+      const upEsc = await mcp.callTool('browser_upload', { target: '#file-in', files: [outsideFile] });
+      assert.equal(upEsc.isError, true);
+      assert.match(upEsc.content[0].text, /MCP output directory/i);
+      if (process.platform === 'win32') {
+        const upDos = await mcp.callTool('browser_upload', { target: '#file-in', files: [join(outDir, 'con .txt')] });
+        assert.equal(upDos.isError, true);
+      }
+
+      // 6. Set-of-Mark annotated screenshot (viewport + fullPage) + annotatedRefs metadata + zero DOM residue
+      const shotPath = join(outDir, 'annotated.png');
+      const shotRes = await mcp.callTool('browser_screenshot', { path: shotPath, annotate: true, fullPage: true });
+      assert.notEqual(shotRes.isError, true);
+      assert.match(shotRes.content[0].text, /Saved screenshot.*annotated \d+ refs/);
+      const pngBytes = await readFile(shotPath);
+      assert.deepEqual([...pngBytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+      const residue = JSON.parse((await mcp.callTool('browser_eval', { expression: 'Boolean(document.getElementById("__bw_som_overlay"))' })).content[0].text).value;
+      assert.equal(residue, false);
 
       await mcp.callTool('browser_close', {});
     } finally {

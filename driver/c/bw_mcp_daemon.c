@@ -61,7 +61,7 @@ static void bw_cv_broadcast(bw_cond_t *c) { pthread_cond_broadcast(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { pthread_cond_wait(c, m); }
 #endif
 
-#define BW_APP_VERSION "0.5.0"
+#define BW_APP_VERSION "0.6.0"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16
@@ -95,6 +95,7 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"cdpUrl\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"Existing Chrome DevTools Protocol HTTP or WebSocket endpoint URL to attach to.\"},"
   "\"headless\":{\"type\":\"boolean\",\"description\":\"Run the browser without a visible window (default true).\"},"
   "\"lowMemory\":{\"type\":\"boolean\",\"description\":\"Enable low-memory browser flags (default true).\"},"
+  "\"blockAssets\":{\"type\":\"boolean\",\"description\":\"Block images, fonts, media, and common analytics/trackers natively in CDP for maximum page-load speed (default false).\"},"
   "\"timeout\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647,\"description\":\"Milliseconds; 0 disables the timeout.\"},"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') in the same round-trip.\"},"
   "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
@@ -178,9 +179,10 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"expression\"],\"additionalProperties\":false}},"
 
-"{\"name\":\"browser_screenshot\",\"description\":\"Capture the active page as a PNG or save it to a path.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+"{\"name\":\"browser_screenshot\",\"description\":\"Capture the active page as a PNG or save it to a path. Supports Set-of-Mark ref badge overlays (annotate: true).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"path\":{\"type\":\"string\",\"maxLength\":4096,\"description\":\"Output file path inside BLOODWRIGHT_MCP_OUTPUT_DIR (or current working directory). Omit to return an inline PNG image.\"},"
   "\"fullPage\":{\"type\":\"boolean\",\"description\":\"Capture the full scrollable page instead of only the viewport.\"},"
+  "\"annotate\":{\"type\":\"boolean\",\"description\":\"Overlay crisp Set-of-Mark [e1]/[e2] ref badges onto visible interactive elements before capture and remove cleanly afterwards.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -249,6 +251,35 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"description\":\"Maximum number of most-recent entries to return (default 100).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
+
+"{\"name\":\"browser_route\",\"description\":\"Block or mock network requests natively in CDP (zero-overhead Network.setBlockedURLs for pure abort rules, native C Fetch interception for fulfill mocks and resourceType filters).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"action\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"add\",\"remove\",\"clear\",\"list\"],\"description\":\"Route action (default add when urlPattern is provided, else list).\"},"
+  "\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2147483647,\"description\":\"Route ID to remove when action is remove.\"},"
+  "\"urlPattern\":{\"type\":\"string\",\"maxLength\":512,\"description\":\"URL glob pattern to match (e.g. '*analytics*', '*/api/users*', '*.png').\"},"
+  "\"resourceType\":{\"type\":\"string\",\"maxLength\":32,\"description\":\"Optional CDP resourceType filter (e.g. Image, Font, Script, XHR, Fetch, Stylesheet, Media).\"},"
+  "\"mode\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"abort\",\"fulfill\"],\"description\":\"Whether to abort matching requests (default) or fulfill them with a mock response.\"},"
+  "\"status\":{\"type\":\"integer\",\"minimum\":100,\"maximum\":599,\"description\":\"HTTP status code for fulfill mode (default 200).\"},"
+  "\"contentType\":{\"type\":\"string\",\"maxLength\":128,\"description\":\"Content-Type header for fulfill mode (default text/plain; charset=utf-8).\"},"
+  "\"body\":{\"type\":\"string\",\"maxLength\":524288,\"description\":\"Response body string for fulfill mode (max 512 KiB).\"},"
+  "\"blockAssets\":{\"type\":\"boolean\",\"description\":\"Enable or disable built-in image/font/media/tracker blocking on this session.\"},"
+  "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
+"},\"additionalProperties\":false}},"
+
+"{\"name\":\"browser_dialog\",\"description\":\"Inspect captured JavaScript dialogs (alert/confirm/prompt/beforeunload) or configure auto-accept/dismiss/promptText policy.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"action\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"list\",\"clear\",\"configure\"],\"description\":\"Dialog action (default configure when accept/reset is given, else list).\"},"
+  "\"accept\":{\"type\":\"boolean\",\"description\":\"Auto-accept (true) or dismiss (false) future JavaScript dialogs.\"},"
+  "\"promptText\":{\"type\":\"string\",\"maxLength\":512,\"description\":\"Text to supply when accepting prompt() dialogs.\"},"
+  "\"reset\":{\"type\":\"boolean\",\"description\":\"Reset to default Playwright policy (accept beforeunload, dismiss alert/confirm/prompt).\"},"
+  "\"clear\":{\"type\":\"boolean\",\"description\":\"Clear the dialog ring buffer after reading.\"},"
+  "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
+"},\"additionalProperties\":false}},"
+
+"{\"name\":\"browser_upload\",\"description\":\"Attach local file(s) inside BLOODWRIGHT_MCP_OUTPUT_DIR (or current working directory) to an <input type='file'> element via CDP DOM.setFileInputFiles.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector matching an <input type='file'>.\"},"
+  "\"files\":{\"type\":\"array\",\"maxItems\":64,\"items\":{\"type\":\"string\",\"maxLength\":4096},\"description\":\"Array of file paths inside the allowed MCP directory (empty array clears selection).\"},"
+  "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
+  "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
+"},\"required\":[\"target\",\"files\"],\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_batch\",\"description\":\"Execute up to 64 browser tool steps sequentially in a single MCP round-trip with full argument and security validation.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"description\":\"Ordered list of {tool, arguments} steps to execute.\",\"items\":{\"type\":\"object\",\"properties\":{"
@@ -509,6 +540,8 @@ static int validate_screenshot_path(const char *raw_path, size_t raw_len, const 
             seg[cl] = '\0';
             char *dot = strchr(seg, '.');
             if (dot) *dot = '\0';
+            size_t seglen = strlen(seg);
+            while (seglen > 0 && seg[seglen - 1] == ' ') seg[--seglen] = '\0';
             if (is_win_reserved_device_seg(seg)) {
                 snprintf(err, err_cap, "%s", MSG);
                 return 0;
@@ -595,7 +628,7 @@ static int validate_screenshot_path(const char *raw_path, size_t raw_len, const 
     return 1;
 }
 
-typedef enum { T_STR, T_BOOL, T_INT, T_NUM, T_WAIT_TARGET } ArgKind;
+typedef enum { T_STR, T_BOOL, T_INT, T_NUM, T_WAIT_TARGET, T_STR_ARR } ArgKind;
 typedef struct {
     const char *name;
     ArgKind     kind;
@@ -607,7 +640,7 @@ typedef struct {
 typedef struct {
     const char *mcp_name;
     const char *method;
-    ArgRule     rules[12];
+    ArgRule     rules[16];
 } ToolSpec;
 
 static const ToolSpec TOOL_SPECS[] = {
@@ -619,6 +652,7 @@ static const ToolSpec TOOL_SPECS[] = {
         {"cdpUrl", T_STR, 0, 8192, NULL},
         {"headless", T_BOOL, 0, 0, NULL},
         {"lowMemory", T_BOOL, 0, 0, NULL},
+        {"blockAssets", T_BOOL, 0, 0, NULL},
         {"timeout", T_INT, 0, 0, NULL},
         {"snapshot", T_STR, 0, 16, "full|diff"},
         {"interactive", T_BOOL, 0, 0, NULL},
@@ -705,6 +739,7 @@ static const ToolSpec TOOL_SPECS[] = {
     {"browser_screenshot", "screenshot", {
         {"path", T_STR, 0, 4096, NULL},
         {"fullPage", T_BOOL, 0, 0, NULL},
+        {"annotate", T_BOOL, 0, 0, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -771,6 +806,35 @@ static const ToolSpec TOOL_SPECS[] = {
         {"filter", T_STR, 0, 32, "all|errors|4xx|5xx|failed"},
         {"clear", T_BOOL, 0, 0, NULL},
         {"limit", T_INT, 0, 0, NULL},
+        {"session", T_STR, 0, 256, NULL},
+        {NULL, T_STR, 0, 0, NULL}
+    }},
+    {"browser_route", "route", {
+        {"action", T_STR, 0, 16, "add|remove|clear|list"},
+        {"id", T_INT, 0, 0, NULL},
+        {"urlPattern", T_STR, 0, 512, NULL},
+        {"resourceType", T_STR, 0, 32, NULL},
+        {"mode", T_STR, 0, 16, "abort|fulfill"},
+        {"status", T_INT, 0, 0, NULL},
+        {"contentType", T_STR, 0, 128, NULL},
+        {"body", T_STR, 0, 524288, NULL},
+        {"blockAssets", T_BOOL, 0, 0, NULL},
+        {"session", T_STR, 0, 256, NULL},
+        {NULL, T_STR, 0, 0, NULL}
+    }},
+    {"browser_dialog", "dialog", {
+        {"action", T_STR, 0, 16, "list|clear|configure"},
+        {"accept", T_BOOL, 0, 0, NULL},
+        {"promptText", T_STR, 0, 512, NULL},
+        {"reset", T_BOOL, 0, 0, NULL},
+        {"clear", T_BOOL, 0, 0, NULL},
+        {"session", T_STR, 0, 256, NULL},
+        {NULL, T_STR, 0, 0, NULL}
+    }},
+    {"browser_upload", "upload", {
+        {"target", T_STR, 1, 8192, NULL},
+        {"files", T_STR_ARR, 1, 4096, NULL},
+        {"frame", T_STR, 0, 2048, NULL},
         {"session", T_STR, 0, 256, NULL},
         {NULL, T_STR, 0, 0, NULL}
     }},
@@ -847,6 +911,17 @@ static int validate_tool_args(const ToolSpec *spec, const BwJson *args, char *er
         } else if (rule->kind == T_WAIT_TARGET) {
             ok = (val && val->type == BW_J_STR && val->u.str.len <= rule->max_len) ||
                  is_valid_nonneg_int(val, 2147483647LL);
+        } else if (rule->kind == T_STR_ARR) {
+            ok = (val && val->type == BW_J_ARR && val->u.arr.len <= 64);
+            if (ok) {
+                for (size_t j = 0; j < val->u.arr.len; j++) {
+                    const BwJson *it = val->u.arr.items[j];
+                    if (!it || it->type != BW_J_STR || it->u.str.len == 0 || it->u.str.len > rule->max_len) {
+                        ok = 0;
+                        break;
+                    }
+                }
+            }
         }
         if (!ok) {
             snprintf(err, err_cap, "Invalid tool argument: %s", key);
@@ -931,6 +1006,36 @@ static int build_validated_mcp_params(const ToolSpec *spec, const BwJson *raw_ar
         }
     }
 
+    // Enforce extra bounds & control-char rejection for browser_route
+    if (strcmp(spec->method, "route") == 0) {
+        const BwJson *rid = bw_json_get(raw_args, "id");
+        if (rid && bw_json_i64(rid, 0) < 1) {
+            snprintf(err, err_cap, "Invalid tool argument: id (must be >= 1)");
+            return 0;
+        }
+        const BwJson *rst = bw_json_get(raw_args, "status");
+        if (rst) {
+            int64_t sv = bw_json_i64(rst, -1);
+            if (sv < 100 || sv > 599) {
+                snprintf(err, err_cap, "Invalid tool argument: status (must be 100..599)");
+                return 0;
+            }
+        }
+        const char *hdr_fields[3] = { "urlPattern", "resourceType", "contentType" };
+        for (int fi = 0; fi < 3; fi++) {
+            const BwJson *fv = bw_json_get(raw_args, hdr_fields[fi]);
+            if (fv && fv->type == BW_J_STR) {
+                for (size_t ci = 0; ci < fv->u.str.len; ci++) {
+                    unsigned char ch = (unsigned char)fv->u.str.s[ci];
+                    if (ch < 0x20 || ch == 0x7f) {
+                        snprintf(err, err_cap, "Invalid tool argument: %s (control characters not allowed)", hdr_fields[fi]);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+
     const BwJson *url_v = bw_json_get(raw_args, "url");
     if (url_v && url_v->type == BW_J_STR &&
         !validate_mcp_url(url_v->u.str.s, url_v->u.str.len, "url", cfg->allow_unsafe_urls, err, err_cap)) {
@@ -951,8 +1056,47 @@ static int build_validated_mcp_params(const ToolSpec *spec, const BwJson *raw_ar
         }
     }
 
+    // Strict path containment for browser_upload files (prevents reading arbitrary host files via MCP)
+    BwBuf safe_upload_files;
+    bw_buf_init(&safe_upload_files, 0);
+    int has_safe_files = 0;
+    if (strcmp(spec->method, "upload") == 0) {
+        const BwJson *fv = bw_json_get(raw_args, "files");
+        if (fv && fv->type == BW_J_ARR) {
+            bw_buf_init(&safe_upload_files, 256);
+            bw_buf_putc(&safe_upload_files, '[');
+            for (size_t j = 0; j < fv->u.arr.len; j++) {
+                const BwJson *it = fv->u.arr.items[j];
+                char spath[4096] = {0};
+                if (!validate_screenshot_path(it->u.str.s, it->u.str.len, cfg->output_dir,
+                                              spath, sizeof(spath), err, err_cap)) {
+                    bw_buf_free(&safe_upload_files);
+                    snprintf(err, err_cap, "Upload file path must be inside the MCP output directory");
+                    return 0;
+                }
+#ifdef _WIN32
+                struct _stat64 ust;
+                int is_reg = (_stat64(spath, &ust) == 0 && ((ust.st_mode & _S_IFMT) == _S_IFREG));
+#else
+                struct stat ust;
+                int is_reg = (stat(spath, &ust) == 0 && S_ISREG(ust.st_mode));
+#endif
+                if (!is_reg) {
+                    bw_buf_free(&safe_upload_files);
+                    snprintf(err, err_cap, "Upload file does not exist or is not a regular file");
+                    return 0;
+                }
+                if (j > 0) bw_buf_putc(&safe_upload_files, ',');
+                bw_buf_put_json_cstr(&safe_upload_files, spath);
+            }
+            bw_buf_putc(&safe_upload_files, ']');
+            has_safe_files = 1;
+        }
+    }
+
     const char *arg_sess = bw_json_str(bw_json_get(raw_args, "session"), "");
     if (forced_session && forced_session[0] && arg_sess[0] && strcmp(arg_sess, forced_session) != 0) {
+        bw_buf_free(&safe_upload_files);
         snprintf(err, err_cap, "Batch steps cannot switch sessions");
         return 0;
     }
@@ -964,6 +1108,7 @@ static int build_validated_mcp_params(const ToolSpec *spec, const BwJson *raw_ar
     for (size_t k = 0; k < raw_args->u.obj.len; k++) {
         const char *key = raw_args->u.obj.pairs[k].key;
         if (strcmp(key, "path") == 0 && safe_shot_path[0]) continue;
+        if (strcmp(key, "files") == 0 && has_safe_files) continue;
         // Always omit raw "session" keys here and emit a single validated session below
         if (strcmp(key, "session") == 0) continue;
         if (!first) bw_buf_putc(&merged_src, ',');
@@ -977,6 +1122,13 @@ static int build_validated_mcp_params(const ToolSpec *spec, const BwJson *raw_ar
         first = 0;
         bw_buf_puts(&merged_src, "\"path\":");
         bw_buf_put_json_cstr(&merged_src, safe_shot_path);
+    }
+    if (has_safe_files) {
+        if (!first) bw_buf_putc(&merged_src, ',');
+        first = 0;
+        bw_buf_puts(&merged_src, "\"files\":");
+        bw_buf_append(&merged_src, safe_upload_files.data, safe_upload_files.len);
+        bw_buf_free(&safe_upload_files);
     }
     const char *final_sess = arg_sess[0] ? arg_sess :
         ((forced_session && forced_session[0]) ? forced_session : cfg->def_session);
@@ -1326,13 +1478,26 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
         BwJson *rj = bw_json_parse(res_json.data, res_json.len);
         const BwJson *b64 = bw_json_get(rj, "base64");
         const BwJson *pth = bw_json_get(rj, "path");
+        const BwJson *aref = bw_json_get(rj, "annotatedRefs");
         if (b64 && b64->type == BW_J_STR) {
             bw_buf_puts(out, "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":");
             bw_buf_put_json_str(out, b64->u.str.s, b64->u.str.len);
             bw_buf_putc(out, '}');
+            if (aref && aref->type == BW_J_NUM) {
+                char amsg[96];
+                snprintf(amsg, sizeof(amsg), "Annotated %lld interactive refs", (long long)bw_json_i64(aref, 0));
+                bw_buf_puts(out, ",{\"type\":\"text\",\"text\":");
+                bw_buf_put_json_cstr(out, amsg);
+                bw_buf_putc(out, '}');
+            }
         } else {
-            char msg[4200];
-            snprintf(msg, sizeof(msg), "Saved screenshot to %s", bw_json_str(pth, ""));
+            char msg[4300];
+            if (aref && aref->type == BW_J_NUM) {
+                snprintf(msg, sizeof(msg), "Saved screenshot to %s (annotated %lld refs)",
+                         bw_json_str(pth, ""), (long long)bw_json_i64(aref, 0));
+            } else {
+                snprintf(msg, sizeof(msg), "Saved screenshot to %s", bw_json_str(pth, ""));
+            }
             bw_buf_puts(out, "{\"type\":\"text\",\"text\":");
             bw_buf_put_json_cstr(out, msg);
             bw_buf_putc(out, '}');

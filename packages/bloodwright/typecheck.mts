@@ -65,6 +65,15 @@ fastTest.describe('lightweight runner types', () => {
     await page.keyboard.press('Tab');
     const { result } = await page.send<{ result: { value: string } }>('Runtime.evaluate', { expression: 'document.title' });
     fastExpect(result.value.trim()).toBe('');
+    await page.route('**/api/*', async (route, request) => {
+      if (request.method() === 'GET') await route.fulfill({ json: { ok: true } });
+      else await route.fallback();
+    });
+    await page.unroute('**/api/*');
+    const onDlg = async (d: { accept(text?: string): Promise<void>; message(): string }) => { await d.accept(d.message()); };
+    page.on('dialog', onDlg);
+    page.off('dialog', onDlg);
+    await page.locator('input[type=file]').setInputFiles(['a.txt'] as const);
     await page.reload({ timeout: 1_000 });
   });
 });

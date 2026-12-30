@@ -26,6 +26,30 @@ interface Mouse {
 type ColorScheme = 'light' | 'dark' | 'no-preference' | null;
 type ReducedMotion = 'reduce' | 'no-preference' | null;
 
+export interface Dialog {
+  type(): string;
+  message(): string;
+  defaultValue(): string;
+  accept(promptText?: string): Promise<void>;
+  dismiss(): Promise<void>;
+}
+
+export interface RouteRequest {
+  url(): string;
+  method(): string;
+  headers(): Record<string, string>;
+  postData(): string | null;
+  resourceType(): string;
+}
+
+export interface Route {
+  request(): RouteRequest;
+  abort(errorCode?: string): Promise<void>;
+  continue(overrides?: { url?: string; method?: string; headers?: Record<string, string>; postData?: string | Buffer | Uint8Array }): Promise<void>;
+  fulfill(options?: { status?: number; headers?: Record<string, string>; contentType?: string; body?: string | Buffer | Uint8Array; json?: unknown }): Promise<void>;
+  fallback(): Promise<void>;
+}
+
 export class Page implements Finders {
   private constructor();
   keyboard: {
@@ -40,6 +64,16 @@ export class Page implements Finders {
   }): Promise<void>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   addInitScript<Arg>(script: string | { path?: string; content?: string } | ((arg: Arg) => unknown), arg?: Arg): Promise<void>;
+  route(pattern: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: RouteRequest) => unknown): Promise<void>;
+  unroute(pattern: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: RouteRequest) => unknown): Promise<void>;
+  on(event: 'dialog', listener: (dialog: Dialog) => unknown): this;
+  on(event: string, listener: (...args: any[]) => unknown): this;
+  once(event: 'dialog', listener: (dialog: Dialog) => unknown): this;
+  once(event: string, listener: (...args: any[]) => unknown): this;
+  off(event: 'dialog', listener: (dialog: Dialog) => unknown): this;
+  off(event: string, listener: (...args: any[]) => unknown): this;
+  removeListener(event: 'dialog', listener: (dialog: Dialog) => unknown): this;
+  removeListener(event: string, listener: (...args: any[]) => unknown): this;
   /** Resolves with the first truthy value itself, not a JSHandle. */
   waitForFunction<Result, Arg = undefined>(
     fn: string | ((arg: Arg) => Result), arg?: Arg, options?: Timed
@@ -86,6 +120,7 @@ export class Locator implements Finders {
     fn: (element: Element, arg: Arg) => Result, arg: Arg, options?: Timed
   ): Promise<Awaited<Result>>;
   fill(value: string, options?: Timed): Promise<void>;
+  setInputFiles(files: string | readonly string[], options?: Timed): Promise<void>;
   type(text: string, options?: Timed): Promise<void>;
   press(key: string, options?: Timed): Promise<void>;
   check(options?: Timed): Promise<void>;

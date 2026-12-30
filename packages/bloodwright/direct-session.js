@@ -98,8 +98,62 @@ export class DirectPage extends EventEmitter {
       if (message.sessionId !== sessionId) return;
       const { method, params } = message;
       if (method === 'Page.javascriptDialogOpening') {
-        const accept = params.type === 'beforeunload';
-        void this.client.send('Page.handleJavaScriptDialog', { accept }, sessionId).catch(() => {});
+        const listeners = this.rawListeners('dialog');
+        if (listeners.length > 0) {
+          let handled = false;
+          const handle = async (accept, promptText) => {
+            if (handled) throw new Error('Cannot handle dialog which is already handled!');
+            handled = true;
+            if (this.isClosed()) return;
+            const req = { accept };
+            if (accept && promptText !== undefined) req.promptText = String(promptText);
+            try {
+              await this.client.send('Page.handleJavaScriptDialog', req, sessionId);
+            } catch (error) {
+              if (!this.isClosed()) throw error;
+            }
+          };
+          const dialog = {
+            type: () => params.type,
+            message: () => params.message ?? '',
+            defaultValue: () => params.defaultPrompt ?? '',
+            accept: promptText => handle(true, promptText),
+            dismiss: () => handle(false),
+          };
+          // Remove exact once() wrappers synchronously before dispatching asynchronously
+          const toCall = listeners.map(fn => {
+            if (typeof fn.listener === 'function') {
+              this.off('dialog', fn);
+              return fn.listener;
+            }
+            return fn;
+          });
+          // Dispatch asynchronously so a throwing listener never aborts CDP frame parsing or skips 'protocol'.
+          // Only auto-dismiss if a listener actually threw/rejected without handling (preserves events.once & deferred accept).
+          queueMicrotask(() => {
+            const pending = [];
+            let failed = false;
+            for (const fn of toCall) {
+              try {
+                const ret = fn.call(this, dialog);
+                if (ret && typeof ret.then === 'function') {
+                  pending.push(Promise.resolve(ret).catch(() => { failed = true; }));
+                }
+              } catch {
+                failed = true;
+              }
+            }
+            Promise.all(pending).then(() => {
+              if (failed && !handled && !this.isClosed()) {
+                const accept = params.type === 'beforeunload';
+                void handle(accept).catch(() => {});
+              }
+            });
+          });
+        } else {
+          const accept = params.type === 'beforeunload';
+          void this.client.send('Page.handleJavaScriptDialog', { accept }, sessionId).catch(() => {});
+        }
       }
       if (method === 'Page.frameNavigated' && !params.frame.parentId) {
         this.#frameId = params.frame.id;

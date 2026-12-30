@@ -1281,3 +1281,124 @@ test('v0.5.0 runner pre-warmed contexts preserve isolation across viewport/color
   const c1c2Res = await run(c1c2Path, '--workers', '2', '--share-browser', '--executable-path', executablePath);
   assert.match(c1c2Res.stdout, /4 passed, 0 failed, 1 skipped/);
 });
+
+test('v0.6.0 runner supports page.route, dialog events, locator.setInputFiles, and zero-rAF motion safety after goto', live, async (t) => {
+  const { createServer } = await import('node:http');
+  const srv = createServer((req, res) => {
+    if (req.url === '/api/item') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"v":"live"}');
+      return;
+    }
+    if (req.url === '/api/bin') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(Buffer.from([9, 8, 7]));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<!doctype html><html><body>
+      <div><button id="go" onclick="window.__go=(window.__go||0)+1">Go</button></div>
+      <div><button id="mov" style="position:relative;left:0" onclick="window.__movDone=window.__done">Mov</button></div>
+      <div><button id="tmov" style="position:relative;left:0" onclick="window.__tmovDone=window.__tdone">TMov</button></div>
+      <div><button id="dlg" onclick="window.__ans=prompt('name?','def')">Dlg</button></div>
+      <div><input id="up" type="file" onchange="window.__fn=[...this.files].map(f=>f.name)"></div>
+      <div id="res"></div>
+      <script>
+        let f = 0; window.__done = false;
+        window.__runMov = () => {
+          f = 0; window.__done = false;
+          function tick() { f++; mov.style.left = (f * 12) + 'px'; if (f < 6) requestAnimationFrame(tick); else window.__done = true; }
+          requestAnimationFrame(tick);
+        };
+        let tf = 0; window.__tdone = false;
+        window.__runTMov = () => {
+          tf = 0; window.__tdone = false;
+          function ttick() { tf++; tmov.style.left = (tf * 14) + 'px'; if (tf < 5) setTimeout(ttick, 12); else window.__tdone = true; }
+          setTimeout(ttick, 12);
+        };
+        window.__fetchItem = async () => { const r = await fetch('/api/item'); res.textContent = (await r.json()).v; };
+        window.__fetchBin = async () => { const r = await fetch('/api/bin'); return [...new Uint8Array(await r.arrayBuffer())]; };
+      </script>
+    </body></html>`);
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const url = `http://127.0.0.1:${srv.address().port}/`;
+  const upDir = await mkdtemp(join(tmpdir(), 'bw-v060-up-'));
+  t.after(() => rm(upDir, { recursive: true, force: true }));
+  const { path } = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { test, expect } from '@playwright/test';
+    test('v0.6.0 runner parity', async ({ page }) => {
+      // Route fallback, Uint8Array binary fulfill, RegExp unroute, and throwing handler safety
+      await page.route(/\\/api\\/item$/, route => route.fulfill({ json: { v: 'fallback-mock' } }));
+      await page.route('**/api/item', async route => {
+        assert.equal(route.request(), route.request());
+        await route.fallback();
+      });
+      await page.route('**/api/bin', route => route.fulfill({ body: new Uint8Array([1, 2, 3, 4]), contentType: 'application/octet-stream' }));
+      await page.goto(${JSON.stringify(url)});
+      await page.evaluate(() => window.__fetchItem());
+      await expect(page.locator('#res')).toHaveText('fallback-mock');
+      assert.deepEqual(await page.evaluate(() => window.__fetchBin()), [1, 2, 3, 4]);
+
+      await page.unroute('**/api/item');
+      await page.unroute(/\\/api\\/item$/);
+      await page.unroute('**/api/bin');
+      await page.evaluate(() => window.__fetchItem());
+      await expect(page.locator('#res')).toHaveText('live');
+
+      // Static click + rAF animation + chained setTimeout(12ms) animation safety after goto
+      await page.locator('#go').click();
+      assert.equal(await page.evaluate('window.__go'), 1);
+
+      await page.evaluate(() => window.__runMov());
+      await page.locator('#mov').click();
+      assert.equal(await page.evaluate('window.__movDone'), true);
+
+      await page.evaluate(() => window.__runTMov());
+      await page.locator('#tmov').click();
+      assert.equal(await page.evaluate('window.__tmovDone'), true);
+
+      // Dialog accept + defaultValue + throwing listener does not wedge page
+      page.once('dialog', async d => {
+        assert.equal(d.type(), 'prompt');
+        assert.equal(d.message(), 'name?');
+        assert.equal(d.defaultValue(), 'def');
+        await d.accept('Grace');
+        await assert.rejects(() => d.dismiss(), /already handled/);
+      });
+      await page.locator('#dlg').click();
+      assert.equal(await page.evaluate('window.__ans'), 'Grace');
+
+      page.once('dialog', () => { throw new Error('boom-in-dialog'); });
+      await page.locator('#dlg').click();
+      assert.equal(await page.evaluate('window.__ans'), null);
+
+      // Deferred dialog handling via events.once(page, 'dialog') must NOT be prematurely auto-dismissed
+      const { once: evOnce } = await import('node:events');
+      const clickP = page.locator('#dlg').click();
+      const [deferredDlg] = await evOnce(page, 'dialog');
+      await deferredDlg.accept('DeferredAda');
+      await clickP;
+      assert.equal(await page.evaluate('window.__ans'), 'DeferredAda');
+
+      // setInputFiles: valid file, clear [], missing file ENOENT, multiple on single input, non-file input
+      const f1 = join(${JSON.stringify(upDir)}, 'up1.txt');
+      const f2 = join(${JSON.stringify(upDir)}, 'up2.txt');
+      writeFileSync(f1, 'hi');
+      writeFileSync(f2, 'yo');
+      await page.locator('#up').setInputFiles(f1);
+      assert.deepEqual(await page.evaluate('window.__fn'), ['up1.txt']);
+      await page.locator('#up').setInputFiles([]);
+      await assert.rejects(() => page.locator('#up').setInputFiles(join(${JSON.stringify(upDir)}, 'missing.txt')), /ENOENT/);
+      await assert.rejects(() => page.locator('#up').setInputFiles([f1, f2]), /Non-multiple/);
+      await assert.rejects(() => page.locator('#go').setInputFiles(f1), /not an HTMLInputElement of type file/);
+      await assert.rejects(() => page.locator('#up').setInputFiles(''), TypeError);
+    });
+  `, 'v060.spec.ts');
+  const res = await run(path, '--executable-path', executablePath);
+  assert.match(res.stdout, /1 passed, 0 failed, 0 skipped/);
+});
