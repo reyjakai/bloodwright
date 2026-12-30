@@ -944,7 +944,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
         c.stdout.on('data', d => o.push(d));
         c.stderr.on('data', d => e.push(d));
         c.on('error', rej);
-        c.on('exit', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
+        c.on('close', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
         if (stdinData !== undefined) c.stdin.end(stdinData);
         else c.stdin.end();
       });
@@ -1270,7 +1270,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
         c.stdout.on('data', d => o.push(d));
         c.stderr.on('data', d => e.push(d));
         c.on('error', rej);
-        c.on('exit', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
+        c.on('close', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
         if (stdinData !== undefined) c.stdin.end(stdinData);
         else c.stdin.end();
       });
@@ -1908,7 +1908,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       c.stdout.on('data', d => o.push(d));
       c.stderr.on('data', d => e.push(d));
       c.on('error', rej);
-      c.on('exit', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
+      c.on('close', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
       if (stdinData !== undefined) c.stdin.end(stdinData);
       else c.stdin.end();
     });
@@ -2051,7 +2051,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       c.stdout.on('data', d => o.push(d));
       c.stderr.on('data', d => e.push(d));
       c.on('error', rej);
-      c.on('exit', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
+      c.on('close', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
       if (stdinData !== undefined) c.stdin.end(stdinData);
       else c.stdin.end();
     });
