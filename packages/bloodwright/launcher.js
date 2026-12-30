@@ -292,10 +292,12 @@ async function groupAlive(pid) {
 
 async function groupExitsWithin(pid, ms) {
   const deadline = performance.now() + ms;
+  let interval = 4;
   while (await groupAlive(pid)) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) return false;
-    await delay(Math.min(50, remaining));
+    await delay(Math.min(interval, remaining));
+    interval = Math.min(50, interval * 2);
   }
   return true;
 }
@@ -389,12 +391,13 @@ async function launchLocal(options, pipeTransport, signal) {
             }
           }
         } else {
+          for (const stream of pipes) stream.destroy();
           signalProcess(child, 'SIGTERM');
           if (!await exitsWithin(exited, 4000)) signalProcess(child, 'SIGKILL');
         }
         if (!await exitsWithin(exited, 4000)) throw new Error('Browser did not exit');
       } finally {
-        await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+        await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 10 });
       }
     })();
   }

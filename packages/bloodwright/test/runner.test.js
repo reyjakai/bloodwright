@@ -1461,3 +1461,264 @@ test('v0.6.0 runner supports page.route, dialog events, locator.setInputFiles, a
   const res = await run(path, '--executable-path', executablePath);
   assert.match(res.stdout, /4 passed, 0 failed, 0 skipped/);
 });
+
+test('v0.8.0 runner zero-vsync click fail-closed safety, ping-pong recycling isolation & raw WS large frames', live, async (t) => {
+  const { createServer } = await import('node:http');
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/hover-css') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><head><style>
+        #veil { display: none; position: fixed; inset: 0; z-index: 9; }
+        @media (hover: hover) { #wrap:hover #veil { display: block; } }
+      </style></head><body>
+        <div id="wrap"><button id="btn">Target</button><aside id="veil" onmousedown="window.__wrong=true"></aside></div>
+      </body></html>`);
+      return;
+    }
+    if (u.pathname === '/hover-inline') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body>
+        <button id="btn" onmouseenter="document.getElementById('veil').hidden=false">Target</button>
+        <aside id="veil" hidden style="position:fixed;inset:0;z-index:9" onmousedown="window.__wrong=true"></aside>
+      </body></html>`);
+      return;
+    }
+    if (u.pathname === '/hover-dom0') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body>
+        <button id="btn">Target</button>
+        <aside id="veil" hidden style="position:fixed;inset:0;z-index:9" onmousedown="window.__wrong=true"></aside>
+        <script>document.getElementById('btn').onmouseover = () => { document.getElementById('veil').hidden = false; };</script>
+      </body></html>`);
+      return;
+    }
+    if (u.pathname === '/hover-import.css') {
+      res.writeHead(200, { 'content-type': 'text/css' });
+      res.end('#veil{display:none;position:fixed;inset:0;z-index:9}#wrap:hover #veil{display:block}');
+      return;
+    }
+    if (u.pathname === '/hover-import') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><head><style>@import "/hover-import.css";</style></head><body>
+        <div id="wrap"><button id="btn">Target</button><aside id="veil" onmousedown="window.__wrong=true"></aside></div>
+      </body></html>`);
+      return;
+    }
+    if (u.pathname === '/hover-adopted') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body>
+        <div id="wrap"><button id="btn">Target</button><aside id="veil" onmousedown="window.__wrong=true"></aside></div>
+        <script>const s=new CSSStyleSheet();s.replaceSync('#veil{display:none;position:fixed;inset:0;z-index:9}#wrap:hover #veil{display:block}');document.adoptedStyleSheets=[s];</script>
+      </body></html>`);
+      return;
+    }
+    if (u.pathname === '/hover-shadow') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body>
+        <div id="host"><button id="btn">Target</button></div>
+        <script>
+          const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+          sr.innerHTML = '<style>#veil{display:none;position:fixed;inset:0;z-index:9}:host(:hover) #veil{display:block}</style><slot></slot><aside id="veil" onmousedown="window.__wrong=true"></aside>';
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (u.pathname === '/hover-desc-and-leave') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body>
+        <button id="prev">Prev</button>
+        <button id="btn"><span id="inner">Target</span></button>
+        <aside id="veil" hidden style="position:fixed;inset:0;z-index:9" onmousedown="window.__wrong=true"></aside>
+        <script>
+          document.getElementById('inner').onmouseenter = () => { document.getElementById('veil').hidden = false; };
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (u.pathname === '/hover-leave') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body>
+        <button id="prev">Prev</button>
+        <button id="btn">Target</button>
+        <aside id="veil" hidden style="position:fixed;inset:0;z-index:9" onmousedown="window.__wrong=true"></aside>
+        <script>
+          document.getElementById('prev').onmouseleave = () => { document.getElementById('veil').hidden = false; };
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (u.pathname === '/oopif-parent') {
+      const port = srv.address().port;
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body><iframe id="f" src="http://localhost:${port}/oopif-child?set=1"></iframe></body></html>`);
+      return;
+    }
+    if (u.pathname === '/oopif-child') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body><p id="c">child</p><script>
+        if (location.search.includes('set=1')) { localStorage.setItem('oop_ls', 'LEAK'); sessionStorage.setItem('oop_ss', 'LEAK'); }
+      </script></body></html>`);
+      return;
+    }
+    if (u.pathname === '/self-close-pop') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body><script>localStorage.setItem('pop_ls', 'LEAK'); window.close();</script></body></html>`);
+      return;
+    }
+    if (u.pathname === '/popup') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><html><body><p>Popup</p></body></html>');
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': 'text/html',
+      'set-cookie': 'srv=ok; Path=/',
+    });
+    res.end(`<!doctype html><html><body>
+      <h1 id="p">${u.pathname}</h1>
+      <button id="go" onclick="window.__clicks=(window.__clicks||0)+1">Go</button>
+      <input id="cb" type="checkbox">
+      <button id="open-pop" onclick="window.open('/popup','_blank')">Pop</button>
+      <button id="open-self-close" onclick="window.open('http://localhost:${srv.address().port}/self-close-pop','_blank')">SelfClosePop</button>
+    </body></html>`);
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const altOrigin = `http://localhost:${srv.address().port}`;
+
+  const { path } = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { test, expect } from '@playwright/test';
+
+    test('1. pollutes storage, cookies, IndexedDB, shadowed window.name, beforeunload, and verifies click() returns undefined + large WS frame', async ({ page }) => {
+      await page.goto(${JSON.stringify(base + '/s1')});
+      await page.goto(${JSON.stringify(base + '/s2')});
+      assert.equal(await page.locator('#go').click(), undefined);
+      assert.equal(await page.locator('#go').dblclick(), undefined);
+      assert.equal(await page.locator('#go').hover(), undefined);
+      await page.locator('#cb').check();
+      await expect(page.locator('#cb')).toBeChecked();
+      assert.equal(await page.evaluate('window.__clicks'), 3);
+
+      // Verify raw RFC 6455 WS handles >65535-byte frames cleanly (127/126 extended length + multi-chunk)
+      const big = 'X'.repeat(80_000);
+      const echoed = await page.evaluate(s => s.length + ':' + s.slice(0, 4) + ':' + s.slice(-4), big);
+      assert.equal(echoed, '80000:XXXX:XXXX');
+
+      await page.evaluate(async () => {
+        localStorage.setItem('ls_k', 'polluted');
+        sessionStorage.setItem('ss_k', 'polluted');
+        document.cookie = 'js_k=polluted; path=/';
+        window.name = 'polluted-name';
+        Object.defineProperty(window, 'name', { value: 'shadowed', writable: false });
+        window.__leaked = 12345;
+        window.onbeforeunload = () => 'stay';
+        await new Promise((res, rej) => {
+          const req = indexedDB.open('polluted_db', 1);
+          req.onupgradeneeded = () => req.result.createObjectStore('s');
+          req.onsuccess = () => {
+            const tx = req.result.transaction('s', 'readwrite');
+            tx.objectStore('s').put('v', 'k');
+            tx.oncomplete = () => { req.result.close(); res(); };
+          };
+          req.onerror = () => rej(req.error);
+        });
+      });
+    });
+
+    test('2. recycled page sees 100% clean storage, cookies, IndexedDB, globals, shadowed window.name & history without beforeunload hang', async ({ page }) => {
+      assert.equal(await page.evaluate(() => history.length), 1);
+      assert.equal(await page.evaluate(() => window.name), '');
+      assert.equal(await page.evaluate(() => typeof window.__leaked), 'undefined');
+      await page.goto(${JSON.stringify(base + '/clean')});
+      const state = await page.evaluate(async () => ({
+        ls: localStorage.getItem('ls_k'),
+        ss: sessionStorage.getItem('ss_k'),
+        ck: document.cookie,
+        name: window.name,
+        leaked: typeof window.__leaked,
+        ref: document.referrer,
+        dbs: (await indexedDB.databases()).length,
+      }));
+      assert.deepEqual(state, {
+        ls: null, ss: null, ck: 'srv=ok', name: '', leaked: 'undefined', ref: '', dbs: 0,
+      });
+    });
+
+    test('3. all hover patterns (@media, @import, adoptedStyleSheets, Shadow DOM, inline, DOM0, descendant, onmouseleave) fail closed', async ({ page }) => {
+      for (const route of ['/hover-css', '/hover-import', '/hover-adopted', '/hover-shadow', '/hover-inline', '/hover-dom0', '/hover-desc-and-leave']) {
+        await page.goto(${JSON.stringify(base)} + route);
+        await assert.rejects(page.locator('#btn').click({ timeout: 150 }), /element covered by <(aside|div)>/);
+        assert.equal(await page.evaluate('window.__wrong'), undefined, 'must not click covered target on ' + route);
+      }
+      await page.goto(${JSON.stringify(base + '/hover-leave')});
+      await page.locator('#prev').hover();
+      await assert.rejects(page.locator('#btn').click({ timeout: 150 }), /element covered by <aside>/);
+      assert.equal(await page.evaluate('window.__wrong'), undefined, 'must not click covered target on /hover-leave');
+    });
+
+    test('4. OOPIF cross-origin iframe & self-closing popup taint context and never leak storage', async ({ page }) => {
+      await page.goto(${JSON.stringify(base + '/oopif-parent')});
+      await page.waitForFunction(() => document.querySelector('#f') !== null);
+    });
+
+    test('5. self-closing cross-origin popup taints context', async ({ page }) => {
+      await page.goto(${JSON.stringify(base + '/s5')});
+      await page.locator('#open-self-close').click();
+      await new Promise(r => setTimeout(r, 80));
+    });
+
+    test('6. post-OOPIF and post-popup test sees zero leaked cross-origin storage', async ({ page }) => {
+      await page.goto(${JSON.stringify(altOrigin + '/oopif-child')});
+      assert.deepEqual(await page.evaluate(() => [
+        localStorage.getItem('oop_ls'),
+        sessionStorage.getItem('oop_ss'),
+        localStorage.getItem('pop_ls'),
+      ]), [null, null, null]);
+    });
+
+    test('7. tainted page (addInitScript, emulateMedia, setViewportSize, popup) fails closed and never leaks', async ({ page }) => {
+      await page.addInitScript(() => { window.__initLeak = 'leaked'; });
+      await page.emulateMedia({ media: 'print', colorScheme: 'dark' });
+      await page.setViewportSize({ width: 500, height: 400 });
+      await page.goto(${JSON.stringify(base + '/taint')});
+      assert.equal(await page.evaluate(() => window.__initLeak), 'leaked');
+      await page.locator('#open-pop').click();
+    });
+
+    test('8. post-taint test receives pristine BrowserContext (no initScript, default screen 1280x720)', async ({ page }) => {
+      await page.goto(${JSON.stringify(base + '/after-taint')});
+      const state = await page.evaluate(() => ({
+        initLeak: typeof window.__initLeak,
+        w: window.innerWidth,
+        h: window.innerHeight,
+        print: window.matchMedia('print').matches,
+      }));
+      assert.deepEqual(state, { initLeak: 'undefined', w: 1280, h: 720, print: false });
+    });
+
+    test.describe('9. recycled page preserves test.use colorScheme/reducedMotion across emulateMedia', () => {
+      test.use({ colorScheme: 'light', reducedMotion: 'reduce' });
+      test('first media test', async ({ page }) => {
+        await page.goto(${JSON.stringify(base + '/m1')});
+      });
+      test('second recycled media test keeps colorScheme after emulateMedia', async ({ page }) => {
+        await page.goto(${JSON.stringify(base + '/m2')});
+        await page.emulateMedia({ media: 'print' });
+        assert.deepEqual(await page.evaluate(() => [
+          matchMedia('(prefers-color-scheme: light)').matches,
+          matchMedia('(prefers-reduced-motion: reduce)').matches,
+          matchMedia('print').matches,
+        ]), [true, true, true]);
+      });
+    });
+  `, 'v080.spec.ts');
+
+  const single = await run(path, '--workers', '1', '--executable-path', executablePath);
+  assert.match(single.stdout, /10 passed, 0 failed, 0 skipped/);
+
+  const shared = await run(path, '--workers', '2', '--share-browser', '--executable-path', executablePath);
+  assert.match(shared.stdout, /10 passed, 0 failed, 0 skipped/);
+});

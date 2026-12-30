@@ -11,14 +11,17 @@ import { matchesAriaSnapshot, parseAriaSnapshot } from './runner-aria.js';
 function buildMotionTrackerSource(ev) {
   const q = JSON.stringify(ev + '_q');
   const p = JSON.stringify(ev + '_p');
+  const h = JSON.stringify(ev + '_h');
   const ei = JSON.stringify(ev + '_i');
   const eo = JSON.stringify(ev + '_o');
   return `(() => {
   'use strict';
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if (typeof location !== 'undefined' && location.href === 'about:blank') return;
+  const _rApply = Reflect.apply;
   const _perf = window.performance;
   const _pNow = (_perf && typeof Performance !== 'undefined' && Performance.prototype.now) ? Performance.prototype.now : () => Date.now();
-  const _now = () => (_perf ? _pNow.call(_perf) : Date.now());
+  const _now = () => (_perf ? _rApply(_pNow, _perf, []) : Date.now());
   const _raf = window.requestAnimationFrame;
   const _caf = window.cancelAnimationFrame;
   const _st  = window.setTimeout;
@@ -28,40 +31,110 @@ function buildMotionTrackerSource(ev) {
   const _pd  = Event.prototype.preventDefault;
   const _sAdd = Set.prototype.add;
   const _sDel = Set.prototype.delete;
+  const _sHas = Set.prototype.has;
   const _sSize = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
+  const _toLow = String.prototype.toLowerCase;
   const _slice = Array.prototype.slice;
-  const _apply = Function.prototype.apply;
-  const _call  = Function.prototype.call;
   const _toNum = Number;
   const _isFin = Number.isFinite;
+  const _addEL = typeof EventTarget !== 'undefined' ? EventTarget.prototype.addEventListener : null;
+  const _hoverNames = new Set([
+    'mousemove','mouseenter','mouseover','mouseleave','mouseout',
+    'pointermove','pointerenter','pointerover','pointerleave','pointerout',
+  ]);
   const activeRafs = new Set();
   const activeShort = new Set();
   const activeIntv = new Set();
   let lastRafAt = -1e9, lastTimerAt = -1e9, lastScrollAt = -1e9, internalDepth = 0;
+  let hasHoverListener = false, hasShadow = false;
+  if (typeof _addEL === 'function') {
+    const wrappedAddEL = {
+      addEventListener(type, listener) {
+        if (internalDepth === 0) {
+          if (typeof type !== 'string') hasHoverListener = true;
+          else if (_rApply(_sHas, _hoverNames, [_rApply(_toLow, type, [])])) hasHoverListener = true;
+        }
+        return _rApply(_addEL, this, arguments);
+      }
+    }.addEventListener;
+    EventTarget.prototype.addEventListener = wrappedAddEL;
+  }
+  // Track DOM0 onmouse*/onpointer* assignments across all elements, document, and window (O(1), fail-closed).
+  const _hoverProps = [
+    'onmousemove','onmouseenter','onmouseover','onmouseleave','onmouseout',
+    'onpointermove','onpointerenter','onpointerover','onpointerleave','onpointerout',
+  ];
+  const _wrapDom0Host = host => {
+    if (!host) return;
+    for (let i = 0; i < _hoverProps.length; i++) {
+      const prop = _hoverProps[i];
+      const desc = Object.getOwnPropertyDescriptor(host, prop);
+      if (desc && desc.configurable && typeof desc.set === 'function') {
+        const origGet = desc.get;
+        const origSet = desc.set;
+        Object.defineProperty(host, prop, {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get: origGet,
+          set(v) {
+            if (v != null) hasHoverListener = true;
+            return _rApply(origSet, this, [v]);
+          },
+        });
+      }
+    }
+  };
+  _wrapDom0Host(typeof HTMLElement !== 'undefined' && HTMLElement.prototype);
+  _wrapDom0Host(typeof SVGElement !== 'undefined' && SVGElement.prototype);
+  _wrapDom0Host(typeof Element !== 'undefined' && Element.prototype);
+  _wrapDom0Host(typeof Document !== 'undefined' && Document.prototype);
+  _wrapDom0Host(typeof Window !== 'undefined' && Window.prototype);
+  _wrapDom0Host(window);
+  // Fail-closed Shadow DOM tracking (covers open/closed shadow stylesheets & inline shadow attributes).
+  if (typeof Element !== 'undefined') {
+    const _origAttach = Element.prototype.attachShadow;
+    if (typeof _origAttach === 'function') {
+      Element.prototype.attachShadow = {
+        attachShadow(init) {
+          hasShadow = true;
+          return _rApply(_origAttach, this, arguments);
+        }
+      }.attachShadow;
+    }
+    const _origSetHtml = Element.prototype.setHTMLUnsafe;
+    if (typeof _origSetHtml === 'function') {
+      Element.prototype.setHTMLUnsafe = {
+        setHTMLUnsafe(html) {
+          hasShadow = true;
+          return _rApply(_origSetHtml, this, arguments);
+        }
+      }.setHTMLUnsafe;
+    }
+  }
   if (typeof _raf === 'function') {
     window.requestAnimationFrame = function(cb) {
       const recv = this == null ? window : this;
-      if (internalDepth > 0 || typeof cb !== 'function') return _apply.call(_raf, recv, arguments);
+      if (internalDepth > 0 || typeof cb !== 'function') return _rApply(_raf, recv, arguments);
       let id = 0;
-      id = _call.call(_raf, recv, function(ts) {
-        _sDel.call(activeRafs, id);
+      id = _rApply(_raf, recv, [function(ts) {
+        _rApply(_sDel, activeRafs, [id]);
         lastRafAt = _now();
         try { return cb(ts); } finally { lastRafAt = _now(); }
-      });
-      if (id) _sAdd.call(activeRafs, id | 0);
+      }]);
+      if (id) _rApply(_sAdd, activeRafs, [id | 0]);
       return id;
     };
   }
   if (typeof _caf === 'function') {
     window.cancelAnimationFrame = function(id) {
-      _sDel.call(activeRafs, id | 0);
-      return _apply.call(_caf, this == null ? window : this, arguments);
+      _rApply(_sDel, activeRafs, [id | 0]);
+      return _rApply(_caf, this == null ? window : this, arguments);
     };
   }
   if (typeof _st === 'function') {
     window.setTimeout = function(cb, delay) {
       const recv = this == null ? window : this;
-      if (internalDepth > 0) return _apply.call(_st, recv, arguments);
+      if (internalDepth > 0) return _rApply(_st, recv, arguments);
       const ms = arguments.length >= 2 ? _toNum(delay) : 0;
       const isShort = !_isFin(ms) || ms <= 250 || ms > 2147483647;
       if (typeof cb !== 'function') {
@@ -70,76 +143,82 @@ function buildMotionTrackerSource(ev) {
           const exp = _now() + clamped;
           if (exp > lastTimerAt) lastTimerAt = exp;
         }
-        const fwd = _slice.call(arguments);
+        const fwd = _rApply(_slice, arguments, []);
         if (arguments.length >= 2) fwd[1] = ms;
-        return _apply.call(_st, recv, fwd);
+        return _rApply(_st, recv, fwd);
       }
-      const args = arguments.length > 2 ? _slice.call(arguments, 2) : null;
+      const args = arguments.length > 2 ? _rApply(_slice, arguments, [2]) : null;
       let id = 0;
-      id = _call.call(_st, recv, function() {
-        if (isShort) _sDel.call(activeShort, id);
+      id = _rApply(_st, recv, [function() {
+        if (isShort) _rApply(_sDel, activeShort, [id]);
         lastTimerAt = _now();
-        try { return args ? _apply.call(cb, window, args) : _call.call(cb, window); } finally { lastTimerAt = _now(); }
-      }, ms);
-      if (isShort && id) _sAdd.call(activeShort, id | 0);
+        try { return args ? _rApply(cb, window, args) : _rApply(cb, window, []); } finally { lastTimerAt = _now(); }
+      }, ms]);
+      if (isShort && id) _rApply(_sAdd, activeShort, [id | 0]);
       return id;
     };
   }
   if (typeof _ct === 'function') {
     window.clearTimeout = function(id) {
       const n = id | 0;
-      _sDel.call(activeShort, n);
-      _sDel.call(activeIntv, n);
-      return _apply.call(_ct, this == null ? window : this, arguments);
+      _rApply(_sDel, activeShort, [n]);
+      _rApply(_sDel, activeIntv, [n]);
+      return _rApply(_ct, this == null ? window : this, arguments);
     };
   }
   if (typeof _si === 'function') {
     window.setInterval = function(cb, delay) {
       const recv = this == null ? window : this;
-      if (internalDepth > 0) return _apply.call(_si, recv, arguments);
+      if (internalDepth > 0) return _rApply(_si, recv, arguments);
       const ms = arguments.length >= 2 ? _toNum(delay) : 0;
       const isShort = !_isFin(ms) || ms <= 250 || ms > 2147483647;
       let id = 0;
       if (typeof cb === 'function') {
-        const args = arguments.length > 2 ? _slice.call(arguments, 2) : null;
-        id = _call.call(_si, recv, function() {
+        const args = arguments.length > 2 ? _rApply(_slice, arguments, [2]) : null;
+        id = _rApply(_si, recv, [function() {
           lastTimerAt = _now();
-          try { return args ? _apply.call(cb, window, args) : _call.call(cb, window); } finally { lastTimerAt = _now(); }
-        }, ms);
+          try { return args ? _rApply(cb, window, args) : _rApply(cb, window, []); } finally { lastTimerAt = _now(); }
+        }, ms]);
       } else {
-        const fwd = _slice.call(arguments);
+        const fwd = _rApply(_slice, arguments, []);
         if (arguments.length >= 2) fwd[1] = ms;
-        id = _apply.call(_si, recv, fwd);
+        id = _rApply(_si, recv, fwd);
       }
-      if (isShort && id) _sAdd.call(activeIntv, id | 0);
+      if (isShort && id) _rApply(_sAdd, activeIntv, [id | 0]);
       return id;
     };
   }
   if (typeof _ci === 'function') {
     window.clearInterval = function(id) {
       const n = id | 0;
-      _sDel.call(activeIntv, n);
-      _sDel.call(activeShort, n);
-      return _apply.call(_ci, this == null ? window : this, arguments);
+      _rApply(_sDel, activeIntv, [n]);
+      _rApply(_sDel, activeShort, [n]);
+      return _rApply(_ci, this == null ? window : this, arguments);
     };
   }
-  window.addEventListener('scroll', ev => {
-    const t = ev && ev.target;
-    if (t && t.nodeType === 1 && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
-    lastScrollAt = _now();
-  }, { capture: true, passive: true });
-  document.addEventListener(${ei}, () => { internalDepth++; });
-  document.addEventListener(${eo}, () => { if (internalDepth > 0) internalDepth--; });
-  document.addEventListener(${p}, ev => { _pd.call(ev); });
-  document.addEventListener(${q}, ev => {
-    const now = _now();
-    if (document.readyState !== 'complete') return;
-    if (document.fonts && document.fonts.status === 'loading') return;
-    if (_sSize.call(activeRafs) > 0 || _sSize.call(activeIntv) > 0 || _sSize.call(activeShort) > 0) return;
-    if (now < lastRafAt || now < lastTimerAt || now < lastScrollAt) return;
-    if ((now - lastRafAt) < 60 || (now - lastTimerAt) < 60 || (now - lastScrollAt) < 60) return;
-    _pd.call(ev);
-  });
+  internalDepth++;
+  try {
+    window.addEventListener('scroll', ev => {
+      const t = ev && ev.target;
+      if (t && t.nodeType === 1 && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
+      lastScrollAt = _now();
+    }, { capture: true, passive: true });
+    document.addEventListener(${ei}, () => { internalDepth++; });
+    document.addEventListener(${eo}, () => { if (internalDepth > 0) internalDepth--; });
+    document.addEventListener(${p}, ev => { _rApply(_pd, ev, []); });
+    document.addEventListener(${h}, ev => { if (!hasHoverListener && !hasShadow) _rApply(_pd, ev, []); });
+    document.addEventListener(${q}, ev => {
+      const now = _now();
+      if (document.readyState !== 'complete') return;
+      if (document.fonts && document.fonts.status === 'loading') return;
+      if (_rApply(_sSize, activeRafs, []) > 0 || _rApply(_sSize, activeIntv, []) > 0 || _rApply(_sSize, activeShort, []) > 0) return;
+      if (now < lastRafAt || now < lastTimerAt || now < lastScrollAt) return;
+      if ((now - lastRafAt) < 60 || (now - lastTimerAt) < 60 || (now - lastScrollAt) < 60) return;
+      _rApply(_pd, ev, []);
+    });
+  } finally {
+    internalDepth--;
+  }
 })()`;
 }
 
@@ -247,7 +326,7 @@ async function poll(probe, timeout, message, signal, strict = false) {
   throw new Error(typeof message === 'function' ? message() : message);
 }
 
-async function inspect({ selectors, operation, value, remaining, previous, motionEv }) {
+async function inspect({ selectors, operation, value, remaining, previous, motionEv, readKey }) {
   const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
   const match = (text, query) => {
     text = normalize(text);
@@ -365,6 +444,18 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     return { count: 1, css: style.getPropertyValue(value) || String(style[value] ?? '') };
   }
   if (operation === 'read') {
+    if (readKey === 'text') return { count: 1, text: textOf(el) };
+    if (readKey === 'checked') return { count: 1, checked: checked(el) };
+    if (readKey === 'enabled') return { count: 1, enabled: enabled(el) };
+    if (readKey === 'focused') return { count: 1, focused: el.getRootNode().activeElement === el };
+    if (readKey === 'empty') return { count: 1, empty: el.matches('input,textarea') ? el.value === '' : !el.textContent?.trim() };
+    if (readKey === 'value') return { count: 1, value: el.matches('input,textarea,select') ? el.value : undefined };
+    if (readKey === 'attribute') return { count: 1, attribute: value === undefined ? undefined : el.getAttribute(value) };
+    if (readKey === 'innerText') return { count: 1, innerText: el.innerText ?? textOf(el) };
+    if (readKey === 'box') {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return { count: 1, box: el.getClientRects().length && getComputedStyle(el).visibility === 'visible' ? { x, y, width, height } : null };
+    }
     const { x, y, width, height } = el.getBoundingClientRect();
     return { count: 1, visible: visible(el), enabled: enabled(el), checked: checked(el),
       focused: el.getRootNode().activeElement === el,
@@ -493,17 +584,88 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     }
     return sawTracked ? 1 : 0;
   };
-  const finishStability = stable => {
+  const noHoverEffect = (node, hitPoint) => {
+    if (!motionEv) return false;
+    const hoverProps = ['onmousemove', 'onmouseenter', 'onmouseover', 'onmouseleave', 'onmouseout',
+      'onpointermove', 'onpointerenter', 'onpointerover', 'onpointerleave', 'onpointerout'];
+    const hoverAttrSel = '[onmousemove],[onmouseenter],[onmouseover],[onmouseleave],[onmouseout],'
+      + '[onpointermove],[onpointerenter],[onpointerover],[onpointerleave],[onpointerout]';
+    let w = node.ownerDocument && node.ownerDocument.defaultView;
+    let rulesLeft = 400;
+    const scanSheet = sheet => {
+      if (!sheet) return false;
+      let rules;
+      try { rules = sheet.cssRules; } catch { return false; }
+      return scanRules(rules);
+    };
+    const scanRules = rules => {
+      if (!rules) return true;
+      for (let i = 0; i < rules.length; i++) {
+        if (--rulesLeft < 0) return false;
+        const r = rules[i];
+        if (r.type === 3 || ('href' in r && 'styleSheet' in r)) {
+          if (!scanSheet(r.styleSheet)) return false;
+          continue;
+        }
+        if (r.selectorText && /:hover\b/i.test(r.selectorText)) return false;
+        if (r.cssRules && !scanRules(r.cssRules)) return false;
+      }
+      return true;
+    };
+    while (w) {
+      const doc = w.document;
+      if (!doc) return false;
+      const hEv = new Event(motionEv + '_h', { cancelable: true });
+      doc.dispatchEvent(hEv);
+      if (!hEv.defaultPrevented) return false;
+      for (let i = 0; i < hoverProps.length; i++) {
+        const k = hoverProps[i];
+        if (w[k] != null || doc[k] != null) return false;
+      }
+      if (doc.querySelector(hoverAttrSel)) return false;
+      // Fail closed if any declarative Shadow DOM exists anywhere in the document.
+      if (doc.querySelector('template[shadowrootmode]')) return false;
+      const sheets = doc.styleSheets;
+      if (sheets) {
+        for (let i = 0; i < sheets.length; i++) {
+          if (!scanSheet(sheets[i])) return false;
+        }
+      }
+      const adopted = doc.adoptedStyleSheets;
+      if (adopted) {
+        for (let i = 0; i < adopted.length; i++) {
+          if (!scanSheet(adopted[i])) return false;
+        }
+      }
+      if (w === window.top) break;
+      if (!w.frameElement) return false;
+      try { w = w.parent; } catch { return false; }
+    }
+    const startNode = (hitPoint && document.elementFromPoint(hitPoint.x, hitPoint.y)) || node;
+    for (let cur = startNode; cur && cur.nodeType === 1; ) {
+      if (cur.shadowRoot) return false;
+      for (let i = 0; i < hoverProps.length; i++) {
+        if (cur[hoverProps[i]] != null) return false;
+      }
+      cur = cur.assignedSlot || cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    return true;
+  };
+  const finishStability = (stable, fast = false) => {
     if (!el.isConnected) return { count: 0 };
     if (!stable) return blocked('element position not stable');
     if (!visible(el)) return blocked('element not visible');
     if (operation !== 'hover' && !enabled(el)) return blocked('element disabled');
-    return { ...hitTest(clickPoint(stable)), box: stable };
+    const res = { ...hitTest(clickPoint(stable)), box: stable };
+    if (fast && res.point && (operation === 'click' || operation === 'check') && noHoverEffect(el, res.point)) {
+      res.fastPipeline = true;
+    }
+    return res;
   };
   const animBefore = hasAnim(el);
   const treeMotion = probeTreeMotion(el);
   if (!scrolled && !animBefore && treeMotion === 1) {
-    return finishStability(box());
+    return finishStability(box(), true);
   }
   const enterInt = () => { if (motionEv) document.dispatchEvent(new Event(motionEv + '_i')); };
   const exitInt = () => { if (motionEv) document.dispatchEvent(new Event(motionEv + '_o')); };
@@ -609,6 +771,7 @@ class Mouse {
 
   dblclick(x, y, options) { return this.click(x, y, { ...options, clickCount: 2 }); }
   wheel(deltaX, deltaY) { return this.#dispatch('mouseWheel', { deltaX, deltaY }); }
+  hasPressedButtons() { return this.#buttons !== 0; }
 }
 
 const scriptSource = (fn, arg) => typeof fn === 'function'
@@ -644,6 +807,8 @@ export class Page extends DirectPage {
   #fetchSync = Promise.resolve();
   #motionEv = '_m' + randomBytes(5).toString('hex');
   #motionPromise;
+  #tainted = false;
+  #motionInstalled = false;
 
   constructor(client, targetId, options, getScope) {
     super(client, targetId);
@@ -718,6 +883,125 @@ export class Page extends DirectPage {
     }
   }
 
+  static fromSession(client, targetId, sessionId, frameId, options, getScope, motionEv, motionPromise) {
+    const page = new Page(client, targetId, options, getScope);
+    if (options.colorScheme !== undefined) page.media.colorScheme = options.colorScheme;
+    if (options.reducedMotion !== undefined) page.media.reducedMotion = options.reducedMotion;
+    if (motionEv) page.#motionEv = motionEv;
+    if (motionPromise) {
+      page.#motionInstalled = true;
+      page.#motionPromise = motionPromise;
+    }
+    page.attachExisting(sessionId, frameId, 'about:blank');
+    return page;
+  }
+
+  static async resetForRecycle(client, browserContextId, targetId, sessionId, frameId, origins = []) {
+    // Hard 2s budget across the ENTIRE reset (prevents 30s hangs on stuck dialogs / beforeunload / dead renderers).
+    let currentFrameId = frameId;
+    const { promise: loaded, resolve: onLoaded, reject: onLoadErr } = Promise.withResolvers();
+    void loaded.catch(() => {});
+    let loaderId;
+    let sawLoad = false;
+    const seenLoaders = new Set();
+    let timedOut = false;
+    const { promise: deadlinePromise, reject: onDeadline } = Promise.withResolvers();
+    void deadlinePromise.catch(() => {});
+    const timer = setTimeout(() => {
+      timedOut = true;
+      const err = new Error('Recycle timed out');
+      onLoadErr(err);
+      onDeadline(err);
+    }, 2000);
+    const onEvent = msg => {
+      if (msg.sessionId !== sessionId) return;
+      if (msg.method === 'Page.javascriptDialogOpening') {
+        // Auto-accept beforeunload and auto-dismiss any other lingering modal dialog so navigation never stalls.
+        const accept = msg.params?.type === 'beforeunload';
+        void client.send('Page.handleJavaScriptDialog', { accept }, sessionId).catch(() => {});
+      } else if (msg.method === 'Page.frameNavigated' && !msg.params.frame?.parentId) {
+        currentFrameId = msg.params.frame.id;
+      } else if (msg.method === 'Page.lifecycleEvent' && msg.params.frameId === currentFrameId && msg.params.name === 'load') {
+        if (loaderId) {
+          if (msg.params.loaderId === loaderId) { sawLoad = true; onLoaded(); }
+        } else {
+          seenLoaders.add(msg.params.loaderId);
+        }
+      }
+    };
+    const onDisc = () => {
+      const err = new Error('CDP disconnected during recycle');
+      onLoadErr(err);
+      onDeadline(err);
+    };
+    client.on('event', onEvent);
+    client.once('disconnect', onDisc);
+    try {
+      const runReset = async () => {
+        // Clear current origin's sessionStorage right before navigating to about:blank (FIFO order).
+        const [, nav] = await Promise.all([
+          client.send('Runtime.evaluate', {
+            expression: 'try{sessionStorage.clear();}catch{}',
+          }, sessionId).catch(() => {}),
+          client.send('Page.navigate', { url: 'about:blank' }, sessionId),
+        ]);
+        if (nav?.errorText) throw new Error(nav.errorText);
+        loaderId = nav?.loaderId;
+        if (loaderId && !sawLoad && !seenLoaders.has(loaderId)) await loaded;
+        if (timedOut) throw new Error('Recycle timed out');
+        // Clear window.name in the FRESH about:blank realm (immune to shadowed/non-writable window.name or pagehide).
+        const clearOps = origins.map(origin =>
+          client.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' }, sessionId));
+        const results = await Promise.all([
+          client.send('Runtime.evaluate', { expression: "window.name = ''" }, sessionId),
+          ...clearOps,
+          client.send('Network.clearBrowserCookies', {}, sessionId),
+          client.send('Network.clearBrowserCache', {}, sessionId),
+          client.send('Browser.resetPermissions', { browserContextId }),
+          client.send('Page.resetNavigationHistory', {}, sessionId),
+          client.send('Target.getTargets', {}),
+        ]);
+        const targets = results.at(-1)?.targetInfos ?? [];
+        const ctxTargets = targets.filter(t => t.browserContextId === browserContextId);
+        if (ctxTargets.length !== 1 || ctxTargets[0].targetId !== targetId || ctxTargets[0].type !== 'page') {
+          throw new Error('BrowserContext had unexpected targets during recycle');
+        }
+        return { frameId: currentFrameId };
+      };
+      return await Promise.race([runReset(), deadlinePromise]);
+    } finally {
+      clearTimeout(timer);
+      client.off('event', onEvent);
+      client.off('disconnect', onDisc);
+    }
+  }
+
+  isRecyclable() {
+    if (this.#tainted || this.isClosed() || !this.#isChromium()) return false;
+    if (this.mouse.hasPressedButtons()) return false;
+    if (this.#routes.length > 0 || this.#fetchEnabled) return false;
+    if (Object.hasOwn(this.client, 'send')) return false;
+    const { sessionId, frameId, sawSubframe } = this.sessionInfo();
+    if (sawSubframe) return false;
+    return Boolean(sessionId && frameId);
+  }
+
+  recycleDescriptor() {
+    const { sessionId, frameId, origins } = this.sessionInfo();
+    return {
+      targetId: this.targetId,
+      sessionId,
+      frameId,
+      origins,
+      motionEv: this.#motionEv,
+      motionPromise: this.#motionPromise ?? null,
+    };
+  }
+
+  async close() {
+    this.#tainted = true;
+    return super.close();
+  }
   async #safeSend(method, params) {
     if (this.isClosed()) return;
     try {
@@ -742,13 +1026,19 @@ export class Page extends DirectPage {
     if (!this.#motionPromise) {
       const p = this.send('Page.addScriptToEvaluateOnNewDocument', {
         source: buildMotionTrackerSource(this.#motionEv),
-      }).catch(err => {
+      }).then(() => {
+        this.#motionInstalled = true;
+      }, err => {
         if (this.#motionPromise === p) this.#motionPromise = undefined;
         throw err;
       });
       this.#motionPromise = p;
     }
     return this.#motionPromise;
+  }
+
+  prewarmMotionTracker() {
+    return this.#ensureMotionTracker().catch(() => {});
   }
 
   async #handleFetchPaused(params) {
@@ -880,6 +1170,7 @@ export class Page extends DirectPage {
 
   async route(pattern, handler) {
     if (typeof handler !== 'function') throw new TypeError('Route handler must be a function');
+    this.#tainted = true;
     const entry = { pattern, handler };
     this.#routes.push(entry);
     try {
@@ -939,15 +1230,18 @@ export class Page extends DirectPage {
   }
 
   async emulateMedia(options = {}) {
+    this.#tainted = true;
     Object.assign(this.media, Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)));
     await this.send('Emulation.setEmulatedMedia', mediaParams(this.media));
   }
 
   async setViewportSize({ width, height }) {
+    this.#tainted = true;
     await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
   }
 
   async addInitScript(script, arg) {
+    this.#tainted = true;
     if (typeof script === 'object') script = script.content ?? await readFile(script.path, 'utf8');
     // Ensure motion tracker registers BEFORE user init scripts so their timers/rAFs are tracked too
     await this.#ensureMotionTracker().catch(() => {});
@@ -1056,15 +1350,18 @@ export class Locator {
     }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + step.reason, this.page.signal);
   }
 
-  #find(operation, value, { timeout = this.page.options.timeout } = {}, step) {
-    return this.#retry(() => this.inspect(operation, value), timeout, step);
+  #find(operation, value, { timeout = this.page.options.timeout, readKey } = {}, step) {
+    return this.#retry(() => this.inspect(operation, value, readKey ? { readKey } : undefined), timeout, step);
   }
 
   async #click(operation, value, { timeout = this.page.options.timeout, delay: hold = 0, clickCount = 1, button = 'left' } = {}, step) {
     const deadline = hold && timeout ? performance.now() + timeout : Infinity;
-    const { point } = await this.#retry(async remaining => {
+    const canFast = (operation === 'click' || operation === 'check') && hold === 0 && clickCount === 1
+      && Object.hasOwn(buttonBits, button);
+    const { point, fastPipeline } = await this.#retry(async remaining => {
       const state = await this.inspect(operation, value, { remaining: Number.isFinite(remaining) ? remaining : undefined });
       if (!state.point) return state;
+      if (canFast && state.fastPipeline) return state;
       await this.page.mouse.move(state.point.x, state.point.y);
       const moved = await this.inspect(operation, value, { previous: state });
       // Hovering is complete once the pointer arrives, even if that removed the target.
@@ -1072,6 +1369,10 @@ export class Locator {
     }, timeout, step);
     if (!point || operation === 'hover') return;
     const { mouse } = this.page;
+    if (canFast && fastPipeline) {
+      await mouse.click(point.x, point.y, { button });
+      return;
+    }
     if (operation === 'click' && hold === 0 && clickCount === 1) {
       await Promise.all([mouse.down({ button }), mouse.up({ button })]);
     } else {
@@ -1092,8 +1393,8 @@ export class Locator {
     }
   }
 
-  click(options) { return this.#step('click', step => this.#click('click', undefined, options, step)); }
-  dblclick(options) { return this.#step('dblclick', step => this.#click('click', undefined, { ...options, clickCount: 2 }, step)); }
+  click(options) { return this.#step('click', async step => { await this.#click('click', undefined, options, step); }); }
+  dblclick(options) { return this.#step('dblclick', async step => { await this.#click('click', undefined, { ...options, clickCount: 2 }, step); }); }
   async dispatchEvent(type, eventInit, options) {
     await this.evaluate((el, { type, eventInit }) => {
       const win = el.ownerDocument.defaultView;
@@ -1141,7 +1442,7 @@ export class Locator {
       await this.page.release(result.objectId);
     }
   }
-  hover(options) { return this.#step('hover', step => this.#click('hover', undefined, options, step)); }
+  hover(options) { return this.#step('hover', async step => { await this.#click('hover', undefined, options, step); }); }
   focus(options) {
     return this.#step('focus', async step => { await this.#find('focus', undefined, options, step); });
   }
@@ -1229,7 +1530,7 @@ export class Locator {
   #check(checked, options) {
     return this.#step(checked ? 'check' : 'uncheck', async step => {
       await this.#click('check', checked, options, step);
-      if ((await this.#find('read', undefined, options, step)).checked !== checked) {
+      if ((await this.#find('read', undefined, { ...options, readKey: 'checked' }, step)).checked !== checked) {
         throw new Error('Click did not change the checked state');
       }
     });
@@ -1237,7 +1538,7 @@ export class Locator {
   check(options) { return this.#check(true, options); }
   uncheck(options) { return this.#check(false, options); }
   #read(method, key, attribute, options) {
-    return this.#step(method, async step => (await this.#find('read', attribute, options, step))[key]);
+    return this.#step(method, async step => (await this.#find('read', attribute, { ...options, readKey: key }, step))[key]);
   }
   textContent(options) { return this.#read('textContent', 'text', undefined, options); }
   innerText(options) { return this.#read('innerText', 'innerText', undefined, options); }
@@ -1315,8 +1616,8 @@ export function expect(actual, negated = false) {
   }
   const web = (name, probe) => (expected, { timeout } = {}) => retry(name, expected, timeout, () => probe(expected));
   const state = (name, probe) => ({ timeout } = {}) => retry(name, undefined, timeout, probe);
-  async function read(probe, attribute, operation = 'read') {
-    const result = await actual.inspect(operation, attribute);
+  async function read(probe, attribute, operation = 'read', readKey = undefined) {
+    const result = await actual.inspect(operation, attribute, readKey ? { readKey } : undefined);
     if (result.count > 1) throw new Error('Strict locator matched ' + result.count + ' elements');
     return result.count ? probe(result) : undefined;
   }
@@ -1328,7 +1629,7 @@ export function expect(actual, negated = false) {
     ...(locator ? {
       toBeVisible: state('toBeVisible', () => actual.isVisible()),
       toBeHidden: state('toBeHidden', async () => !(await actual.isVisible())),
-      toBeEmpty: state('toBeEmpty', () => read(result => result.empty)),
+      toBeEmpty: state('toBeEmpty', () => read(result => result.empty, undefined, 'read', 'empty')),
       toHaveClass: web('toHaveClass', async expected => {
         const classes = await actual.inspect('classes');
         if (Array.isArray(expected)) {
@@ -1346,18 +1647,18 @@ export function expect(actual, negated = false) {
       },
       toHaveText: web('toHaveText', async expected => Array.isArray(expected)
         ? compareTexts(await actual.allTextContents(), expected, false)
-        : read(result => matches(result.text, expected))),
+        : read(result => matches(result.text, expected), undefined, 'read', 'text')),
       toContainText: web('toContainText', async expected => Array.isArray(expected)
         ? compareTexts(await actual.allTextContents(), expected, true)
-        : read(result => matches(result.text, expected, true))),
-      toHaveValue: web('toHaveValue', expected => read(result => result.value === undefined ? undefined : matchesExact(result.value, expected))),
+        : read(result => matches(result.text, expected, true), undefined, 'read', 'text')),
+      toHaveValue: web('toHaveValue', expected => read(result => result.value === undefined ? undefined : matchesExact(result.value, expected), undefined, 'read', 'value')),
       toHaveCount: web('toHaveCount', async expected => await actual.count() === expected),
       toHaveAttribute: (name, expected, { timeout } = {}) => retry('toHaveAttribute', name, timeout,
-        () => read(({ attribute }) => attribute !== null && (expected === undefined || matchesExact(attribute, expected)), name)),
-      toBeChecked: state('toBeChecked', () => read(result => result.checked)),
-      toBeDisabled: state('toBeDisabled', () => read(result => !result.enabled)),
-      toBeEnabled: state('toBeEnabled', () => read(result => result.enabled)),
-      toBeFocused: state('toBeFocused', () => read(result => result.focused)),
+        () => read(({ attribute }) => attribute !== null && (expected === undefined || matchesExact(attribute, expected)), name, 'read', 'attribute')),
+      toBeChecked: state('toBeChecked', () => read(result => result.checked, undefined, 'read', 'checked')),
+      toBeDisabled: state('toBeDisabled', () => read(result => !result.enabled, undefined, 'read', 'enabled')),
+      toBeEnabled: state('toBeEnabled', () => read(result => result.enabled, undefined, 'read', 'enabled')),
+      toBeFocused: state('toBeFocused', () => read(result => result.focused, undefined, 'read', 'focused')),
       toHaveCSS: (name, expected, { timeout } = {}) => retry('toHaveCSS', expected, timeout,
         () => read(({ css }) => matchesExact(css, expected), name, 'css')),
     } : page ? {

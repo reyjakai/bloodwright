@@ -601,7 +601,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
       const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
       assert.equal(i1.result.protocolVersion, '2025-11-25');
-      assert.equal(i1.result.serverInfo.version, '0.7.0');
+      assert.equal(i1.result.serverInfo.version, '0.8.0');
       const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
       assert.equal(i2.result.protocolVersion, '2025-06-18');
       const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
@@ -821,7 +821,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir, BLOODWRIGHT_WARM: '1' });
       try {
         const init = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
-        assert.equal(init.result.serverInfo.version, '0.7.0');
+        assert.equal(init.result.serverInfo.version, '0.8.0');
         // Allow standby Chromium to finish pre-warming
         await new Promise(r => setTimeout(r, 600));
 

@@ -1,4 +1,10 @@
-import { parse } from 'yaml';
+import { createRequire } from 'node:module';
+
+let yamlParse;
+function parseYaml(text, options) {
+  if (!yamlParse) yamlParse = createRequire(import.meta.url)('yaml').parse;
+  return yamlParse(text, options);
+}
 
 const normalize = value => String(value ?? '').replace(/\s+/g, ' ').trim();
 const pattern = /\/(?:\\.|[^/\\])*\//;
@@ -59,7 +65,7 @@ function children(container, sequence) {
 
 export function parseAriaSnapshot(source) {
   const root = { props: {}, children: [] };
-  children(root, parse(source, { maxAliasCount: 0 }) ?? []);
+  children(root, parseYaml(source, { maxAliasCount: 0 }) ?? []);
   return root;
 }
 

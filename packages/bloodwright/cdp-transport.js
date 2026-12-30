@@ -1,3 +1,404 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { createConnection } from 'node:net';
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_WS_FRAME = 128 * 1024 * 1024;
+const MAX_HANDSHAKE_BYTES = 16_384;
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function encodeWsFrame(opcode, payloadBuf) {
+  const len = payloadBuf.length;
+  const mask = randomBytes(4);
+  let headerLen = 2 + 4;
+  if (len >= 126 && len <= 65535) headerLen += 2;
+  else if (len > 65535) headerLen += 8;
+  const frame = Buffer.allocUnsafe(headerLen + len);
+  frame[0] = 0x80 | opcode;
+  let off = 2;
+  if (len < 126) {
+    frame[1] = 0x80 | len;
+  } else if (len <= 65535) {
+    frame[1] = 0x80 | 126;
+    frame.writeUInt16BE(len, 2);
+    off = 4;
+  } else {
+    frame[1] = 0x80 | 127;
+    frame.writeBigUInt64BE(BigInt(len), 2);
+    off = 10;
+  }
+  frame[off] = mask[0];
+  frame[off + 1] = mask[1];
+  frame[off + 2] = mask[2];
+  frame[off + 3] = mask[3];
+  off += 4;
+  const m0 = mask[0], m1 = mask[1], m2 = mask[2], m3 = mask[3];
+  let i = 0;
+  for (; i + 3 < len; i += 4) {
+    frame[off + i] = payloadBuf[i] ^ m0;
+    frame[off + i + 1] = payloadBuf[i + 1] ^ m1;
+    frame[off + i + 2] = payloadBuf[i + 2] ^ m2;
+    frame[off + i + 3] = payloadBuf[i + 3] ^ m3;
+  }
+  for (; i < len; i++) frame[off + i] = payloadBuf[i] ^ mask[i & 3];
+  return frame;
+}
+
+export async function openRawWebSocketTransport(url, timeout, signal) {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const port = Number(url.port) || 80;
+    // WHATWG URL keeps brackets on IPv6 hostnames (`[::1]`), which POSIX getaddrinfo rejects.
+    const rawHost = url.hostname;
+    const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+    const path = (url.pathname || '/') + (url.search || '');
+    const key = randomBytes(16).toString('base64');
+    const expectedAccept = createHash('sha1').update(key + WS_GUID).digest('base64');
+    const socket = createConnection({ host, port });
+    socket.setNoDelay(true);
+    let handshakeBuf = Buffer.alloc(0);
+    let settled = false;
+    const timer = timeout ? setTimeout(() => fail('CDP WebSocket connection timed out'), timeout) : undefined;
+
+    function cleanupHandshake() {
+      clearTimeout(timer);
+      socket.off('connect', onConnect);
+      socket.off('data', onHandshakeData);
+      socket.off('error', onError);
+      socket.off('close', onEarlyClose);
+      signal?.removeEventListener('abort', onAbort);
+    }
+    function destroyQuietly() {
+      // Keep a no-op error listener so late ECONNRESET after destroy never crashes Node.
+      socket.on('error', () => {});
+      socket.destroy();
+    }
+    function fail(msg) {
+      if (settled) return;
+      settled = true;
+      cleanupHandshake();
+      destroyQuietly();
+      reject(new Error(msg));
+    }
+    function onError() { fail('CDP WebSocket connection failed'); }
+    function onEarlyClose() { fail('CDP WebSocket connection failed'); }
+    function onAbort() {
+      if (settled) return;
+      settled = true;
+      cleanupHandshake();
+      destroyQuietly();
+      reject(signal.reason);
+    }
+    function onConnect() {
+      socket.write(
+        `GET ${path} HTTP/1.1\r\n` +
+        `Host: ${url.host}\r\n` +
+        `Upgrade: websocket\r\n` +
+        `Connection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${key}\r\n` +
+        `Sec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    }
+    function onHandshakeData(chunk) {
+      handshakeBuf = handshakeBuf.length ? Buffer.concat([handshakeBuf, chunk]) : chunk;
+      const sep = handshakeBuf.indexOf('\r\n\r\n');
+      if ((sep === -1 && handshakeBuf.length > MAX_HANDSHAKE_BYTES) || sep > MAX_HANDSHAKE_BYTES) {
+        fail('CDP WebSocket handshake too large');
+        return;
+      }
+      if (sep === -1) return;
+      const head = handshakeBuf.subarray(0, sep).toString('latin1');
+      const leftover = Buffer.from(handshakeBuf.subarray(sep + 4));
+      handshakeBuf = Buffer.alloc(0);
+      const lines = head.split('\r\n');
+      if (!/^HTTP\/1\.1 101(?: |$)/.test(lines[0] || '')) {
+        fail('CDP WebSocket upgrade failed');
+        return;
+      }
+      let upgradeOk = false;
+      let connectionOk = false;
+      let acceptCount = 0;
+      let acceptOk = false;
+      for (let i = 1; i < lines.length; i++) {
+        const colon = lines[i].indexOf(':');
+        if (colon === -1) continue;
+        const name = lines[i].slice(0, colon).trim().toLowerCase();
+        const val = lines[i].slice(colon + 1).trim();
+        if (name === 'upgrade') {
+          if (val.toLowerCase() === 'websocket') upgradeOk = true;
+        } else if (name === 'connection') {
+          const tokens = val.toLowerCase().split(',').map(t => t.trim());
+          if (tokens.includes('upgrade')) connectionOk = true;
+        } else if (name === 'sec-websocket-accept') {
+          acceptCount++;
+          if (val === expectedAccept) acceptOk = true;
+        } else if ((name === 'sec-websocket-extensions' || name === 'sec-websocket-protocol') && val.length > 0) {
+          fail('CDP WebSocket unexpected ' + name);
+          return;
+        }
+      }
+      if (!upgradeOk || !connectionOk || acceptCount !== 1 || !acceptOk) {
+        fail('CDP WebSocket invalid handshake response');
+        return;
+      }
+      settled = true;
+      cleanupHandshake();
+      // Attach transport listeners immediately before resolving so no error/close/data can escape before listen().
+      resolve(rawSocketTransport(socket, leftover));
+    }
+
+    socket.on('connect', onConnect);
+    socket.on('data', onHandshakeData);
+    socket.on('error', onError);
+    socket.on('close', onEarlyClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function rawSocketTransport(socket, initialData) {
+  let closed = false;
+  let chunks = initialData && initialData.length ? [initialData] : [];
+  let totalBytes = initialData ? initialData.length : 0;
+  let fragChunks = [];
+  let fragBytes = 0;
+  let fragOpcode = 0;
+  let handlers = null;
+  let earlyTerminal = null; // { kind: 'error'|'close', reason: string }
+
+  function releaseBuffers() {
+    chunks = [];
+    totalBytes = 0;
+    fragChunks = [];
+    fragBytes = 0;
+    fragOpcode = 0;
+  }
+
+  function terminate(kind, reason, destroySocket = true) {
+    if (closed) return;
+    closed = true;
+    releaseBuffers();
+    if (destroySocket) socket.destroy();
+    if (handlers) {
+      const h = handlers;
+      handlers = null;
+      if (kind === 'error') h.error(reason);
+      else h.close(reason);
+    } else {
+      earlyTerminal = { kind, reason };
+    }
+  }
+
+  function peekByte(index) {
+    let off = index;
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i];
+      if (off < c.length) return c[off];
+      off -= c.length;
+    }
+    return 0;
+  }
+
+  function consumeBytes(n) {
+    if (n === 0) return Buffer.alloc(0);
+    if (chunks.length === 1 && chunks[0].length === n) {
+      const out = chunks[0];
+      chunks = [];
+      totalBytes = 0;
+      return out;
+    }
+    if (chunks[0].length >= n) {
+      const head = chunks[0];
+      const out = Buffer.from(head.subarray(0, n));
+      if (head.length === n) chunks.shift();
+      else chunks[0] = Buffer.from(head.subarray(n));
+      totalBytes -= n;
+      return out;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let written = 0;
+    while (written < n) {
+      const head = chunks[0];
+      const need = n - written;
+      if (head.length <= need) {
+        head.copy(out, written);
+        written += head.length;
+        chunks.shift();
+      } else {
+        head.copy(out, written, 0, need);
+        chunks[0] = Buffer.from(head.subarray(need));
+        written += need;
+      }
+    }
+    totalBytes -= n;
+    return out;
+  }
+
+  function readHeaderInt(offset, byteLen) {
+    const tmp = Buffer.allocUnsafe(byteLen);
+    for (let i = 0; i < byteLen; i++) tmp[i] = peekByte(offset + i);
+    return byteLen === 2 ? tmp.readUInt16BE(0) : tmp.readBigUInt64BE(0);
+  }
+
+  function decodeText(buf) {
+    try {
+      return utf8Decoder.decode(buf);
+    } catch {
+      terminate('error', 'CDP WebSocket invalid UTF-8');
+      return null;
+    }
+  }
+
+  function processFrames() {
+    while (!closed && handlers) {
+      if (totalBytes < 2) break;
+      const b0 = peekByte(0);
+      const b1 = peekByte(1);
+      if ((b0 & 0x70) !== 0) {
+        terminate('error', 'CDP WebSocket unexpected RSV bits');
+        return;
+      }
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      if (masked) {
+        terminate('error', 'CDP WebSocket masked server frame');
+        return;
+      }
+      const isControl = (opcode & 0x8) !== 0;
+      let payloadLen = b1 & 0x7f;
+      if (isControl) {
+        if (!fin || payloadLen > 125 || opcode > 0xA) {
+          terminate('error', 'CDP WebSocket invalid control frame');
+          return;
+        }
+      } else if (opcode > 0x2) {
+        terminate('error', 'CDP WebSocket reserved opcode');
+        return;
+      }
+      let headerLen = 2;
+      if (payloadLen === 126) {
+        if (totalBytes < 4) break;
+        payloadLen = Number(readHeaderInt(2, 2));
+        headerLen = 4;
+      } else if (payloadLen === 127) {
+        if (totalBytes < 10) break;
+        const big = readHeaderInt(2, 8);
+        if (big > BigInt(MAX_WS_FRAME)) {
+          terminate('error', 'CDP WebSocket frame too large');
+          return;
+        }
+        payloadLen = Number(big);
+        headerLen = 10;
+      }
+      if (payloadLen > MAX_WS_FRAME) {
+        terminate('error', 'CDP WebSocket frame too large');
+        return;
+      }
+      if (totalBytes < headerLen + payloadLen) break;
+      consumeBytes(headerLen);
+      const payload = consumeBytes(payloadLen);
+
+      if (opcode === 0x8) { // Close
+        if (!closed && socket.writable) {
+          const closeFrame = encodeWsFrame(0x8, Buffer.alloc(0));
+          const killTimer = setTimeout(() => socket.destroy(), 250);
+          killTimer.unref();
+          socket.end(closeFrame, () => { clearTimeout(killTimer); socket.destroy(); });
+        }
+        terminate('close', 'CDP WebSocket closed', false);
+        return;
+      }
+      if (opcode === 0x9) { // Ping -> Pong
+        if (!closed && socket.writable) socket.write(encodeWsFrame(0xA, payload));
+        continue;
+      }
+      if (opcode === 0xA) continue; // Pong
+
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (fragOpcode !== 0) {
+          terminate('error', 'CDP WebSocket unexpected data frame during fragmentation');
+          return;
+        }
+        if (fin) {
+          if (opcode === 0x1) {
+            const str = decodeText(payload);
+            if (str === null) return;
+            handlers.message(str);
+          } else {
+            handlers.message(payload);
+          }
+        } else {
+          fragOpcode = opcode;
+          fragChunks = [payload];
+          fragBytes = payload.length;
+        }
+      } else if (opcode === 0x0) {
+        if (fragOpcode === 0) {
+          terminate('error', 'CDP WebSocket unexpected continuation frame');
+          return;
+        }
+        fragBytes += payload.length;
+        if (fragBytes > MAX_WS_FRAME) {
+          terminate('error', 'CDP WebSocket fragmented message too large');
+          return;
+        }
+        fragChunks.push(payload);
+        if (fin) {
+          const full = Buffer.concat(fragChunks, fragBytes);
+          const op = fragOpcode;
+          fragChunks = [];
+          fragBytes = 0;
+          fragOpcode = 0;
+          if (op === 0x1) {
+            const str = decodeText(full);
+            if (str === null) return;
+            handlers.message(str);
+          } else {
+            handlers.message(full);
+          }
+        }
+      }
+    }
+  }
+
+  // Attach socket listeners IMMEDIATELY so errors/closes before listen() never crash Node or vanish.
+  socket.on('data', chunk => {
+    if (closed || !chunk.length) return;
+    chunks.push(chunk);
+    totalBytes += chunk.length;
+    if (handlers) processFrames();
+  });
+  socket.on('error', () => terminate('error', 'CDP WebSocket failed'));
+  socket.on('close', () => terminate('close', 'CDP WebSocket closed', false));
+
+  return {
+    send(payload) {
+      if (closed || !socket.writable) throw new Error('CDP WebSocket is closed');
+      socket.write(encodeWsFrame(0x1, Buffer.from(payload, 'utf8')));
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      handlers = null;
+      releaseBuffers();
+      socket.destroy();
+    },
+    isOpen: () => !closed && socket.writable && !socket.destroyed,
+    listen(h) {
+      if (closed) {
+        const term = earlyTerminal ?? { kind: 'close', reason: 'CDP WebSocket closed' };
+        earlyTerminal = null;
+        queueMicrotask(() => {
+          if (term.kind === 'error') h.error(term.reason);
+          else h.close(term.reason);
+        });
+        return;
+      }
+      handlers = h;
+      if (totalBytes > 0) processFrames();
+    },
+  };
+}
+
 export function webSocketTransport(socket) {
   return {
     send: payload => socket.send(payload),

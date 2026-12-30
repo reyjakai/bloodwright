@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { pipeTransport, webSocketTransport } from './cdp-transport.js';
+import { openRawWebSocketTransport, pipeTransport, webSocketTransport } from './cdp-transport.js';
 import { launchBrowser, launchBrowserPipe, operationTimeout } from './launcher.js';
 
 const maxDiscoveryBytes = 65_536;
@@ -196,8 +196,10 @@ export class CDPClient extends EventEmitter {
 
 async function connect(endpoint, timeout, local, signal, pid) {
   const url = await discoverWebSocket(endpoint, timeout, signal);
-  const socket = await openWebSocket(url, timeout, signal);
-  return new CDPClient(socket, timeout, local, pid);
+  const transport = url.protocol === 'ws:'
+    ? await openRawWebSocketTransport(url, timeout, signal)
+    : await openWebSocket(url, timeout, signal);
+  return new CDPClient(transport, timeout, local, pid);
 }
 
 async function launchPipe(options, timeout, signal) {
