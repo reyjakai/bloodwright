@@ -601,7 +601,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
       const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
       assert.equal(i1.result.protocolVersion, '2025-11-25');
-      assert.equal(i1.result.serverInfo.version, '0.9.0');
+      assert.equal(i1.result.serverInfo.version, '0.10.0');
       const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
       assert.equal(i2.result.protocolVersion, '2025-06-18');
       const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
@@ -821,7 +821,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir, BLOODWRIGHT_WARM: '1' });
       try {
         const init = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
-        assert.equal(init.result.serverInfo.version, '0.9.0');
+        assert.equal(init.result.serverInfo.version, '0.10.0');
         // Allow standby Chromium to finish pre-warming
         await new Promise(r => setTimeout(r, 600));
 
@@ -2019,6 +2019,109 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       await rm(ddir, { recursive: true, force: true }).catch(() => {});
       await rm(profDir, { recursive: true, force: true }).catch(() => {});
       await rm(outDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('exercises v0.10.0 SWAR JSON/Base64 edge cases, --keep-warm / BLOODWRIGHT_KEEP_ALIVE_MS reuse & idle reap, and fast close', async () => {
+    const srv = createServer((req, res) => {
+      if (req.url === '/large') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>SWAR &amp; KeepWarm</title></head><body>
+          <h1>SWAR JSON &amp; Base64</h1>
+          <div id="box" style="width:200px;height:120px;background:linear-gradient(135deg,#e11d48,#3b82f6)">Box</div>
+        </body></html>`);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><title>FastClose</title></head><body><main><h1>OK</h1></main></body></html>');
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const ddir = await mkdtemp(join(tmpdir(), 'bw-v0100-ka-'));
+    const shotDir = await mkdtemp(join(tmpdir(), 'bw-v0100-shot-'));
+    const makeEnv = (extra = {}) => ({
+      ...process.env,
+      BLOODWRIGHT_DAEMON_DIR: ddir,
+      ...(process.env.BLOODWRIGHT_TEST_CHROME ? { BLOODWRIGHT_BROWSER_PATH: process.env.BLOODWRIGHT_TEST_CHROME } : {}),
+      ...extra,
+    });
+    const cliRun = (args, extraEnv = {}, stdinData) => new Promise((res, rej) => {
+      const c = spawn(nativeBin, args, { env: makeEnv(extraEnv), stdio: ['pipe', 'pipe', 'pipe'] });
+      const o = [], e = [];
+      c.stdout.on('data', d => o.push(d));
+      c.stderr.on('data', d => e.push(d));
+      c.on('error', rej);
+      c.on('exit', code => res({ code, out: Buffer.concat(o).toString(), err: Buffer.concat(e).toString() }));
+      if (stdinData !== undefined) c.stdin.end(stdinData);
+      else c.stdin.end();
+    });
+
+    try {
+      // 1. Start daemon with --keep-warm + short BLOODWRIGHT_KEEP_ALIVE_MS=1500 so we test BOTH reuse and idle reaping!
+      assert.equal((await cliRun(['daemon', 'start', '--keep-warm'], { BLOODWRIGHT_KEEP_ALIVE_MS: '1500' })).code, 0);
+
+      // 2. Open page, exercise SWAR 64-bit JSON scanner/serializer at every alignment offset (0..7)
+      //    with quotes, backslashes, control chars, UTF-8 multibyte, and a >64 KiB string!
+      assert.equal((await cliRun(['open', `${base}/large`, '--engine', 'chromium'])).code, 0);
+
+      const swarExpr = `(() => {
+        const samples = [];
+        for (let off = 0; off < 16; off++) {
+          const pad = 'a'.repeat(off);
+          samples.push(pad + '"' + pad + '\\\\' + pad + '\\n\\r\\t\\b\\f\\u0000\\u0001\\u001f' + 'é日本語🚀' + pad);
+        }
+        samples.push('0123456789abcdef'.repeat(4500)); // 72 KiB clean ASCII (hits SWAR 8-byte fast path hard)
+        samples.push('x'.repeat(1000) + '"' + 'y'.repeat(1000) + '\\\\' + 'z'.repeat(1000));
+        return samples;
+      })()`;
+      const swarRes = await cliRun(['--json', 'eval', swarExpr]);
+      assert.equal(swarRes.code, 0, swarRes.err);
+      const swarVals = JSON.parse(swarRes.out).value;
+      assert.equal(swarVals.length, 18);
+      for (let off = 0; off < 16; off++) {
+        const pad = 'a'.repeat(off);
+        const expected = pad + '"' + pad + '\\' + pad + '\n\r\t\b\f\x00\x01\x1f' + 'é日本語🚀' + pad;
+        assert.equal(swarVals[off], expected, `SWAR JSON mismatch at offset ${off}`);
+      }
+      assert.equal(swarVals[16].length, 72000);
+      assert.equal(swarVals[16], '0123456789abcdef'.repeat(4500));
+      assert.equal(swarVals[17], 'x'.repeat(1000) + '"' + 'y'.repeat(1000) + '\\' + 'z'.repeat(1000));
+
+      // 3. Verify 4-char unrolled Base64 decoder produces valid PNG file on screenshot
+      const shotPath = join(shotDir, 'swar-b64.png');
+      const shotRes = await cliRun(['screenshot', shotPath]);
+      assert.equal(shotRes.code, 0, shotRes.err);
+      const pngBytes = await readFile(shotPath);
+      assert.ok(pngBytes.length > 500, 'PNG screenshot too small');
+      assert.deepEqual([...pngBytes.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 'Invalid PNG magic after 4-char Base64 decode');
+
+      // 4. Close session (shared host stays alive for 1500ms!), then immediately re-open and verify warm reuse + isolation
+      assert.equal((await cliRun(['eval', 'localStorage.setItem("ka", "leaked")'])).code, 0);
+      assert.equal((await cliRun(['close'])).code, 0);
+      const tWarm = performance.now();
+      assert.equal((await cliRun(['open', `${base}/large`, '--engine', 'chromium'])).code, 0);
+      const warmOpenMs = performance.now() - tWarm;
+      const isoCheck = await cliRun(['--json', 'eval', 'localStorage.getItem("ka")']);
+      assert.equal(isoCheck.code, 0);
+      assert.equal(JSON.parse(isoCheck.out).value, null, 'Reused keep-warm host must isolate BrowserContext storage');
+      assert.ok(warmOpenMs < 1500, `Expected warm keep-alive open, took ${warmOpenMs.toFixed(1)}ms`);
+      assert.equal((await cliRun(['close'])).code, 0);
+
+      // 5. Wait past keep_alive_ms (1500ms) so daemon idle tick reaps the idle shared host, then confirm a fresh open still works cleanly!
+      await new Promise(r => setTimeout(r, 1800));
+      assert.equal((await cliRun(['open', `${base}/`, '--engine', 'chromium'])).code, 0);
+      assert.equal((await cliRun(['text', 'h1'])).out.trim(), 'OK');
+      assert.equal((await cliRun(['close'])).code, 0);
+
+      // 6. Reject invalid --keep-warm on non-daemon/non-mcp commands
+      const badKw = await cliRun(['open', `${base}/`, '--keep-warm']);
+      assert.notEqual(badKw.code, 0);
+      assert.match(badKw.err, /--keep-warm/);
+    } finally {
+      await cliRun(['daemon', 'stop']).catch(() => {});
+      await new Promise(r => srv.close(r));
+      await rm(ddir, { recursive: true, force: true }).catch(() => {});
+      await rm(shotDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 });

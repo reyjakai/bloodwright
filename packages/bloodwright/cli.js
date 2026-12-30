@@ -105,7 +105,7 @@ const help = `Usage: bloodwright [global options] <command>
   status | sessions | close
   daemon start | stop | status
   mcp [--engine auto|blood|chromium] [--headed] [--cdp-url <url>]
-  test [paths...] [--workers N] [--executable-path PATH] [--headless] [--no-sandbox] [--share-browser] [--timeout MS]
+  test [paths...] [--workers N] [--executable-path PATH] [--headless] [--no-sandbox] [--share-browser] [--threads] [--timeout MS]
 
 Targets can be snapshot refs (@e1 or e1) or CSS selectors.
 Playwright-specific selectors require the optional playwright package. Tab indexes are zero-based.
@@ -148,7 +148,7 @@ const commandOptions = {
   mcp: browserOptions,
   snapshot: ['diff', 'interactive'],
   screenshot: ['full-page'],
-  test: ['workers', 'executable-path', 'headless', 'no-sandbox', 'share-browser', 'isolate-browsers'],
+  test: ['workers', 'executable-path', 'headless', 'no-sandbox', 'share-browser', 'isolate-browsers', 'threads'],
 };
 
 const timedCommands = new Set([
@@ -230,6 +230,7 @@ async function main() {
       'no-sandbox': { type: 'boolean' },
       'share-browser': { type: 'boolean' },
       'isolate-browsers': { type: 'boolean' },
+      threads: { type: 'boolean' },
     },
   });
   if (values.help || (!positionals.length && !values.version)) {
@@ -273,7 +274,7 @@ async function main() {
         workers: workers === undefined ? undefined : Number(workers),
         executablePath: values['executable-path'], headless: values.headless,
         chromiumSandbox: !values['no-sandbox'], shareBrowser: values['share-browser'],
-        isolateBrowsers: values['isolate-browsers'], timeout,
+        isolateBrowsers: values['isolate-browsers'], threads: values.threads, timeout,
       });
       process.exitCode = failed ? 1 : 0;
       return;
@@ -329,6 +330,6 @@ async function main() {
 try {
   await main();
 } catch (error) {
-  process.stderr.write('bloodwright: ' + error.message.split('\n')[0] + '\n');
+  process.stderr.write('bloodwright: ' + String(error?.message ?? error).split('\n')[0] + '\n');
   process.exitCode = 1;
 }

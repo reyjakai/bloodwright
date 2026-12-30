@@ -232,7 +232,7 @@ type TestType<Test, Worker> = TestDefinition<Test & Worker> & {
 export const test: TestType<{ page: Page; context: BrowserContext }, { browser: Browser }>;
 export default test;
 /** Runs specs once per process. Start a new process for another run. */
-export function runTests(paths?: string[], options?: LaunchOptions & { workers?: number; shareBrowser?: boolean; isolateBrowsers?: boolean; grep?: string | RegExp; durations?: boolean }): Promise<{
+export function runTests(paths?: string[], options?: LaunchOptions & { workers?: number; shareBrowser?: boolean; isolateBrowsers?: boolean; threads?: boolean; grep?: string | RegExp; durations?: boolean }): Promise<{
   passed: number;
   failed: number;
   skipped: number;

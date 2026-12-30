@@ -905,9 +905,9 @@ try {
       { name: 'raihankhan-mcp', fn: t => runBwStyleMcpTask(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
       { name: 'raihankhan-batch', fn: t => runRaihankhanBatchTask(bwEnv, srv.base, t) },
       { name: 'playwright-api', fn: t => runPlaywrightApiTask(srv.base, t) },
-      { name: 'v0.9.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
-      { name: 'v0.9.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
-      { name: 'v0.9.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
+      { name: 'v0.10.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
+      { name: 'v0.10.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
+      { name: 'v0.10.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
     ];
 
     for (const task of tasks) {
@@ -981,16 +981,23 @@ try {
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.9.0',
+          name: 'reyjakai/bloodwright v0.10.0',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.9.0 (--share-browser)',
+          name: 'reyjakai/bloodwright v0.10.0 (--share-browser)',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--share-browser', '--executable-path', CHROME, specDir],
+          cwd: specDir,
+          env: { ...process.env },
+        },
+        {
+          name: 'reyjakai/bloodwright v0.10.0 (--share-browser --threads)',
+          cmd: process.execPath,
+          args: [oursCli, 'test', '--workers', '4', '--share-browser', '--threads', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },

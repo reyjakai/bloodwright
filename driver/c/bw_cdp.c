@@ -2782,30 +2782,24 @@ void bw_cdp_close(BwCdp *c) {
         int need_tree_fallback = !c->job_assigned;
         int root_exited = 0;
         // Keep c->proc_handle open until AFTER kill_process_tree_win so Windows cannot recycle saved_pid!
-        // Ephemeral temp profiles need only a brief graceful window (60ms) when Browser.close was sent;
-        // shared-host (no host WS) skips waiting and terminates the Job Object immediately (<2ms);
-        // persistent user profiles keep the full 500ms flush window.
-        DWORD grace_ms = sent_browser_close ? (c->owns_profile ? 60 : 500) : 0;
-        if (c->proc_handle) {
-            if (WaitForSingleObject(c->proc_handle, grace_ms) == WAIT_OBJECT_0) {
-                root_exited = 1;
-            } else {
-                TerminateProcess(c->proc_handle, 0);
-                if (WaitForSingleObject(c->proc_handle, 1000) == WAIT_OBJECT_0) root_exited = 1;
-            }
-        }
-        if (c->job_handle) {
+        // Fast-path for ephemeral shared/headless hosts (owns_profile && !sent_browser_close && job_assigned):
+        // terminate the entire Job Object FIRST so root + GPU + network + renderer + crashpad exit in
+        // parallel in 1 syscall, then wait up to 400ms on IOCP for ACTIVE_PROCESS_ZERO!
+        // Persistent user profiles keep the full 500ms graceful Browser.close flush window.
+        int fast_job_kill = (c->job_handle && c->job_assigned && c->owns_profile && !sent_browser_close);
+        if (fast_job_kill) {
             if (!TerminateJobObject(c->job_handle, 0)) need_tree_fallback = 1;
             if (c->iocp_handle) {
                 int zero_seen = 0;
-                double until = bw_now_ms() + 1000.0;
+                double until = bw_now_ms() + 400.0;
                 for (;;) {
                     double rem = until - bw_now_ms();
                     if (rem <= 0.0) break;
                     DWORD msg = 0;
                     ULONG_PTR key = 0;
                     LPOVERLAPPED ov = NULL;
-                    if (!GetQueuedCompletionStatus(c->iocp_handle, &msg, &key, &ov, (DWORD)rem)) break;
+                    DWORD wait_ms = (rem < 1.0) ? 1 : (DWORD)(rem + 0.999999);
+                    if (!GetQueuedCompletionStatus(c->iocp_handle, &msg, &key, &ov, wait_ms)) break;
                     if (msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) { zero_seen = 1; break; }
                 }
                 if (!zero_seen) need_tree_fallback = 1;
@@ -2816,6 +2810,49 @@ void bw_cdp_close(BwCdp *c) {
             }
             CloseHandle(c->job_handle);
             c->job_handle = NULL;
+            if (c->proc_handle) {
+                if (WaitForSingleObject(c->proc_handle, 50) == WAIT_OBJECT_0) {
+                    root_exited = 1;
+                } else {
+                    TerminateProcess(c->proc_handle, 0);
+                    if (WaitForSingleObject(c->proc_handle, 200) == WAIT_OBJECT_0) root_exited = 1;
+                    need_tree_fallback = 1;
+                }
+            }
+        } else {
+            DWORD grace_ms = sent_browser_close ? (c->owns_profile ? 60 : 500) : 0;
+            if (c->proc_handle) {
+                if (WaitForSingleObject(c->proc_handle, grace_ms) == WAIT_OBJECT_0) {
+                    root_exited = 1;
+                } else {
+                    TerminateProcess(c->proc_handle, 0);
+                    if (WaitForSingleObject(c->proc_handle, 1000) == WAIT_OBJECT_0) root_exited = 1;
+                }
+            }
+            if (c->job_handle) {
+                if (!TerminateJobObject(c->job_handle, 0)) need_tree_fallback = 1;
+                if (c->iocp_handle) {
+                    int zero_seen = 0;
+                    double until = bw_now_ms() + 1000.0;
+                    for (;;) {
+                        double rem = until - bw_now_ms();
+                        if (rem <= 0.0) break;
+                        DWORD msg = 0;
+                        ULONG_PTR key = 0;
+                        LPOVERLAPPED ov = NULL;
+                        DWORD wait_ms = (rem < 1.0) ? 1 : (DWORD)(rem + 0.999999);
+                        if (!GetQueuedCompletionStatus(c->iocp_handle, &msg, &key, &ov, wait_ms)) break;
+                        if (msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) { zero_seen = 1; break; }
+                    }
+                    if (!zero_seen) need_tree_fallback = 1;
+                    CloseHandle(c->iocp_handle);
+                    c->iocp_handle = NULL;
+                } else {
+                    need_tree_fallback = 1;
+                }
+                CloseHandle(c->job_handle);
+                c->job_handle = NULL;
+            }
         }
         if (need_tree_fallback && saved_pid != 0) {
             kill_process_tree_win(saved_pid, c->has_create_time ? &c->proc_create_time : NULL, root_exited);
@@ -2859,8 +2896,9 @@ void bw_cdp_close(BwCdp *c) {
         if (sep && strcmp(sep + 1, "profile") == 0) *sep = '\0';
         bw_rmdir_rf(parent);
 #ifdef _WIN32
-        for (int tries = 0; tries < 25 && GetFileAttributesA(parent) != INVALID_FILE_ATTRIBUTES; tries++) {
-            bw_sleep_ms(20);
+        // Cap synchronous Defender lock retry at 60ms (6x10ms); orphaned temp dirs are also swept on daemon boot
+        for (int tries = 0; tries < 6 && GetFileAttributesA(parent) != INVALID_FILE_ATTRIBUTES; tries++) {
+            bw_sleep_ms(10);
             bw_rmdir_rf(parent);
         }
 #endif

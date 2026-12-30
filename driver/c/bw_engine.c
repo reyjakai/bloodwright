@@ -2657,13 +2657,22 @@ static BwSession *engine_find(BwEngine *e, const char *name) {
     return NULL;
 }
 
+static int  bw_shared_pool_claim_sole_shutdown(BwSharedBrowserPool *p, BwSharedBrowser *sb);
 static void bw_shared_pool_release(BwSharedBrowserPool *pool, BwSharedBrowser *sb);
 static void bw_shared_pool_release_profile(BwSharedBrowserPool *p, const char *sname, const char *dir);
 
 static void session_destroy(BwSession *s) {
     if (!s) return;
-    // For external cdpUrl or shared-host browsers, dispose ONLY our created browserContext and never kill the browser!
-    if (!s->cdp.owns_process && s->cdp.connected && !s->cdp.disconnected &&
+    // Fast-path: if we are the sole remaining reference on an ephemeral shared-host browser with
+    // keep-alive disabled (or pool shutting down), atomically unlink it under sp_lock and skip the
+    // Target.disposeBrowserContext wait — Chrome is about to be torn down cleanly in <20ms!
+    // Otherwise (sibling sessions active, keep-alive enabled, or external cdpUrl), dispose ONLY our
+    // created browserContext (with a tight 250ms cap on shared hosts since disposeOnDetach:true is set).
+    int sole_shared_teardown = 0;
+    if (s->shared_pool && s->shared_browser) {
+        sole_shared_teardown = bw_shared_pool_claim_sole_shutdown(s->shared_pool, s->shared_browser);
+    }
+    if (!sole_shared_teardown && !s->cdp.owns_process && s->cdp.connected && !s->cdp.disconnected &&
         s->has_browser_ctx && s->browser_ctx_id[0]) {
         BwBuf p;
         bw_buf_init(&p, 192);
@@ -2671,7 +2680,8 @@ static void session_destroy(BwSession *s) {
         bw_buf_put_json_cstr(&p, s->browser_ctx_id);
         bw_buf_putc(&p, '}');
         char dummy[128];
-        BwJson *r = bw_cdp_call(&s->cdp, NULL, "Target.disposeBrowserContext", p.data, 2000, dummy, sizeof(dummy));
+        int disp_to = s->shared_browser ? 250 : 1000;
+        BwJson *r = bw_cdp_call(&s->cdp, NULL, "Target.disposeBrowserContext", p.data, disp_to, dummy, sizeof(dummy));
         if (r) bw_json_free(r);
         bw_buf_free(&p);
     }
@@ -3237,16 +3247,17 @@ void bw_warm_pool_destroy(BwWarmPool *pool) {
 // ============================================================================
 
 struct BwSharedBrowser {
-    char  exe_path[4096];
-    int   low_memory;
-    char  ws_url[8192];
-    BwCdp host_cdp;
-    int   refcount;
-    int   launching;
-    int   failed;
-    int   timed_out;
-    int   dead;
-    char  launch_err[512];
+    char   exe_path[4096];
+    int    low_memory;
+    char   ws_url[8192];
+    BwCdp  host_cdp;
+    int    refcount;
+    int    launching;
+    int    failed;
+    int    timed_out;
+    int    dead;
+    double idle_since_ms;
+    char   launch_err[512];
 };
 
 typedef struct {
@@ -3262,6 +3273,7 @@ struct BwSharedBrowserPool {
     BwProfileClaim   *profiles;
     size_t            profile_count;
     size_t            profile_cap;
+    int               keep_alive_ms;
     int               shutdown;
 #ifdef _WIN32
     CRITICAL_SECTION   mu;
@@ -3352,6 +3364,51 @@ BwSharedBrowserPool *bw_shared_pool_create(const char *profile_dir) {
 #endif
 #endif
     return p;
+}
+
+void bw_shared_pool_set_keep_alive(BwSharedBrowserPool *p, int keep_alive_ms) {
+    if (!p) return;
+    if (keep_alive_ms < 0) keep_alive_ms = 0;
+    if (keep_alive_ms > 600000) keep_alive_ms = 600000;
+    sp_lock(p);
+    p->keep_alive_ms = keep_alive_ms;
+    sp_unlock(p);
+}
+
+void bw_shared_pool_reap_idle(BwSharedBrowserPool *p) {
+    if (!p) return;
+    for (;;) {
+        BwSharedBrowser *dead_list[32];
+        size_t dead_n = 0;
+        sp_lock(p);
+        if (p->count == 0) {
+            sp_unlock(p);
+            return;
+        }
+        double now = bw_now_ms();
+        for (size_t i = 0; i < p->count && dead_n < 32; ) {
+            BwSharedBrowser *it = p->items[i];
+            if (it && it->refcount == 0 && !it->launching) {
+                int expired = (it->dead || it->failed || p->shutdown || p->keep_alive_ms <= 0 ||
+                               (it->idle_since_ms > 0.0 && (now - it->idle_since_ms) >= (double)p->keep_alive_ms) ||
+                               !bw_cdp_host_alive(&it->host_cdp));
+                if (expired) {
+                    it->dead = 1;
+                    dead_list[dead_n++] = it;
+                    for (size_t j = i + 1; j < p->count; j++) p->items[j - 1] = p->items[j];
+                    p->count--;
+                    continue;
+                }
+            }
+            i++;
+        }
+        sp_unlock(p);
+        for (size_t i = 0; i < dead_n; i++) {
+            bw_cdp_close(&dead_list[i]->host_cdp);
+            free(dead_list[i]);
+        }
+        if (dead_n < 32) break;
+    }
 }
 
 void bw_shared_pool_begin_shutdown(BwSharedBrowserPool *p) {
@@ -3448,14 +3505,33 @@ static void bw_shared_pool_mark_dead(BwSharedBrowserPool *p, BwSharedBrowser *sb
     sp_unlock(p);
 }
 
+static int bw_shared_pool_claim_sole_shutdown(BwSharedBrowserPool *p, BwSharedBrowser *sb) {
+    if (!p || !sb) return 0;
+    int claimed = 0;
+    sp_lock(p);
+    if (sb->refcount == 1 && !sb->launching &&
+        (p->keep_alive_ms <= 0 || p->shutdown || sb->dead || sb->failed || !bw_cdp_host_alive(&sb->host_cdp))) {
+        sb->dead = 1;
+        sp_unlink_locked(p, sb);
+        claimed = 1;
+        sp_broadcast(p);
+    }
+    sp_unlock(p);
+    return claimed;
+}
+
 static void bw_shared_pool_release(BwSharedBrowserPool *p, BwSharedBrowser *sb) {
     if (!p || !sb) return;
     int do_free = 0;
     sp_lock(p);
     if (sb->refcount > 0) sb->refcount--;
     if (sb->refcount == 0 && !sb->launching) {
-        sp_unlink_locked(p, sb);
-        do_free = 1;
+        if (!sb->dead && !sb->failed && !p->shutdown && p->keep_alive_ms > 0 && bw_cdp_host_alive(&sb->host_cdp)) {
+            sb->idle_since_ms = bw_now_ms();
+        } else {
+            sp_unlink_locked(p, sb);
+            do_free = 1;
+        }
     }
     sp_broadcast(p);
     sp_unlock(p);
@@ -3529,6 +3605,7 @@ static BwSharedBrowser *bw_shared_pool_acquire(BwSharedBrowserPool *p,
             }
             if (bw_cdp_host_alive(&it->host_cdp) && it->ws_url[0]) {
                 it->refcount++;
+                it->idle_since_ms = 0.0;
                 sp_unlock(p);
                 return it;
             }

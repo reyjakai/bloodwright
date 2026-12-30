@@ -36,6 +36,7 @@ static void bw_cv_destroy(bw_cond_t *c) { (void)c; }
 static void bw_cv_signal(bw_cond_t *c) { WakeConditionVariable(c); }
 static void bw_cv_broadcast(bw_cond_t *c) { WakeAllConditionVariable(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { SleepConditionVariableCS(c, m, INFINITE); }
+static void bw_cv_wait_ms(bw_cond_t *c, bw_mutex_t *m, int ms) { SleepConditionVariableCS(c, m, (DWORD)(ms > 0 ? ms : 1)); }
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -46,6 +47,7 @@ static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { SleepConditionVariableCS(c
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #define _strdup strdup
 typedef pthread_mutex_t bw_mutex_t;
@@ -54,14 +56,37 @@ static void bw_mu_init(bw_mutex_t *m) { pthread_mutex_init(m, NULL); }
 static void bw_mu_destroy(bw_mutex_t *m) { pthread_mutex_destroy(m); }
 static void bw_mu_lock(bw_mutex_t *m) { pthread_mutex_lock(m); }
 static void bw_mu_unlock(bw_mutex_t *m) { pthread_mutex_unlock(m); }
-static void bw_cv_init(bw_cond_t *c) { pthread_cond_init(c, NULL); }
+static void bw_cv_init(bw_cond_t *c) {
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &cattr);
+    pthread_condattr_destroy(&cattr);
+#else
+    pthread_cond_init(c, NULL);
+#endif
+}
 static void bw_cv_destroy(bw_cond_t *c) { pthread_cond_destroy(c); }
 static void bw_cv_signal(bw_cond_t *c) { pthread_cond_signal(c); }
 static void bw_cv_broadcast(bw_cond_t *c) { pthread_cond_broadcast(c); }
 static void bw_cv_wait(bw_cond_t *c, bw_mutex_t *m) { pthread_cond_wait(c, m); }
+static void bw_cv_wait_ms(bw_cond_t *c, bw_mutex_t *m, int ms) {
+    struct timespec ts;
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+    clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+    long add_ms = (ms > 0) ? ms : 1;
+    ts.tv_sec += add_ms / 1000;
+    ts.tv_nsec += (add_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(c, m, &ts);
+}
 #endif
 
-#define BW_APP_VERSION "0.9.0"
+#define BW_APP_VERSION "0.10.0"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16
@@ -81,6 +106,21 @@ static volatile sig_atomic_t g_stop_requested = 0;
 static void on_term_signal(int sig) {
     (void)sig;
     g_stop_requested = 1;
+}
+
+static int parse_keep_alive_ms_env(int default_ms) {
+    const char *v = getenv("BLOODWRIGHT_KEEP_ALIVE_MS");
+    if (!v) return default_ms;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
+    if (!isdigit((unsigned char)*v)) return default_ms;
+    errno = 0;
+    char *ep = NULL;
+    long long ms = strtoll(v, &ep, 10);
+    if (!ep || ep == v || errno == ERANGE || ms < 0) return default_ms;
+    while (*ep == ' ' || *ep == '\t' || *ep == '\r' || *ep == '\n') ep++;
+    if (*ep != '\0') return default_ms;
+    if (ms > 600000) ms = 600000;
+    return (int)ms;
 }
 
 // ============================================================================
@@ -1566,6 +1606,8 @@ typedef struct McpRuntime {
     int                  in_flight;
     int                  eof;
     int                  shutdown;
+    int                  keep_alive_ms;
+    int                  reaper_active;
     McpSessionSlot      *sessions[BW_MCP_MAX_SESSIONS];
     int                  session_count;
     BwWarmPool          *warm_pool;
@@ -1927,7 +1969,16 @@ static void *mcp_worker_main(void *arg)
                 bw_mu_unlock(&rt->mu);
                 goto done;
             }
-            bw_cv_wait(&rt->cv, &rt->mu);
+            if (rt->keep_alive_ms > 0 && rt->shared_pool && !rt->reaper_active) {
+                rt->reaper_active = 1;
+                bw_cv_wait_ms(&rt->cv, &rt->mu, 500);
+                rt->reaper_active = 0;
+                bw_mu_unlock(&rt->mu);
+                bw_shared_pool_reap_idle(rt->shared_pool);
+                bw_mu_lock(&rt->mu);
+            } else {
+                bw_cv_wait(&rt->cv, &rt->mu);
+            }
         }
         int was_cancelled = w->cancelled;
         bw_mu_unlock(&rt->mu);
@@ -2036,8 +2087,14 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
     }
     int has_any_prof = (rt->cfg.def_profile[0] != '\0');
     int cfg_headed = (mcp_ucfg.has_headed && mcp_ucfg.headed);
-    int enable_warm = (warm != 0) || (env_warm && strcmp(env_warm, "1") == 0);
+    int enable_warm = ((warm & 1) != 0) || (env_warm && strcmp(env_warm, "1") == 0);
+    int enable_keep_warm = enable_warm || ((warm & 2) != 0);
     rt->shared_pool = bw_shared_pool_create(NULL);
+    if (rt->shared_pool) {
+        int ka_ms = parse_keep_alive_ms_env(enable_keep_warm ? 30000 : 0);
+        rt->keep_alive_ms = ka_ms;
+        if (ka_ms > 0) bw_shared_pool_set_keep_alive(rt->shared_pool, ka_ms);
+    }
     if (enable_warm && !headed && !cfg_headed && !rt->cfg.def_cdp_url[0] && !has_any_prof) {
         rt->warm_pool = bw_warm_pool_create(NULL, rt->cfg.def_engine[0] ? rt->cfg.def_engine : "auto");
     }
@@ -2124,13 +2181,15 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
     }
 
     free(line_buf);
+    if (g_stop_requested && rt->shared_pool) {
+        bw_shared_pool_begin_shutdown(rt->shared_pool);
+    }
     bw_mu_lock(&rt->mu);
     // On normal stdin EOF, drain all queued/in-flight requests cleanly (do NOT abort them!).
     // Only set shutdown=1 on explicit SIGINT/SIGTERM.
     rt->eof = 1;
     if (g_stop_requested) {
         rt->shutdown = 1;
-        if (rt->shared_pool) bw_shared_pool_begin_shutdown(rt->shared_pool);
     }
     bw_cv_broadcast(&rt->cv);
     bw_mu_unlock(&rt->mu);
@@ -2144,6 +2203,9 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
         pthread_join(workers[i], NULL);
     }
 #endif
+    // Mark shared_pool shutting down before closing remaining sessions so keep-alive sessions
+    // take the instant sole-teardown path instead of waiting on disposeBrowserContext!
+    if (rt->shared_pool) bw_shared_pool_begin_shutdown(rt->shared_pool);
     for (int i = 0; i < rt->session_count; i++) {
         bw_engine_close_all(&rt->sessions[i]->eng);
         free(rt->sessions[i]);
@@ -2893,7 +2955,14 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     const char *env_prof = getenv("BLOODWRIGHT_PROFILE");
     int has_any_prof = (env_prof && env_prof[0]) || (daemon_ucfg.profile[0] != '\0');
     int cfg_headed = (daemon_ucfg.has_headed && daemon_ucfg.headed);
-    if ((warm != 0 || (env_warm && strcmp(env_warm, "1") == 0)) && !has_any_prof && !cfg_headed) {
+    int enable_warm = ((warm & 1) != 0) || (env_warm && strcmp(env_warm, "1") == 0);
+    int enable_keep_warm = enable_warm || ((warm & 2) != 0);
+    int daemon_keep_alive_ms = 0;
+    if (rt->shared_pool) {
+        daemon_keep_alive_ms = parse_keep_alive_ms_env(enable_keep_warm ? 30000 : 0);
+        if (daemon_keep_alive_ms > 0) bw_shared_pool_set_keep_alive(rt->shared_pool, daemon_keep_alive_ms);
+    }
+    if (enable_warm && !has_any_prof && !cfg_headed) {
         rt->warm_pool = bw_warm_pool_create(profile_dir, "auto");
     }
 
@@ -2934,6 +3003,7 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
     memset(clients, 0, sizeof(clients));
 
     int stopping = 0;
+    double last_reap_ms = 0.0;
     DaemonClientConn *stop_conn = NULL;
     BwBuf stop_resp;
     bw_buf_init(&stop_resp, 128);
@@ -2952,6 +3022,13 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
         int sel = select(0, &rfds, NULL, NULL, &tv);
         if (sel < 0) break;
         if (sel == 0) {
+            if (daemon_keep_alive_ms > 0 && rt->shared_pool) {
+                double now = bw_now_ms();
+                if (now - last_reap_ms >= 500.0) {
+                    last_reap_ms = now;
+                    bw_shared_pool_reap_idle(rt->shared_pool);
+                }
+            }
             if (idle_timeout_ms > 0) {
                 bw_mu_lock(&rt->mu);
                 int idle_now = (rt->in_flight == 0 && !rt->q_head &&
@@ -2982,6 +3059,13 @@ int32_t bw_run_daemon(const uint8_t *daemon_dir, size_t dir_len, int32_t idle_ti
             break;
         }
         if (sel == 0) {
+            if (daemon_keep_alive_ms > 0 && rt->shared_pool) {
+                double now = bw_now_ms();
+                if (now - last_reap_ms >= 500.0) {
+                    last_reap_ms = now;
+                    bw_shared_pool_reap_idle(rt->shared_pool);
+                }
+            }
             if (idle_timeout_ms > 0) {
                 bw_mu_lock(&rt->mu);
                 int idle_now = (rt->in_flight == 0 && !rt->q_head &&

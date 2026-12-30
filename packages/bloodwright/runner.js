@@ -6,7 +6,7 @@ import { readdir, realpath, stat } from 'node:fs/promises';
 import * as nodeModule from 'node:module';
 import { extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { MessageChannel } from 'node:worker_threads';
+import { isMainThread, MessageChannel, parentPort, Worker, workerData } from 'node:worker_threads';
 import { launchDirect } from './direct.js';
 import { discoverBrowser, launchBrowser, operationTimeout } from './launcher.js';
 import { Page } from './runner-page.js';
@@ -436,39 +436,95 @@ async function withSignalCleanup(run, worker = false) {
 
 const closeErrorText = error => error?.message ?? String(error);
 
+let activeWorkerIpc = null;
+let pushedSharedBrowser = null;
+let sharedBrowserWaiters = [];
+
+function createProcessIpc() {
+  return {
+    send(message, cb) { process.send(message, cb); },
+    onMessage(fn) { process.on('message', fn); },
+    offMessage(fn) { process.off('message', fn); },
+    onceDisconnect(fn) { process.once('disconnect', fn); },
+    offDisconnect(fn) { process.off('disconnect', fn); },
+    isConnected() { return Boolean(process.connected); },
+  };
+}
+
+function createThreadIpc(port) {
+  let closed = false;
+  port.once('close', () => { closed = true; });
+  return {
+    send(message, cb) {
+      if (closed) { cb?.(new Error('Parent port closed')); return; }
+      try { port.postMessage(message); cb?.(null); }
+      catch (error) { cb?.(error); }
+    },
+    onMessage(fn) { port.on('message', fn); },
+    offMessage(fn) { port.off('message', fn); },
+    onceDisconnect(fn) { port.once('close', fn); },
+    offDisconnect(fn) { port.off('close', fn); },
+    isConnected() { return !closed; },
+  };
+}
+
+function handleSharedBrowserPush(message) {
+  let outcome = null;
+  if (message?.type === 'browserReady') {
+    outcome = { ok: true, value: { endpoint: message.endpoint, pid: message.pid, fallback: false } };
+  } else if (message?.type === 'browserFallback') {
+    outcome = { ok: true, value: { fallback: true } };
+  } else if (message?.type === 'browserError') {
+    outcome = { ok: false, error: new Error(message.error || 'Failed to acquire shared browser') };
+  }
+  if (!outcome) return;
+  pushedSharedBrowser = outcome;
+  const waiters = sharedBrowserWaiters.splice(0);
+  for (const w of waiters) w(outcome);
+}
+
 function requestSharedBrowser(signal) {
   signal?.throwIfAborted();
+  if (pushedSharedBrowser) {
+    return pushedSharedBrowser.ok
+      ? Promise.resolve(pushedSharedBrowser.value)
+      : Promise.reject(pushedSharedBrowser.error);
+  }
+  const ipc = activeWorkerIpc;
+  if (!ipc) return Promise.resolve({ fallback: true });
   return new Promise((resolve, reject) => {
+    let settled = false;
     function cleanup() {
-      process.off('message', onMessage);
-      process.off('disconnect', onDisconnect);
+      const idx = sharedBrowserWaiters.indexOf(onOutcome);
+      if (idx !== -1) sharedBrowserWaiters.splice(idx, 1);
+      ipc.offDisconnect(onDisconnect);
       signal?.removeEventListener('abort', onAbort);
     }
+    function onOutcome(outcome) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (outcome.ok) resolve(outcome.value);
+      else reject(outcome.error);
+    }
     function onAbort() {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(signal.reason);
     }
     function onDisconnect() {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error('Parent IPC channel disconnected while acquiring shared browser'));
     }
-    function onMessage(message) {
-      if (message?.type === 'browserReady') {
-        cleanup();
-        resolve({ endpoint: message.endpoint, pid: message.pid, fallback: false });
-      } else if (message?.type === 'browserFallback') {
-        cleanup();
-        resolve({ fallback: true });
-      } else if (message?.type === 'browserError') {
-        cleanup();
-        reject(new Error(message.error || 'Failed to acquire shared browser'));
-      }
-    }
-    process.on('message', onMessage);
-    process.once('disconnect', onDisconnect);
+    sharedBrowserWaiters.push(onOutcome);
+    ipc.onceDisconnect(onDisconnect);
     signal?.addEventListener('abort', onAbort, { once: true });
-    process.send({ type: 'acquireBrowser' }, error => {
-      if (error) {
+    ipc.send({ type: 'acquireBrowser' }, error => {
+      if (error && !settled) {
+        settled = true;
         cleanup();
         reject(error);
       }
@@ -554,7 +610,7 @@ async function execute(units, options, workerIndex, shutdown, eagerBrowser = fal
   const getBrowser = () => browser ??= (async () => {
     const launchTimeout = timeout && Math.max(timeout, 30_000);
     let client;
-    if (sharedBrowser && process.send) {
+    if (sharedBrowser && activeWorkerIpc) {
       const acquired = await requestSharedBrowser(shutdown.signal);
       if (!acquired.fallback) {
         client = await launchDirect({ cdpUrl: acquired.endpoint, sharedPid: acquired.pid, timeout: launchTimeout }, shutdown.signal);
@@ -1085,6 +1141,7 @@ function worker(nextUnit, knownFiles, options, workerIndex, shutdown, onAcquireB
       if (!await workerExitedWithin(child, 500)) throw new Error('Test worker did not exit: ' + child.pid);
     });
     let reply;
+    let browserPushed = false;
     function send(message) {
       child.send(message, error => {
         if (error && !shutdown.signal.aborted) {
@@ -1093,18 +1150,23 @@ function worker(nextUnit, knownFiles, options, workerIndex, shutdown, onAcquireB
         }
       });
     }
+    function pushSharedBrowser() {
+      if (browserPushed || !onAcquireBrowser) return;
+      browserPushed = true;
+      Promise.resolve().then(() => onAcquireBrowser()).then(
+        result => {
+          if (!child.connected) return;
+          if (result?.fallback) child.send({ type: 'browserFallback' }, () => {});
+          else child.send({ type: 'browserReady', endpoint: result.endpoint, pid: result.pid }, () => {});
+        },
+        error => {
+          if (child.connected) child.send({ type: 'browserError', error: closeErrorText(error) }, () => {});
+        },
+      );
+    }
     child.on('message', message => {
       if (message?.type === 'acquireBrowser' && onAcquireBrowser) {
-        Promise.resolve().then(() => onAcquireBrowser()).then(
-          result => {
-            if (!child.connected) return;
-            if (result?.fallback) child.send({ type: 'browserFallback' }, () => {});
-            else child.send({ type: 'browserReady', endpoint: result.endpoint, pid: result.pid }, () => {});
-          },
-          error => {
-            if (child.connected) child.send({ type: 'browserError', error: closeErrorText(error) }, () => {});
-          },
-        );
+        pushSharedBrowser();
         return;
       }
       if (message.type !== 'ready') reply = message;
@@ -1119,19 +1181,108 @@ function worker(nextUnit, knownFiles, options, workerIndex, shutdown, onAcquireB
     const firstUnit = nextUnit(initialReserved, loadedFiles);
     const info = unitInfo?.(firstUnit) ?? { needsBrowser: false, initialPageOptions: null };
     send({
+      type: 'init',
       unit: firstUnit, knownFiles, options, workerIndex,
       eagerBrowser: info.needsBrowser,
       initialPageOptions: info.initialPageOptions,
     });
+    if (info.needsBrowser && onAcquireBrowser) pushSharedBrowser();
+  });
+}
+
+function workerThread(nextUnit, knownFiles, options, workerIndex, shutdown, onAcquireBrowser, unitInfo, initialReserved = 0) {
+  const loadedFiles = new Set();
+  const firstUnit = nextUnit(initialReserved, loadedFiles);
+  const info = unitInfo?.(firstUnit) ?? { needsBrowser: false, initialPageOptions: null };
+  // Match child_process.fork() JSON IPC behavior: drop non-serializable extra option fields cleanly
+  let safeOptions;
+  try { safeOptions = JSON.parse(JSON.stringify(options)); }
+  catch { safeOptions = options; }
+  return new Promise((resolve, reject) => {
+    let exited = false;
+    const thread = new Worker(new URL('./runner.js', import.meta.url), {
+      workerData: {
+        bloodwrightWorker: true,
+        unit: firstUnit,
+        knownFiles,
+        options: safeOptions,
+        workerIndex,
+        eagerBrowser: info.needsBrowser,
+        initialPageOptions: info.initialPageOptions,
+      },
+      execArgv: [],
+    });
+    const threadExited = new Promise(done => {
+      thread.once('exit', () => { exited = true; done(); });
+    });
+    shutdown.cleanups.push(async signal => {
+      if (exited) return;
+      try { thread.postMessage({ type: 'shutdown', signal }); } catch {}
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2500);
+      timer.unref?.();
+      const done = await Promise.race([
+        threadExited.then(() => true),
+        new Promise(r => ctrl.signal.addEventListener('abort', () => r(false), { once: true })),
+      ]);
+      clearTimeout(timer);
+      if (done) return;
+      await thread.terminate();
+    });
+    let reply;
+    let threadError;
+    let hasThreadError = false;
+    let browserPushed = false;
+    function pushSharedBrowser() {
+      if (browserPushed || !onAcquireBrowser) return;
+      browserPushed = true;
+      Promise.resolve().then(() => onAcquireBrowser()).then(
+        result => {
+          if (exited) return;
+          try {
+            if (result?.fallback) thread.postMessage({ type: 'browserFallback' });
+            else thread.postMessage({ type: 'browserReady', endpoint: result.endpoint, pid: result.pid });
+          } catch {}
+        },
+        error => {
+          if (exited) return;
+          try { thread.postMessage({ type: 'browserError', error: closeErrorText(error) }); } catch {}
+        },
+      );
+    }
+    thread.on('message', message => {
+      if (message?.type === 'acquireBrowser' && onAcquireBrowser) {
+        pushSharedBrowser();
+        return;
+      }
+      if (message?.type !== 'ready') reply = message;
+      else if (!shutdown.signal.aborted && !exited) {
+        try { thread.postMessage({ type: 'unit', unit: nextUnit(0, loadedFiles) ?? null }); } catch {}
+      }
+    });
+    thread.once('error', error => {
+      hasThreadError = true;
+      threadError = error;
+      console.error(errorText(error));
+    });
+    thread.once('exit', code => {
+      if (hasThreadError) {
+        reject(threadError instanceof Error ? threadError : new Error(String(threadError)));
+      } else if (reply?.error) reject(new Error(reply.error));
+      else if (code !== 0 || !reply?.results) reject(new Error('Test worker exited with ' + code));
+      else resolve(reply);
+    });
+    if (info.needsBrowser && onAcquireBrowser) pushSharedBrowser();
   });
 }
 
 function nextWorkerUnit(signal) {
   signal?.throwIfAborted();
+  const ipc = activeWorkerIpc;
   return new Promise((resolve, reject) => {
     function cleanup() {
-      process.off('message', onMessage);
-      process.off('disconnect', onDisconnect);
+      ipc.offMessage(onMessage);
+      ipc.offDisconnect(onDisconnect);
       signal?.removeEventListener('abort', onAbort);
     }
     function onAbort() {
@@ -1147,10 +1298,10 @@ function nextWorkerUnit(signal) {
       cleanup();
       resolve(message.unit);
     }
-    process.on('message', onMessage);
-    process.once('disconnect', onDisconnect);
+    ipc.onMessage(onMessage);
+    ipc.onceDisconnect(onDisconnect);
     signal?.addEventListener('abort', onAbort, { once: true });
-    process.send({ type: 'ready' }, error => {
+    ipc.send({ type: 'ready' }, error => {
       if (error) {
         cleanup();
         reject(error);
@@ -1181,7 +1332,12 @@ async function* workerUnits(unit, knownFiles, { signal }) {
 }
 
 function workerMain() {
-  process.once('message', async ({ unit, knownFiles, options, workerIndex, eagerBrowser, initialPageOptions }) => {
+  activeWorkerIpc = createProcessIpc();
+  activeWorkerIpc.onMessage(handleSharedBrowserPush);
+  const onInit = async message => {
+    if (message?.type !== 'init') return;
+    process.off('message', onInit);
+    const { unit, knownFiles, options, workerIndex, eagerBrowser, initialPageOptions } = message;
     await withSignalCleanup(async shutdown => {
       let reply;
       try {
@@ -1193,7 +1349,48 @@ function workerMain() {
         resolve();
       }));
     }, true);
-  });
+  };
+  process.on('message', onInit);
+}
+
+async function threadWorkerMain() {
+  activeWorkerIpc = createThreadIpc(parentPort);
+  activeWorkerIpc.onMessage(handleSharedBrowserPush);
+  const { unit, knownFiles, options, workerIndex, eagerBrowser, initialPageOptions } = workerData;
+  const controller = new AbortController();
+  const cleanups = [];
+  let stopping;
+  const onShutdown = message => {
+    if (message?.type !== 'shutdown' || stopping) return;
+    controller.abort();
+    stopping = (async () => {
+      const results = await Promise.allSettled(cleanups.map(async cleanup => cleanup(message.signal)));
+      for (const result of results) {
+        if (result.status === 'rejected') console.error('Shutdown failed: ' + closeErrorText(result.reason));
+      }
+      parentPort.close();
+      process.exit(message.signal === 'SIGINT' ? 130 : 143);
+    })();
+  };
+  parentPort.on('message', onShutdown);
+  let reply;
+  try {
+    reply = await execute(
+      workerUnits(unit, knownFiles, { signal: controller.signal }),
+      options, workerIndex, { signal: controller.signal, cleanups },
+      Boolean(eagerBrowser), initialPageOptions ?? null,
+    );
+  } catch (error) {
+    reply = { error: errorText(error) };
+  } finally {
+    await stopping;
+    parentPort.off('message', onShutdown);
+    activeWorkerIpc.offMessage(handleSharedBrowserPush);
+  }
+  if (!controller.signal.aborted && activeWorkerIpc.isConnected()) {
+    parentPort.postMessage(reply);
+    parentPort.close();
+  }
 }
 
 function workUnits(active) {
@@ -1231,7 +1428,7 @@ async function run(paths, workers, timeout, matchesTitle, durations, options, sh
   if (!cases.length) throw new Error('No tests found');
   const focused = cases.some(entry => entry.focused && !entry.skipped);
   const active = cases.filter(entry => !entry.skipped && (!focused || entry.focused));
-  const { shareBrowser: wantShareBrowser = false, isolateBrowsers = false, ...launchOptions } = options;
+  const { shareBrowser: wantShareBrowser = false, isolateBrowsers = false, threads = false, ...launchOptions } = options;
   const execution = { ...launchOptions, timeout: operationTimeout(timeout) };
   let reports = [];
   let sharedCloseError;
@@ -1293,8 +1490,9 @@ async function run(paths, workers, timeout, matchesTitle, durations, options, sh
       return { ...unit, hasMore: moreRemaining > 0, moreRemaining };
     };
     try {
+      const spawnWorker = threads ? workerThread : worker;
       const batches = await Promise.allSettled(Array.from({ length: workerCount },
-        (_, index) => worker(takeUnit, files, workerExec, index, shutdown, acquireShared, unitInfo, workerCount - 1 - index)));
+        (_, index) => spawnWorker(takeUnit, files, workerExec, index, shutdown, acquireShared, unitInfo, workerCount - 1 - index)));
       const error = batches.find(batch => batch.status === 'rejected');
       if (error) throw error.reason;
       reports = batches.map(batch => batch.value);
@@ -1324,4 +1522,10 @@ async function run(paths, workers, timeout, matchesTitle, durations, options, sh
   return { passed, failed, skipped };
 }
 
-if (process.send && process.argv[2] === workerFlag && process.argv[1] === fileURLToPath(import.meta.url)) workerMain();
+const threadWorkerGuard = Symbol.for('bloodwright.threadWorkerStarted');
+if (!isMainThread && workerData?.bloodwrightWorker === true && !globalThis[threadWorkerGuard]) {
+  globalThis[threadWorkerGuard] = true;
+  void threadWorkerMain();
+} else if (process.send && process.argv[2] === workerFlag && process.argv[1] === fileURLToPath(import.meta.url)) {
+  workerMain();
+}

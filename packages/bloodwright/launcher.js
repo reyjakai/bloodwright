@@ -292,7 +292,7 @@ async function groupAlive(pid) {
 
 async function groupExitsWithin(pid, ms) {
   const deadline = performance.now() + ms;
-  let interval = 4;
+  let interval = 2;
   while (await groupAlive(pid)) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) return false;

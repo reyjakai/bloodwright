@@ -434,7 +434,8 @@ static int spawn_daemon_detached(const char *daemon_dir, int warm) {
     ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, self);
     ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, "--serve");
     ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, daemon_dir);
-    if (warm) ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, "--warm");
+    if (warm & 1) ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, "--warm");
+    if (warm & 2) ipc_append_win_arg(cmdline, sizeof(cmdline), &cpos, "--keep-warm");
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -468,7 +469,9 @@ static int spawn_daemon_detached(const char *daemon_dir, int warm) {
             dup2(dn, STDERR_FILENO);
             close(dn);
         }
-        if (warm) execl(self, self, "--serve", daemon_dir, "--warm", (char *)NULL);
+        if ((warm & 1) && (warm & 2)) execl(self, self, "--serve", daemon_dir, "--warm", "--keep-warm", (char *)NULL);
+        else if (warm & 1) execl(self, self, "--serve", daemon_dir, "--warm", (char *)NULL);
+        else if (warm & 2) execl(self, self, "--serve", daemon_dir, "--keep-warm", (char *)NULL);
         else execl(self, self, "--serve", daemon_dir, (char *)NULL);
         _exit(127);
     }
@@ -708,9 +711,11 @@ int64_t bw_daemon_call(const uint8_t *daemon_dir, size_t dir_len,
     if (ready_ev && ev_err != ERROR_ALREADY_EXISTS) ResetEvent(ready_ev);
 #endif
 
-    // auto_start: 0 = no auto-start, 1 = normal daemon, 2 = warm standby daemon
+    // auto_start: 0 = no auto-start, 1 = normal daemon, 2 = --warm, 3 = --keep-warm, 4 = --warm --keep-warm
     const char *env_warm = getenv("BLOODWRIGHT_WARM");
-    int warm_flag = (auto_start == 2) || (env_warm && strcmp(env_warm, "1") == 0);
+    int warm_flag = 0;
+    if (auto_start == 2 || auto_start == 4 || (env_warm && strcmp(env_warm, "1") == 0)) warm_flag |= 1;
+    if (auto_start == 3 || auto_start == 4) warm_flag |= 2;
     if (!spawn_daemon_detached(dir, warm_flag)) {
 #ifdef _WIN32
         if (ready_ev) CloseHandle(ready_ev);

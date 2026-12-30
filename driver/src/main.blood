@@ -41,7 +41,7 @@ pub shareable extern service BwIpc {
     fn run_daemon(daemon_dir: [u8], idle_timeout_ms: i32, warm: i32) -> i32 = "bw_run_daemon"
 }
 
-const APP_VERSION: str = "0.9.0"
+const APP_VERSION: str = "0.10.0"
 
 @derive(std.Json)
 priv struct Version {
@@ -893,7 +893,7 @@ pub fn main() -> u8
             ai += 1u64
         }
 
-        // Fast-path native daemon server: `bloodwright --serve [dir] [idleTimeoutMs] [--warm]`
+        // Fast-path native daemon server: `bloodwright --serve [dir] [idleTimeoutMs] [--warm] [--keep-warm]`
         if raw_args.len() >= 1u64 && raw_args[0u64] == "--serve" {
             let sdir: str = ""
             let idle_u64: u64 = 900000u64
@@ -901,7 +901,9 @@ pub fn main() -> u8
             let si: u64 = 1u64
             while si < raw_args.len() {
                 if raw_args[si] == "--warm" {
-                    serve_warm = 1
+                    serve_warm = serve_warm | 1
+                } else if raw_args[si] == "--keep-warm" {
+                    serve_warm = serve_warm | 2
                 } else if is_nonneg_int_str(raw_args[si]) {
                     idle_u64 = std.num.parse_u64(raw_args[si]) ?? 900000u64
                 } else if !raw_args[si].starts_with("-") && sdir.is_empty() {
@@ -953,6 +955,7 @@ pub fn main() -> u8
         let annotate: bool = false
         let block_assets: bool = false
         let warm_mode: bool = false
+        let keep_warm_mode: bool = false
         let clear_ring: bool = false
         let continue_on_err: bool = false
         let ring_limit: i32 = 0
@@ -980,6 +983,7 @@ pub fn main() -> u8
             else if a == "--reset" { dialog_reset = true }
             else if a == "--no-sandbox" { no_sandbox = true }
             else if a == "--warm" { warm_mode = true }
+            else if a == "--keep-warm" { keep_warm_mode = true }
             else if a == "--clear" { clear_ring = true }
             else if a == "--errors" { net_filter = "errors" }
             else if a == "--continue-on-error" { continue_on_err = true }
@@ -1116,7 +1120,7 @@ pub fn main() -> u8
         }
 
         if want_help || (pos.is_empty() && !want_ver) {
-            write_out("Usage: bloodwright [options] <command>\n  open [--profile <name|dir>] [--headed] [--block-assets] | snapshot [--frame <f>] | frames\n  click [--force] [--x N --y N] [--frame <f>] | hover | fill | type | press | select | text\n  eval <expr|-|--file path> [--frame <f>] | screenshot [--full-page] [--annotate] | upload <target> <file...>\n  route [add <pat>|remove <id|pat>|clear|list] | dialog [list|clear|configure --accept|--dismiss] | console | network | run <steps.json|->\n  back | forward | reload | tabs | tab new|switch|close | wait | status | sessions | close\n  daemon start [--warm]|stop|status | probe [--no-sandbox] | mcp [--warm] [--profile <name|dir>] | test\n")
+            write_out("Usage: bloodwright [options] <command>\n  open [--profile <name|dir>] [--headed] [--block-assets] | snapshot [--frame <f>] | frames\n  click [--force] [--x N --y N] [--frame <f>] | hover | fill | type | press | select | text\n  eval <expr|-|--file path> [--frame <f>] | screenshot [--full-page] [--annotate] | upload <target> <file...>\n  route [add <pat>|remove <id|pat>|clear|list] | dialog [list|clear|configure --accept|--dismiss] | console | network | run <steps.json|->\n  back | forward | reload | tabs | tab new|switch|close | wait | status | sessions | close\n  daemon start [--warm|--keep-warm]|stop|status | probe [--no-sandbox] | mcp [--warm|--keep-warm] [--profile <name|dir>] | test\n")
             return 0u8
         }
         if want_ver {
@@ -1127,6 +1131,14 @@ pub fn main() -> u8
 
         let verb = pos[0u64]
         if verb == "probe" {
+            if pos.len() > 1u64 {
+                write_err("bloodwright: probe does not accept positional arguments\n")
+                return 1u8
+            }
+            if warm_mode || keep_warm_mode || headed || force_click || diff || interactive || full_page || annotate || block_assets || dialog_accept || dialog_dismiss || dialog_reset || clear_ring || continue_on_err || json_out || has_timeout || !session.is_empty() || !daemon_dir.is_empty() || !engine.is_empty() || !wait_until.is_empty() || !cdp_url.is_empty() || !profile.is_empty() || !frame_spec.is_empty() || !eval_file.is_empty() || !coord_x.is_empty() || !coord_y.is_empty() || !level.is_empty() || !net_filter.is_empty() || !route_mode.is_empty() || !route_body.is_empty() || !route_ctype.is_empty() || !route_rtype.is_empty() || route_status > 0 || !dialog_prompt.is_empty() || ring_limit > 0 {
+                write_err("bloodwright: Invalid option for probe\n")
+                return 1u8
+            }
             return run_probe(no_sandbox)
         }
         if verb == "test" {
@@ -1147,7 +1159,7 @@ pub fn main() -> u8
             let rprof = resolve_profile_arg(profile)
             let pb = std.bytes.of_str(rprof)
             let hflag: i32 = if headed { 1 } else { 0 }
-            let wflag: i32 = if warm_mode { 1 } else { 0 }
+            let wflag: i32 = (if warm_mode { 1 } else { 0 }) | (if keep_warm_mode { 2 } else { 0 })
             let mcp_to: i32 = if has_timeout { timeout_ms } else { -1 }
             let rc: i32 = BwIpc.run_mcp(sb.view_of(), eb.view_of(), cb.view_of(), pb.view_of(), hflag, mcp_to, wflag)
             return if rc == 0 { 0u8 } else { 1u8 }
@@ -1192,8 +1204,8 @@ pub fn main() -> u8
             write_err("bloodwright: --no-sandbox is only valid for probe or test\n")
             return 1u8
         }
-        if warm_mode && method != "daemonStart" {
-            write_err("bloodwright: --warm is only valid for mcp or daemon start\n")
+        if (warm_mode || keep_warm_mode) && method != "daemonStart" {
+            write_err("bloodwright: --warm and --keep-warm are only valid for mcp or daemon start\n")
             return 1u8
         }
         if !profile.is_empty() && method != "open" {
@@ -1378,8 +1390,12 @@ pub fn main() -> u8
         let rpc_method: str = if method == "daemonStart" { "daemonStatus" } else { method.clone() }
         let auto_start: i32 = if method == "daemonStop" || method == "daemonStatus" {
             0
+        } else if warm_mode && keep_warm_mode {
+            4
         } else if warm_mode {
             2
+        } else if keep_warm_mode {
+            3
         } else {
             1
         }

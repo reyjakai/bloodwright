@@ -1887,3 +1887,103 @@ test('v0.9.0 runner persistent isolated-world inspector, smart :hover CSS analys
   const shared = await run(path, '--workers', '2', '--share-browser', '--executable-path', executablePath);
   assert.match(shared.stdout, /4 passed, 0 failed, 0 skipped/);
 });
+
+test('v0.10.0 runner --threads browser-free parity: worker fixtures, skip, failures, uncaught throws (Error & primitive), and CLI validation', async (t) => {
+  // 1. Browser-free fast path + test.skip + test.extend worker fixture
+  const { path: purePath } = await spec(t, `
+    import { isMainThread } from 'node:worker_threads';
+    import { test as base, expect } from '@playwright/test';
+    const test = base.extend({
+      workerVal: [async ({}, use) => { await use('w-ok'); }, { scope: 'worker' }],
+    });
+    test('pure thread 1', ({ workerVal }) => { expect(isMainThread).toBe(false); expect(workerVal).toBe('w-ok'); });
+    test('pure thread 2', ({ workerVal }) => { expect(isMainThread).toBe(false); expect(workerVal).toBe('w-ok'); });
+    test('skipped thread', () => { test.skip(true, 'nope'); });
+  `, 'pure-threads.spec.ts');
+  const pureRes = await run(purePath, '--workers', '2', '--share-browser', '--threads', '--executable-path', '/definitely-missing-browser');
+  assert.match(pureRes.stdout, /2 passed, 0 failed, 1 skipped/);
+
+  // 2. Assertion failures report cleanly with exit code 1
+  const { path: failPath } = await spec(t, `
+    import { test, expect } from '@playwright/test';
+    test('pass one', () => expect(1).toBe(1));
+    test('fail one', () => expect(1).toBe(2));
+  `, 'fail-threads.spec.ts');
+  const failRes = await run(failPath, '--workers', '2', '--threads', '--executable-path', '/definitely-missing-browser').catch(e => e);
+  assert.equal(failRes.code, 1);
+  assert.match(failRes.stdout, /1 passed, 1 failed, 0 skipped/);
+  assert.match(failRes.stderr, /FAIL .*fail one/);
+
+  // 3. Uncaught non-Error throw in worker thread must NOT crash cli.js with TypeError
+  const { path: primPath } = await spec(t, `
+    import { test } from '@playwright/test';
+    test('prim throw', async () => {
+      setTimeout(() => { throw 'oops_primitive'; }, 10);
+      await new Promise(r => setTimeout(r, 200));
+    });
+    test('sibling', () => {});
+  `, 'prim-threads.spec.ts');
+  const primRes = await run(primPath, '--workers', '2', '--threads', '--executable-path', '/definitely-missing-browser').catch(e => e);
+  assert.equal(primRes.code, 1);
+  assert.match(primRes.stderr, /oops_primitive/);
+  assert.doesNotMatch(primRes.stderr, /Cannot read properties of undefined/);
+
+  // 4. Uncaught Error in worker thread preserves stack trace on stderr
+  const { path: errPath } = await spec(t, `
+    import { test } from '@playwright/test';
+    test('uncaught err', async () => {
+      setTimeout(() => { throw new Error('BOOM_THREAD_STACK'); }, 10);
+      await new Promise(r => setTimeout(r, 200));
+    });
+    test('sibling', () => {});
+  `, 'err-threads.spec.ts');
+  const errRes = await run(errPath, '--workers', '2', '--threads', '--executable-path', '/definitely-missing-browser').catch(e => e);
+  assert.equal(errRes.code, 1);
+  assert.match(errRes.stderr, /BOOM_THREAD_STACK/);
+  assert.match(errRes.stderr, /err-threads\.spec\.ts/);
+
+  // 5. CLI rejects --threads on non-test subcommands
+  const badFlag = await exec(process.execPath, [cli, 'open', 'https://example.com', '--threads']).catch(e => e);
+  assert.equal(badFlag.code, 1);
+  assert.match(badFlag.stderr, /--threads is not valid for open/);
+});
+
+test('v0.10.0 runner --threads mode executes in worker_threads with Chrome isolation and --share-browser', live, async (t) => {
+  const { root } = await spec(t, `
+    import { isMainThread, threadId } from 'node:worker_threads';
+    import { test, expect } from '@playwright/test';
+    test('thread worker a', async ({ page }) => {
+      expect(isMainThread).toBe(false);
+      await page.setContent('<div id="a">A</div>');
+      await page.evaluate(() => { window.name = 'from-thread-a'; });
+      console.log('tid:' + threadId + ' pid:' + page.client.pid);
+      await expect(page.locator('#a')).toHaveText('A');
+    });
+  `, 'ta.spec.ts');
+  await writeFile(join(root, 'tb.spec.ts'), `
+    import { isMainThread, threadId } from 'node:worker_threads';
+    import { test, expect } from '@playwright/test';
+    test('thread worker b', async ({ page }) => {
+      expect(isMainThread).toBe(false);
+      await page.setContent('<div id="b">B</div>');
+      expect(await page.evaluate(() => window.name)).toBe('');
+      console.log('tid:' + threadId + ' pid:' + page.client.pid);
+      await expect(page.locator('#b')).toHaveText('B');
+    });
+  `);
+
+  // 1. --threads --share-browser: runs in two distinct worker threads sharing 1 Chrome with isolated BrowserContexts
+  const shared = await run(root, '--workers', '2', '--share-browser', '--threads', '--executable-path', executablePath);
+  const sharedMatches = [...shared.stdout.matchAll(/^tid:(\d+) pid:(\d+)$/gm)];
+  assert.equal(sharedMatches.length, 2);
+  assert.notEqual(sharedMatches[0][1], sharedMatches[1][1], '--threads must run across distinct worker threads');
+  assert.equal(sharedMatches[0][2], sharedMatches[1][2], '--threads --share-browser must share one Chrome process');
+  assert.match(shared.stdout, /2 passed, 0 failed, 0 skipped/);
+
+  // 2. --threads without --share-browser: isolated browsers per worker thread
+  const isolated = await run(root, '--workers', '2', '--threads', '--executable-path', executablePath);
+  const isoMatches = [...isolated.stdout.matchAll(/^tid:(\d+) pid:(\d+)$/gm)];
+  assert.equal(isoMatches.length, 2);
+  assert.notEqual(isoMatches[0][2], isoMatches[1][2], '--threads without --share-browser must isolate browsers');
+  assert.match(isolated.stdout, /2 passed, 0 failed, 0 skipped/);
+});

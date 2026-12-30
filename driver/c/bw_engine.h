@@ -206,6 +206,8 @@ void        bw_warm_pool_destroy(BwWarmPool *pool);
 // Shared headless Chromium host pool: multiplexes concurrent ephemeral sessions onto 1 Chrome process
 // with isolated in-memory BrowserContexts and independent per-session WebSocket connections.
 BwSharedBrowserPool *bw_shared_pool_create(const char *profile_dir);
+void                 bw_shared_pool_set_keep_alive(BwSharedBrowserPool *pool, int keep_alive_ms);
+void                 bw_shared_pool_reap_idle(BwSharedBrowserPool *pool);
 void                 bw_shared_pool_begin_shutdown(BwSharedBrowserPool *pool);
 void                 bw_shared_pool_destroy(BwSharedBrowserPool *pool);
 
