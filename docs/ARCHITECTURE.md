@@ -1,23 +1,28 @@
 # Architecture and roadmap
 
 <p align="center">
-  <img src="assets/architecture.png" alt="Inside Bloodwright v0.10.0 — Architecture & Speed Engine" width="100%">
+  <img src="assets/architecture.png" alt="Inside Bloodwright v0.11.0 — Architecture & Speed Engine" width="100%">
 </p>
 
-Bloodwright `v0.10.0` targets any browser that exposes Chrome DevTools Protocol (CDP), pairing a standalone **1.35 MB native Blood + C binary** (`driver/`) featuring a **16-worker multi-threaded daemon + `BwSharedBrowserPool`** (sharing 1 headless Chromium host across concurrent sessions with isolated in-memory `BrowserContext`s, fast sole-ref Job-Object teardown, SWAR 64-bit JSON/Base64, opt-in `--keep-warm` idle keep-alive with automatic reaping, `3.27 MB` active driver RSS, zero Node.js runtime) with a **threaded beast-mode parallel E2E runner** (`bloodwright test`) featuring opt-in `--threads` (`node:worker_threads`), proactive `browserReady` push, synchronous `module.registerHooks`, persistent isolated-world inspection, smart `:hover` CSS analysis, fail-closed ping-pong page recycling, and a zero-copy raw `node:net` RFC 6455 `TCP_NODELAY` WebSocket client. The JS/TS and Python SDKs also preserve full drop-in Playwright APIs over local or remote CDP browsers.
+Bloodwright `v0.11.0` targets any browser that exposes Chrome DevTools Protocol (CDP), pairing a standalone **1.36 MB native Blood + C binary** (`driver/`) featuring a **16-worker multi-threaded daemon + `BwSharedBrowserPool`** (sharing 1 headless Chromium host across concurrent sessions with isolated in-memory `BrowserContext`s, **2-slot pre-warmed standby tabs** under opt-in `--keep-warm` with `pending_browser_ctx` cross-context isolation, bounded background ephemeral profile cleanup `bw_async_rmdir`, fast sole-ref Job-Object teardown, SWAR 64-bit JSON/Base64, `3.27 MB` active driver RSS, zero Node.js runtime) with a **sub-second parallel E2E runner** (`bloodwright test`) featuring **1-packet RFC 6455 &amp; pipe CDP batching** (`encodeWsTextBatch`, `CDPClient.sendBatch`), opt-in `--in-process` single-isolate concurrent scheduling, opt-in warm persistent `--daemon` mode (warm Node + Chrome + pre-warmed `BrowserContext`/`Page` standby pool + `?bw_run=N` ESM cache-busting + 256-bit token auth), `--threads` (`node:worker_threads`), proactive `browserReady` push, synchronous `module.registerHooks`, persistent isolated-world inspection, smart `:hover` CSS analysis, and fail-closed ping-pong page recycling. The JS/TS and Python SDKs also preserve full drop-in Playwright APIs over local or remote CDP browsers.
 
 ## Blood and Blood Browser
 
 [Blood](https://github.com/anomalyco/blood) is a pre-alpha systems language that compiles to native binaries and Wasm/WASI. It uses affine ownership without a language-level garbage collector, typed effects and capabilities for expressing authority, and structured concurrency for task lifecycles. Its C ABI lets the project integrate established native libraries. This makes Blood a candidate for small, predictable automation processes, not a guarantee of low memory use or isolation. The upstream ownership checker can still accept some unsafe code, and there are no pre-1.0 compatibility guarantees. The researched platform targets are Linux x86-64 and Apple Silicon macOS, with experimental Windows x86-64 support.
 
-Yahia Bakour's [Blood Browser](https://github.com/context-dot-dev/blood-browser) is an optional low-memory backend. It is a standalone headless browser with its own HTML, DOM, CSS/layout, rendering, and JavaScript engine. Its JavaScript VM has its own garbage collector. A front-end process manages clients and contexts, while each worker runs a browsing-context group. Workers contain crashes but are not sandboxed. The research snapshot cites roughly 71% WPT harness and 67% reftest pass rates; complex sites and edge cases need targeted compatibility work. See the [security policy](../SECURITY.md) for TLS and isolation limits.
+Yahia Bakour's [Blood Browser](https://github.com/context-dot-dev/blood-browser) is an optional low-memory backend (`--engine blood`). It is a standalone headless browser (`26.3 MiB` binary vs `280.6 MiB` Chromium bundle) with its own HTML, DOM, CSS/layout, rendering, and JavaScript engine. Its JavaScript VM has its own garbage collector. A front-end process manages clients and contexts, while each worker runs a browsing-context group. Workers contain crashes but are not sandboxed.
+
+In empirical `v0.11.0` Linux x86_64 benchmarks (`blood-browser 0.1.12` vs `chrome-headless-shell 159.0.8154.112` on identical local fixtures):
+- **Parity**: `blood-browser 0.1.12` passed **19/19** Playwright parity evals (`1,555 ms` total vs `2,355 ms` Chromium), **7/7** CLI workloads, **40/40** parallel E2E Taskboard tests (`0.96 s` cold), and **4/4** MCP tasks.
+- **Cold-start, screenshots &amp; memory**: Blood Browser delivered **4.59&times; faster cold starts** (`28.1 ms` vs `129.0 ms`), **5.71&times; faster full-page screenshots** (`73.2 ms` vs `418.3 ms`), **3.90&times; faster 5-parallel reads** (`48.1 ms` vs `187.8 ms`), and **83&ndash;95% lower PSS memory** (`20&ndash;48 MiB` PSS vs `238&ndash;392 MiB` Chromium; `208 MiB` vs `634 MiB` on 40-test E2E).
+- **Trade-offs**: Pre-warmed Chromium (`--warm` / `--daemon`) still leads dense multi-step interactive MCP (`44&ndash;150 ms` vs `126&ndash;367 ms`) and warmed E2E (`0.69 s` vs `0.96 s`), Blood Browser's Windows `v0.1.12` build does not yet expose CDP (Linux/WSL only), and Blood Browser uses unaudited TLS without OS worker sandboxing — use it only with trusted fixtures and no credentials. See the [security policy](../SECURITY.md).
 
 ## Playwright integration boundary
 
 ```text
-Native MCP / CLI / Daemon: AI Agent or CLI ──→ native Blood + C binary (1.3 MB) ──→ CDP ──→ selected browser
-Parallel E2E Runner:       @playwright/test ─→ file-affinity workers + raw WS   ──→ CDP ──→ selected browser
-Drop-in SDK Adapters:      Playwright API  ──→ bloodwright-core / Python SDK    ──→ CDP ──→ selected browser
+Native MCP / CLI / Daemon: AI Agent or CLI ──→ native Blood + C binary (1.36 MB) ──→ CDP ──→ selected browser
+Parallel E2E Runner:       @playwright/test ─→ --in-process / --daemon + 1-pkt WS ─→ CDP ──→ selected browser
+Drop-in SDK Adapters:      Playwright API  ──→ bloodwright-core / Python SDK      ─→ CDP ──→ selected browser
 ```
 
 The [Playwright](https://github.com/microsoft/playwright) research inventory counted **34 top-level client/server RPC channels** and **116 distinct Chromium CDP commands across 20 domains**. Those counts are a snapshot, not protocol limits. The adapters launch locally with a temporary profile and a loopback-only ephemeral CDP port, or attach over WebSocket to an existing browser without taking ownership. The future native server targets the higher-level Playwright RPC object model: it replaces the Node.js driver while continuing to talk CDP to different browser backends.
@@ -32,7 +37,7 @@ For Python, install the [PyPI package](https://pypi.org/project/bloodwright/) fo
 2. Run each full stack in an isolated cgroup and report peak memory (Linux cgroup v2 `memory.peak`). At equivalent checkpoints, collect proportional set size (PSS) from `/proc/<pid>/smaps_rollup` for the process tree and tabulate browser, driver, and client separately. Do not compare summed RSS across multi-process browsers: shared pages can be counted more than once. Peak cgroup memory and point-in-time PSS answer different questions.
 3. Repeat startup and workload measurements and report latency alongside memory, including enough data to see variation. Publish the fixtures and commands so another contributor can reproduce the results.
 
-Initial baseline: headless Chrome for Testing with one blank tab measured 295.5 MiB PSS across 12 processes (1,159.0 MiB summed RSS); a second blank tab added 17.6 MiB PSS. This excludes the Node driver, test workers, and FFmpeg. Upstream Blood Browser crawl figures use a different workload, so they cannot establish Bloodwright's savings against this baseline.
+Initial baseline: headless Chrome for Testing with one blank tab measured 295.5 MiB PSS across 12 processes (1,159.0 MiB summed RSS); a second blank tab added 17.6 MiB PSS. This excludes the Node driver, test workers, and FFmpeg. On Linux x86_64 (`palantir`), `blood-browser 0.1.12` measured `20.2 MiB` PSS (`32.8 MiB` RSS) for a cold blank-tab CLI run vs `392.4 MiB` PSS (`413.7 MiB` RSS) for `chrome-headless-shell 159.0.8154.112` under the exact same `bloodwright v0.11.0` driver.
 
 ## Roadmap
 
