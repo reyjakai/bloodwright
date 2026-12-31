@@ -2,9 +2,9 @@
 // @ts-nocheck
 // Apples-to-Apples Head-to-Head Benchmark:
 //   Playwright (@playwright/mcp, playwright-api, @playwright/test)
-//   vs Thimorrow/bloodwright (latest main ec84778c: named MCP, browser_step batch, parallel test runner)
-//   vs raihankhan-rk/bloodwright (latest v0.4.0 07fca3a1: MCP, fused batch MCP, parallel test runner)
-//   vs reyjakai/bloodwright v0.9.0 (native cold MCP, --warm MCP, browser_batch, beast-mode parallel E2E runner)
+//   vs Thimorrow/bloodwright (v0.2.0 b9b3926: named MCP, browser_step, two-context reuse + adaptive/ack runner)
+//   vs raihankhan-rk/bloodwright (v0.6.1 23b7043: cold/warm/batch MCP, default & --share-browser runner)
+//   vs reyjakai/bloodwright v0.12.0 (native cold/warm/batch MCP, isolated/--share-browser/--in-process/--daemon runner)
 
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
@@ -354,11 +354,15 @@ async function runBwStyleMcpTask(cmd, args, env, base, task, warmDelayMs = 0) {
   }
 }
 
-async function runRaihankhanBatchTask(env, base, task) {
-  const mcp = new McpClient(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium'], env);
+async function runRaihankhanBatchTask(env, base, task, warm = false) {
+  const args = warm
+    ? [opts.upstream, 'mcp', '--engine', 'chromium', '--warm']
+    : [opts.upstream, 'mcp', '--engine', 'chromium'];
+  const mcp = new McpClient(process.execPath, args, env);
   try {
     await mcp.rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'bench', version: '1.0' } });
     mcp.notify('notifications/initialized');
+    if (warm) await delay(800);
 
     const t0 = performance.now();
     let steps;
@@ -517,9 +521,9 @@ async function runOursBatchTask(env, base, task) {
   }
 }
 
-async function runThimorrowStepTask(base, task) {
+async function runThimorrowStepTask(base, task, extraEnv = {}) {
   const thBin = join(opts.thimorrow, 'node_modules', 'bloodwright', 'bin.mjs');
-  const env = { ...process.env, CHROMIUM: CHROME };
+  const env = { ...process.env, CHROMIUM: CHROME, ...extraEnv };
   const mcp = new McpClient(process.execPath, [thBin, 'mcp', 'chromium'], env);
   try {
     await mcp.rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'bench', version: '1.0' } });
@@ -901,14 +905,16 @@ try {
     const tasks = ['dashboard', 'store', 'enterprise', 'warm-loop'];
     const arms = [
       { name: 'playwright-mcp', fn: t => runPlaywrightMcpTask(srv.base, t) },
-      { name: 'thimorrow-named', fn: t => runThimorrowNamedTask(srv.base, t) },
-      { name: 'thimorrow-step', fn: t => runThimorrowStepTask(srv.base, t) },
-      { name: 'raihankhan-mcp', fn: t => runBwStyleMcpTask(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
-      { name: 'raihankhan-batch', fn: t => runRaihankhanBatchTask(bwEnv, srv.base, t) },
+      { name: 'thimorrow-0.2.0-named', fn: t => runThimorrowNamedTask(srv.base, t) },
+      { name: 'thimorrow-0.2.0-step', fn: t => runThimorrowStepTask(srv.base, t) },
+      { name: 'thimorrow-0.2.0-step-fast', fn: t => runThimorrowStepTask(srv.base, t, { BLOOD_ADAPTIVE_CLICKS: '1', BLOOD_CLICK_ACK: '1' }) },
+      { name: 'rk-0.6.1-cold', fn: t => runBwStyleMcpTask(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
+      { name: 'rk-0.6.1-warm', fn: t => runBwStyleMcpTask(process.execPath, [opts.upstream, 'mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
+      { name: 'rk-0.6.1-batch', fn: t => runRaihankhanBatchTask(bwEnv, srv.base, t, true) },
       { name: 'playwright-api', fn: t => runPlaywrightApiTask(srv.base, t) },
-      { name: 'v0.11.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
-      { name: 'v0.11.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
-      { name: 'v0.11.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
+      { name: 'v0.12.0-cold', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium'], bwEnv, srv.base, t) },
+      { name: 'v0.12.0-warm', fn: t => runBwStyleMcpTask(opts.native, ['mcp', '--engine', 'chromium', '--warm'], bwEnv, srv.base, t, 800) },
+      { name: 'v0.12.0-batch', fn: t => runOursBatchTask(bwEnv, srv.base, t) },
     ];
 
     for (const task of tasks) {
@@ -954,63 +960,70 @@ try {
 
       const runnerArms = [
         {
-          name: 'Playwright Test',
+          name: 'Playwright Test v1.66.1',
           cmd: process.execPath,
           args: [pwBin, 'test', '--workers=4', '--config', pwConfigPath],
           cwd: opts.thimorrow,
           env: { ...process.env },
         },
         {
-          name: "Thimorrow's Bloodwright",
+          name: 'Thimorrow v0.2.0 (default)',
           cmd: existsSync(opts.node24) ? opts.node24 : process.execPath,
           args: [thBin, 'test', '--browser', 'chromium', '--workers', '4', specDir],
           cwd: opts.thimorrow,
           env: { ...process.env, CHROMIUM: CHROME },
         },
         {
-          name: "Thimorrow's Bloodwright (--reuse-browser)",
+          name: 'Thimorrow v0.2.0 (two-ctx reuse)',
+          cmd: existsSync(opts.node24) ? opts.node24 : process.execPath,
+          args: [thBin, 'test', '--browser', 'chromium', '--workers', '4', specDir],
+          cwd: opts.thimorrow,
+          env: { ...process.env, CHROMIUM: CHROME, PW_TEST_REUSE_CONTEXT: '1' },
+        },
+        {
+          name: 'Thimorrow v0.2.0 (reuse+2ctx+adaptive+ack)',
           cmd: existsSync(opts.node24) ? opts.node24 : process.execPath,
           args: [thBin, 'test', '--browser', 'chromium', '--workers', '4', '--reuse-browser', specDir],
           cwd: opts.thimorrow,
-          env: { ...process.env, CHROMIUM: CHROME },
+          env: { ...process.env, CHROMIUM: CHROME, PW_TEST_REUSE_CONTEXT: '1', BLOOD_ADAPTIVE_CLICKS: '1', BLOOD_CLICK_ACK: '1' },
         },
         {
-          name: "raihankhan-rk's Bloodwright (v0.4.0)",
+          name: 'raihankhan-rk v0.6.1 (default)',
           cmd: process.execPath,
           args: [opts.upstream, 'test', '--workers', '4', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.11.0',
+          name: 'raihankhan-rk v0.6.1 (--share-browser)',
+          cmd: process.execPath,
+          args: [opts.upstream, 'test', '--workers', '4', '--share-browser', '--executable-path', CHROME, specDir],
+          cwd: specDir,
+          env: { ...process.env },
+        },
+        {
+          name: 'reyjakai v0.12.0 (isolated)',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.11.0 (--share-browser)',
+          name: 'reyjakai v0.12.0 (--share-browser)',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--share-browser', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.11.0 (--share-browser --threads)',
-          cmd: process.execPath,
-          args: [oursCli, 'test', '--workers', '4', '--share-browser', '--threads', '--executable-path', CHROME, specDir],
-          cwd: specDir,
-          env: { ...process.env },
-        },
-        {
-          name: 'reyjakai/bloodwright v0.11.0 (--in-process)',
+          name: 'reyjakai v0.12.0 (--in-process)',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--in-process', '--executable-path', CHROME, specDir],
           cwd: specDir,
           env: { ...process.env },
         },
         {
-          name: 'reyjakai/bloodwright v0.11.0 (--daemon warm)',
+          name: 'reyjakai v0.12.0 (--daemon warm)',
           cmd: process.execPath,
           args: [oursCli, 'test', '--workers', '4', '--daemon', '--executable-path', CHROME, specDir],
           cwd: specDir,
