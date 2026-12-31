@@ -31,6 +31,7 @@ export interface SessionSnapshot {
   text: string;
   isDiff: boolean;
   changed: boolean;
+  interactive?: boolean;
   refsCount: number;
 }
 

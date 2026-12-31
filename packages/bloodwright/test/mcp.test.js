@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createMcpServer } from 'bloodwright-core/mcp';
 import manifest from 'bloodwright-core/package.json' with { type: 'json' };
 
@@ -170,13 +170,42 @@ test('validates all MCP URLs and string lengths before dispatch', { timeout: 5_0
 test('accepts WebSocket CDP endpoints without allowing WebSocket navigation', { timeout: 5_000 }, async (t) => {
   const endpoints = [];
   const { rpc } = mockServer(t, { open: ({ cdpUrl }) => { endpoints.push(cdpUrl); } });
-  const urls = ['ws://127.0.0.1:9222/devtools/browser/fixture', 'wss://example.org/devtools/browser/fixture'];
+  const urls = ['ws://127.0.0.1:9222/devtools/browser/fixture', 'wss://example.org/devtools/browser/fixture', 'auto'];
   for (const cdpUrl of urls) {
     assert.equal((await rpc.call('browser_open', { url: 'about:blank', cdpUrl })).isError, undefined);
-    await rejectsTool(rpc, 'open', { url: cdpUrl }, /URL scheme not allowed for url/);
+    if (cdpUrl !== 'auto') await rejectsTool(rpc, 'open', { url: cdpUrl }, /URL scheme not allowed for url/);
   }
   await rejectsTool(rpc, 'open', { url: 'about:blank', cdpUrl: 'about:blank' }, /URL scheme not allowed for cdpUrl/);
   assert.deepEqual(endpoints, urls);
+});
+
+test('includes actionable hints on invalid MCP tool arguments and allows workspace file:// URLs', { timeout: 5_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bw-mcp-file-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const key = 'BLOODWRIGHT_MCP_OUTPUT_DIR';
+  const original = process.env[key];
+  let rpc;
+  const opened = [];
+  try {
+    process.env[key] = dir;
+    ({ rpc } = mockServer(t, { open: ({ url }) => { opened.push(url); return { url }; } }));
+  } finally {
+    if (original === undefined) delete process.env[key];
+    else process.env[key] = original;
+  }
+  // Argument alias hints + allowed argument list
+  await rejectsTool(rpc, 'click', { selector: '#btn' }, /Invalid tool argument: selector.*did you mean "target"\?.*Allowed arguments:/);
+  await rejectsTool(rpc, 'text', { selector: '#out' }, /Invalid tool argument: selector.*did you mean "target"\?/);
+  await rejectsTool(rpc, 'open', { url: 'about:blank', engine: 'invalid' }, /Invalid tool argument: engine.*expected one of: auto, blood, chromium/);
+
+  // Local file:// URL inside BLOODWRIGHT_MCP_OUTPUT_DIR is allowed; outside is rejected
+  const insideFile = join(dir, 'qa_board.html');
+  await writeFile(insideFile, '<h1>QA</h1>');
+  const insideUrl = pathToFileURL(insideFile).href;
+  assert.equal((await rpc.call('browser_open', { url: insideUrl })).isError, undefined);
+  assert.deepEqual(opened, [insideUrl]);
+  await rejectsTool(rpc, 'open', { url: 'file:///etc/passwd' }, /URL scheme not allowed for url/);
+  await rejectsTool(rpc, 'open', { url: pathToFileURL(join(dir, '..', 'outside.html')).href }, /URL scheme not allowed for url/);
 });
 
 test('allows extra MCP URL schemes only with an explicit server environment opt-in', { timeout: 5_000 }, async (t) => {
@@ -340,15 +369,27 @@ test('runs real Chrome MCP tools over CLI stdio and exits cleanly', {
     assert.equal(title, 'MCP fixture');
     assert.equal(session, 'fixture');
 
-    const snapshot = await rpc.call('browser_snapshot');
-    const button = snapshot.content[0].text.match(/button "Update" \[ref=(e\d+)\]/)[1];
-    const input = snapshot.content[0].text.match(/textbox "Name" \[ref=(e\d+)\]/)[1];
-    assert.equal((await rpc.call('browser_click', { target: '@' + button })).isError, undefined);
-    assert.equal((await rpc.call('browser_fill', { target: '@' + input, value: 'Jo' })).isError, undefined);
-    const diff = await rpc.call('browser_snapshot', { diff: true });
-    assert.match(diff.content[0].text, /\+ .*Updated/);
-    assert.match(diff.content[0].text, /\+ .*value="Jo"/);
-    assert.equal((await rpc.call('browser_snapshot', { diff: true })).content[0].text, '(no changes)');
+    const snapshot = JSON.parse((await rpc.call('browser_snapshot')).content[0].text);
+    assert.equal(snapshot.snapshotIsDiff, false);
+    assert.equal(snapshot.title, 'MCP fixture');
+    assert.ok(snapshot.url.startsWith('http://127.0.0.1:'));
+    const button = snapshot.snapshot.match(/button "Update" \[ref=(e\d+)\]/)[1];
+    const input = snapshot.snapshot.match(/textbox "Name" \[ref=(e\d+)\]/)[1];
+    const clickRes = await rpc.call('browser_click', { target: '@' + button });
+    assert.equal(clickRes.isError, undefined);
+    assert.equal(JSON.parse(clickRes.content[0].text).ok, true);
+    assert.ok(JSON.parse(clickRes.content[0].text).url.startsWith('http://127.0.0.1:'));
+    const fillRes = await rpc.call('browser_fill', { target: '@' + input, value: 'Jo' });
+    assert.equal(fillRes.isError, undefined);
+    assert.equal(JSON.parse(fillRes.content[0].text).ok, true);
+    const diff = JSON.parse((await rpc.call('browser_snapshot', { diff: true })).content[0].text);
+    assert.equal(diff.snapshotIsDiff, true);
+    assert.equal(diff.snapshotChanged, true);
+    assert.match(diff.snapshot, /\+ .*Updated/);
+    assert.match(diff.snapshot, /\+ .*value="Jo"/);
+    const noChange = JSON.parse((await rpc.call('browser_snapshot', { diff: true })).content[0].text);
+    assert.equal(noChange.snapshot, '(no changes)');
+    assert.equal(noChange.snapshotChanged, false);
 
     const screenshot = await rpc.call('browser_screenshot');
     assert.equal(screenshot.content[0].type, 'image');

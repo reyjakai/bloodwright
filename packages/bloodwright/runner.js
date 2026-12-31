@@ -1625,16 +1625,14 @@ async function run(paths, workers, timeout, matchesTitle, durations, options, sh
         && !first.fixtures.has('browser') && !first.fixtures.has('context')) {
       initialPageOptions = Object.assign({ timeout: execution.timeout }, ...first.groups.map(group => group.options));
     }
-    const canShare = !isolateBrowsers && !execution.cdpUrl && execution.transport !== 'pipe' &&
-      execution.engine !== 'blood' && !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(execution.executablePath ?? '');
+    const canShare = !isolateBrowsers && !execution.cdpUrl && execution.transport !== 'pipe';
     const useDaemon = Boolean(daemonRuntime?.getClient) && inProcess && canShare;
     const singleExec = useDaemon ? { ...execution, sharedBrowser: true } : execution;
     reports = [await execute([active], singleExec, 0, shutdown, suiteNeedsBrowser, initialPageOptions, useDaemon ? daemonRuntime : null)];
   } else if (active.length) {
     const units = workUnits(active);
     const workerCount = Math.min(workers, units.length);
-    const canShare = !isolateBrowsers && !execution.cdpUrl && execution.transport !== 'pipe' &&
-      execution.engine !== 'blood' && !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(execution.executablePath ?? '');
+    const canShare = !isolateBrowsers && !execution.cdpUrl && execution.transport !== 'pipe';
     const useDaemon = Boolean(daemonRuntime?.getClient) && inProcess && canShare;
     const shareBrowser = !useDaemon && (wantShareBrowser || inProcess) && canShare && workerCount > 1;
     let sharedBrowserPromise;
@@ -1649,9 +1647,14 @@ async function run(paths, workers, timeout, matchesTitle, durations, options, sh
     if (shareBrowser) shutdown.cleanups.push(closeSharedBrowser);
     const acquireShared = shareBrowser ? () => (sharedBrowserPromise ??= (async () => {
       const discovered = await discoverBrowser(execution);
-      if (discovered.engine === 'blood') return { fallback: true };
+      const isBlood = discovered.engine === 'blood';
+      const extraArgs = isBlood ? [...(execution.args ?? []), '--no-startup-window'] : execution.args;
+      const extraEnv = isBlood && process.platform === 'linux'
+        ? { BLOOD_BROWSER_PAGE_FORK: '1', ...(execution.env ?? {}) }
+        : execution.env;
       return launchBrowser(
         { ...execution, executablePath: discovered.executablePath, engine: discovered.engine,
+          args: extraArgs, env: extraEnv,
           timeout: execution.timeout && Math.max(execution.timeout, 30_000) },
         shutdown.signal,
       );

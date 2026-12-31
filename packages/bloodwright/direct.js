@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { openRawWebSocketTransport, pipeTransport, webSocketTransport } from './cdp-transport.js';
-import { launchBrowser, launchBrowserPipe, operationTimeout } from './launcher.js';
+import { launchBrowser, launchBrowserPipe, operationTimeout, resolveAutoCdpUrl } from './launcher.js';
 
 const maxDiscoveryBytes = 65_536;
 
@@ -41,7 +41,8 @@ async function discoveryPayload(body) {
 }
 
 async function discoverWebSocket(input, timeout, signal) {
-  const url = endpointUrl(input);
+  const resolved = input === 'auto' ? await resolveAutoCdpUrl() : input;
+  const url = endpointUrl(resolved);
   if (url.protocol === 'ws:' || url.protocol === 'wss:') return url;
   url.pathname = url.pathname.replace(/\/$/, '') + '/json/version';
   const response = await fetch(url, {
@@ -249,6 +250,17 @@ export class CDPClient extends EventEmitter {
   }
 
   async close() {
+    if (this.#local?.gracefulClose && !this.#finished && this.#transport.isOpen()) {
+      try {
+        this.#transport.send(JSON.stringify({ id: ++this.#id, method: 'Browser.close', params: {} }));
+      } catch {}
+      try {
+        await this.#local.close(true);
+      } finally {
+        this.#finish('CDP client is closed');
+      }
+      return;
+    }
     this.#finish('CDP client is closed');
     await this.#local?.close();
   }

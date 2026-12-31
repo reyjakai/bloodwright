@@ -222,12 +222,13 @@ test('packed CLI serves MCP tools without Playwright', live, async (t) => {
 
   assert.equal((await rpc('initialize', { protocolVersion: '2024-11-05' })).serverInfo.name, 'bloodwright');
   assert.equal(JSON.parse(await call('open', { url })).title, 'Optional peer');
-  const [, ref] = (await call('snapshot')).match(/button "Update" \[ref=(e\d+)\]/);
+  const snapObj = JSON.parse(await call('snapshot'));
+  const [, ref] = snapObj.snapshot.match(/button "Update" \[ref=(e\d+)\]/);
   await call('click', { target: '@' + ref });
   await call('fill', { target: 'input', value: 'Jo' });
-  const diff = await call('snapshot', { diff: true });
-  assert.match(diff, /\+ .*Updated/);
-  assert.match(diff, /\+ .*value="Jo"/);
+  const diffObj = JSON.parse(await call('snapshot', { diff: true }));
+  assert.match(diffObj.snapshot, /\+ .*Updated/);
+  assert.match(diffObj.snapshot, /\+ .*value="Jo"/);
   const missing = await rpc('tools/call', {
     name: 'browser_wait', arguments: { target: '.unknown', timeout: 100 },
   });

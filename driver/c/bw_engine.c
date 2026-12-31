@@ -1156,8 +1156,8 @@ static int tab_ensure_attached_ex(BwSession *s, BwTab *t, const char *initial_na
     free(rt_src);
     free(mt_src);
 
-    // Only fuse Page.navigate into attach on freshly created managed Chromium targets (where main frameId == targetId)
-    int do_fused_nav = (t->is_fresh_target && (s->cdp.owns_process || s->shared_browser != NULL) && !s->cdp.is_blood &&
+    // Fuse Page.navigate into attach on freshly created managed Chromium/Blood targets (where main frameId == targetId)
+    int do_fused_nav = (t->is_fresh_target && (s->cdp.owns_process || s->shared_browser != NULL) &&
                         initial_nav_url && initial_nav_url[0] && strcmp(initial_nav_url, "about:blank") != 0);
     if (do_fused_nav) {
         snprintf(t->frame_id, sizeof(t->frame_id), "%s", t->target_id);
@@ -1446,7 +1446,7 @@ static int nav_wait_loop(BwSession *s, BwTab *t, int timeout_ms, char *err, size
 
 static int tab_goto(BwSession *s, BwTab *t, const char *url, const char *wait_until,
                     int timeout_ms, char *err, size_t err_cap) {
-    if (!t->attached && t->is_fresh_target && (s->cdp.owns_process || s->shared_browser != NULL) && !s->cdp.is_blood &&
+    if (!t->attached && t->is_fresh_target && (s->cdp.owns_process || s->shared_browser != NULL) &&
         url && url[0] && strcmp(url, "about:blank") != 0) {
         tab_clear_snap(t);
         return tab_ensure_attached_ex(s, t, url, wait_until, timeout_ms, err, err_cap);
@@ -3258,6 +3258,7 @@ void bw_warm_pool_destroy(BwWarmPool *pool) {
 
 struct BwSharedBrowser {
     char       exe_path[4096];
+    int        is_blood;
     int        low_memory;
     char       ws_url[8192];
     BwCdp      host_cdp;
@@ -3409,18 +3410,20 @@ static int sp_standby_cancel_cb(void *ud) {
 static BwSession *sp_build_standby_session(BwSharedBrowserPool *p, BwSharedBrowser *sb, const char *ws_url, int low_memory) {
     BwSession *s = (BwSession *)calloc(1, sizeof(BwSession));
     if (!s) return NULL;
+    const char *eng = sb->is_blood ? "blood" : "chromium";
     snprintf(s->name, sizeof(s->name), "__standby__");
-    snprintf(s->opt_engine, sizeof(s->opt_engine), "chromium");
+    snprintf(s->opt_engine, sizeof(s->opt_engine), "%s", eng);
     s->opt_headless = 1;
     BwStandbyCancelCtx cancel_ctx = { p, sb };
     s->cdp.cancel_cb = sp_standby_cancel_cb;
     s->cdp.cancel_ud = &cancel_ctx;
 
     char err[256] = {0};
-    if (!bw_cdp_launch(&s->cdp, "chromium", NULL, ws_url, 1, low_memory, NULL, NULL, NULL, 5000, err, sizeof(err))) {
+    if (!bw_cdp_launch(&s->cdp, eng, NULL, ws_url, 1, low_memory, NULL, NULL, NULL, 5000, err, sizeof(err))) {
         free(s);
         return NULL;
     }
+    s->cdp.is_blood = sb->is_blood;
     s->cdp.on_event = on_cdp_event;
     s->cdp.event_ud = s;
 
@@ -3822,14 +3825,14 @@ static int shared_host_launch_cancel_cb(void *ud) {
     return stop;
 }
 
-static int bw_shared_pool_has_alive(BwSharedBrowserPool *p, const char *exe_path, int low_memory) {
+static int bw_shared_pool_has_alive(BwSharedBrowserPool *p, const char *exe_path, int is_blood, int low_memory) {
     if (!p || !exe_path || !exe_path[0]) return 0;
     int hit = 0;
     sp_lock(p);
     for (size_t i = 0; i < p->count; i++) {
         BwSharedBrowser *it = p->items[i];
         if (!it || it->dead || it->failed) continue;
-        if (it->low_memory != low_memory || !sp_path_eq(it->exe_path, exe_path)) continue;
+        if (it->is_blood != is_blood || it->low_memory != low_memory || !sp_path_eq(it->exe_path, exe_path)) continue;
         if (it->launching || (bw_cdp_host_alive(&it->host_cdp) && it->ws_url[0])) {
             hit = 1;
             break;
@@ -3841,7 +3844,7 @@ static int bw_shared_pool_has_alive(BwSharedBrowserPool *p, const char *exe_path
 
 static BwSharedBrowser *bw_shared_pool_acquire_ex(BwSharedBrowserPool *p,
                                                   BwEngine *owner, const char *sname,
-                                                  const char *exe_path, int low_memory,
+                                                  const char *exe_path, int is_blood, int low_memory,
                                                   int timeout_ms, BwSession **out_standby,
                                                   char *err, size_t err_cap) {
     if (out_standby) *out_standby = NULL;
@@ -3873,7 +3876,7 @@ static BwSharedBrowser *bw_shared_pool_acquire_ex(BwSharedBrowserPool *p,
         for (size_t i = 0; i < p->count; i++) {
             BwSharedBrowser *it = p->items[i];
             if (!it || it->dead || it->failed) continue;
-            if (it->low_memory != low_memory || !sp_path_eq(it->exe_path, exe_path)) continue;
+            if (it->is_blood != is_blood || it->low_memory != low_memory || !sp_path_eq(it->exe_path, exe_path)) continue;
             if (it->launching) {
                 it->refcount++;
                 found = it;
@@ -3922,6 +3925,7 @@ static BwSharedBrowser *bw_shared_pool_acquire_ex(BwSharedBrowserPool *p,
                 return NULL;
             }
             snprintf(to_launch->exe_path, sizeof(to_launch->exe_path), "%s", exe_path);
+            to_launch->is_blood = is_blood;
             to_launch->low_memory = low_memory;
             to_launch->launching = 1;
             to_launch->refcount = 1;
@@ -3999,7 +4003,7 @@ static BwSharedBrowser *bw_shared_pool_acquire_ex(BwSharedBrowserPool *p,
         int rem = rem_timeout_ms(until, timeout_ms);
         if (rem <= 0 && timeout_ms == 0) rem = 20000;
         int lok = bw_cdp_launch_shared_host(&to_launch->host_cdp, to_launch->exe_path,
-                                            to_launch->low_memory,
+                                            to_launch->is_blood, to_launch->low_memory,
                                             p->profile_dir[0] ? p->profile_dir : NULL,
                                             rem, to_launch->ws_url, sizeof(to_launch->ws_url),
                                             lerr, sizeof(lerr));
@@ -4036,6 +4040,7 @@ static int tab_capture_snapshot(BwSession *s, BwTab *t,
                                 int diff, int interactive, const char *frame_spec,
                                 int timeout_ms,
                                 BwBuf *out_text, int *out_is_diff, int *out_changed,
+                                int *out_interactive,
                                 int64_t *out_refs_count, char *out_title, size_t title_cap,
                                 char *err, size_t err_cap);
 
@@ -4043,7 +4048,7 @@ static int parse_fused_snap_opt(const BwJson *params, int *out_want, int *out_di
                                 char *err, size_t err_cap) {
     *out_want = 0;
     *out_diff = 0;
-    *out_interactive = 0;
+    *out_interactive = -1; // -1 = unspecified (inherits prior interactive mode when diffing)
     const BwJson *sv = bw_json_get(params, "snapshot");
     if (sv && sv->type != BW_J_NULL) {
         if (sv->type != BW_J_STR) {
@@ -4094,11 +4099,11 @@ static int write_page_info_with_fused_snap(BwSession *s, BwTab *t,
     if (deadline_expired(until, timeout_ms, err, err_cap)) return 0;
     BwBuf stext;
     bw_buf_init(&stext, 4096);
-    int is_diff = 0, changed = 1;
+    int is_diff = 0, changed = 1, eff_inter = 0;
     int64_t refs_cnt = 0;
     char title[2048] = {0};
     if (!tab_capture_snapshot(s, t, want_diff, want_interactive, NULL, rem_timeout_ms(until, timeout_ms),
-                              &stext, &is_diff, &changed, &refs_cnt, title, sizeof(title), err, err_cap)) {
+                              &stext, &is_diff, &changed, &eff_inter, &refs_cnt, title, sizeof(title), err, err_cap)) {
         bw_buf_free(&stext);
         return 0;
     }
@@ -4118,11 +4123,23 @@ static int write_page_info_with_fused_snap(BwSession *s, BwTab *t,
     bw_buf_puts(out, is_diff ? "true" : "false");
     bw_buf_puts(out, ",\"snapshotChanged\":");
     bw_buf_puts(out, changed ? "true" : "false");
+    bw_buf_puts(out, ",\"interactive\":");
+    bw_buf_puts(out, eff_inter ? "true" : "false");
     bw_buf_puts(out, ",\"refsCount\":");
     bw_buf_put_i64(out, refs_cnt);
     bw_buf_putc(out, '}');
     bw_buf_free(&stext);
     return 1;
+}
+
+static void write_action_ok_json(BwSession *s, BwTab *t, BwBuf *out, int *out_has_result) {
+    if (s && !s->cdp.disconnected) {
+        while (bw_cdp_poll(&s->cdp, 0) > 0) {}
+    }
+    bw_buf_puts(out, "{\"ok\":true,\"url\":");
+    bw_buf_put_json_cstr(out, (t && !t->closed) ? t->url : "");
+    bw_buf_putc(out, '}');
+    if (out_has_result) *out_has_result = 1;
 }
 
 static int write_action_fused_snap(BwSession *s, BwTab *t,
@@ -4131,19 +4148,26 @@ static int write_action_fused_snap(BwSession *s, BwTab *t,
     if (deadline_expired(until, timeout_ms, err, err_cap)) return 0;
     BwBuf stext;
     bw_buf_init(&stext, 4096);
-    int is_diff = 0, changed = 1;
+    int is_diff = 0, changed = 1, eff_inter = 0;
     int64_t refs_cnt = 0;
+    char title[2048] = {0};
     if (!tab_capture_snapshot(s, t, want_diff, want_interactive, NULL, rem_timeout_ms(until, timeout_ms),
-                              &stext, &is_diff, &changed, &refs_cnt, NULL, 0, err, err_cap)) {
+                              &stext, &is_diff, &changed, &eff_inter, &refs_cnt, title, sizeof(title), err, err_cap)) {
         bw_buf_free(&stext);
         return 0;
     }
-    bw_buf_puts(out, "{\"ok\":true,\"snapshot\":");
+    bw_buf_puts(out, "{\"ok\":true,\"url\":");
+    bw_buf_put_json_cstr(out, t->url);
+    bw_buf_puts(out, ",\"title\":");
+    bw_buf_put_json_cstr(out, title);
+    bw_buf_puts(out, ",\"snapshot\":");
     bw_buf_put_json_str(out, stext.data, stext.len);
     bw_buf_puts(out, ",\"snapshotIsDiff\":");
     bw_buf_puts(out, is_diff ? "true" : "false");
     bw_buf_puts(out, ",\"snapshotChanged\":");
     bw_buf_puts(out, changed ? "true" : "false");
+    bw_buf_puts(out, ",\"interactive\":");
+    bw_buf_puts(out, eff_inter ? "true" : "false");
     bw_buf_puts(out, ",\"refsCount\":");
     bw_buf_put_i64(out, refs_cnt);
     bw_buf_putc(out, '}');
@@ -4164,6 +4188,11 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
     if ((!engine || !engine[0]) && ucfg->engine[0]) engine = ucfg->engine;
     const char *exec_p = bw_json_str(bw_json_get(params, "executablePath"), NULL);
     const char *cdp_u  = bw_json_str(bw_json_get(params, "cdpUrl"), NULL);
+    if (!cdp_u || !cdp_u[0]) {
+        const char *ec = getenv("BLOODWRIGHT_CDP_URL");
+        if (ec && ec[0]) cdp_u = ec;
+        else if (ucfg->cdp_url[0]) cdp_u = ucfg->cdp_url;
+    }
     const char *wait_u = bw_json_str(bw_json_get(params, "waitUntil"), "load");
     const char *param_profile = bw_json_str(bw_json_get(params, "profile"), NULL);
     int has_explicit_profile = (param_profile && param_profile[0]);
@@ -4215,10 +4244,8 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
             char probe_exe[4096] = {0};
             int probe_blood = 0;
             const char *eng_req = (engine && engine[0]) ? engine : "auto";
-            if (strcmp(eng_req, "blood") != 0 &&
-                bw_discover_browser(eng_req, NULL, 1, probe_exe, sizeof(probe_exe), &probe_blood) &&
-                !probe_blood) {
-                shared_already_live = bw_shared_pool_has_alive(e->shared_pool, probe_exe, low_mem);
+            if (bw_discover_browser(eng_req, NULL, 1, probe_exe, sizeof(probe_exe), &probe_blood)) {
+                shared_already_live = bw_shared_pool_has_alive(e->shared_pool, probe_exe, probe_blood, low_mem);
             }
         }
         if (!shared_already_live) {
@@ -4236,6 +4263,7 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         }
     }
 
+    int newly_attached_external = 0;
     if (!s) {
         // Prevent two concurrent daemon/MCP sessions from colliding on Chrome's SingletonLock
         // or deleting each other's DevToolsActivePort when sharing a persistent profile!
@@ -4302,15 +4330,13 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
             }
             char exe_path[4096] = {0};
             int is_blood = 0;
-            if (strcmp(eng_req, "blood") != 0 &&
-                bw_discover_browser(eng_req, exec_p, 1, exe_path, sizeof(exe_path), &is_blood) &&
-                !is_blood) {
+            if (bw_discover_browser(eng_req, exec_p, 1, exe_path, sizeof(exe_path), &is_blood)) {
                 int connected_shared = 0;
                 int reused_standby = 0;
                 for (int tries = 0; tries < 2 && !connected_shared; tries++) {
                     BwSession *st = NULL;
                     BwSharedBrowser *sb = bw_shared_pool_acquire_ex(
-                        e->shared_pool, e, sname, exe_path, low_mem,
+                        e->shared_pool, e, sname, exe_path, is_blood, low_mem,
                         rem_timeout_ms(open_until, timeout_ms), &st, err, err_cap);
                     if (!sb) { free(s); return 0; }
                     if (st) {
@@ -4338,9 +4364,10 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
                         session_destroy(st);
                     }
                     char cerr[512] = {0};
-                    if (bw_cdp_launch(&s->cdp, "chromium", NULL, sb->ws_url, 1, low_mem,
+                    if (bw_cdp_launch(&s->cdp, sb->is_blood ? "blood" : "chromium", NULL, sb->ws_url, 1, low_mem,
                                       NULL, NULL, NULL, rem_timeout_ms(open_until, timeout_ms),
                                       cerr, sizeof(cerr))) {
+                        s->cdp.is_blood = sb->is_blood;
                         s->shared_browser = sb;
                         s->shared_pool = e->shared_pool;
                         connected_shared = 1;
@@ -4386,15 +4413,17 @@ static int do_open(BwEngine *e, const BwJson *params, BwBuf *out, char *err, siz
         s->cdp.on_event = on_cdp_event;
         s->cdp.event_ud = s;
 
-        if (prof_eff[0] && s->cdp.owns_process) {
-            // Persistent profile: use Chrome's default on-disk BrowserContext so cookies,
-            // localStorage, IndexedDB, and M365/SSO sign-in sessions persist across runs!
+        int is_external_cdp = (cdp_u && cdp_u[0] && !s->shared_browser);
+        if ((prof_eff[0] && s->cdp.owns_process) || is_external_cdp) {
+            // Persistent profile OR external user browser (cdpUrl): use Chrome's default
+            // BrowserContext so signed-in cookies, localStorage, IndexedDB, and SSO sessions are shared!
             BwJson *dt = bw_cdp_call(&s->cdp, NULL, "Target.setDiscoverTargets",
                                      "{\"discover\":true}", timeout_ms, err, err_cap);
             if (!dt) { session_destroy(s); return 0; }
             bw_json_free(dt);
             s->has_browser_ctx = 0;
             s->browser_ctx_id[0] = '\0';
+            if (is_external_cdp) newly_attached_external = 1;
         } else {
             // Default ephemeral mode: off-the-record in-memory BrowserContext (matching Playwright newContext()!):
             // Avoids Chromium's ~220ms on-disk SQLite/cache fsync init on first HTTP navigation!
@@ -4456,12 +4485,35 @@ open_session_ready:
         }
     }
 
-    BwTab *t = session_active_tab(s);
-    if (!t) {
-        t = session_create_tab(s, "about:blank", rem_timeout_ms(open_until, timeout_ms), err, err_cap);
-        if (!t) return 0;
-        s->active_tab = t;
+    BwTab *t = NULL;
+    if (newly_attached_external) {
+        // Never overwrite an existing user tab when first attaching to a running browser via cdpUrl!
+        // Reuse an idle blank/newtab tab if present, otherwise open a fresh tab in the shared default context.
+        while (bw_cdp_poll(&s->cdp, 0) > 0) {}
+        for (size_t ti = 0; ti < s->tab_count; ti++) {
+            BwTab *cand = s->tabs[ti];
+            if (!cand || cand->closed) continue;
+            if (strcmp(cand->url, "about:blank") == 0 || strcmp(cand->url, "chrome://newtab/") == 0 ||
+                strcmp(cand->url, "edge://newtab/") == 0 || cand->url[0] == '\0') {
+                t = cand;
+                s->active_tab = t;
+                break;
+            }
+        }
+        if (!t) {
+            t = session_create_tab(s, "about:blank", rem_timeout_ms(open_until, timeout_ms), err, err_cap);
+            if (!t) return 0;
+            s->active_tab = t;
+        }
+    } else {
+        t = session_active_tab(s);
+        if (!t) {
+            t = session_create_tab(s, "about:blank", rem_timeout_ms(open_until, timeout_ms), err, err_cap);
+            if (!t) return 0;
+            s->active_tab = t;
+        }
     }
+    if (!want_snap) t->last_snap_interactive = 0;
     tab_ref(t);
     int ok = tab_goto(s, t, url, wait_u, rem_timeout_ms(open_until, timeout_ms), err, err_cap);
     if (ok) ok = write_page_info_with_fused_snap(s, t, want_snap, want_diff, want_inter, open_until, timeout_ms, out, err, err_cap);
@@ -4508,6 +4560,7 @@ static int tab_capture_snapshot(BwSession *s, BwTab *t,
                                 int diff, int interactive, const char *frame_spec,
                                 int timeout_ms,
                                 BwBuf *out_text, int *out_is_diff, int *out_changed,
+                                int *out_interactive,
                                 int64_t *out_refs_count, char *out_title, size_t title_cap,
                                 char *err, size_t err_cap) {
     double until = (timeout_ms > 0) ? (bw_now_ms() + timeout_ms) : 0.0;
@@ -4517,6 +4570,11 @@ static int tab_capture_snapshot(BwSession *s, BwTab *t,
     if (t->closed) { snprintf(err, err_cap, "Tab was closed"); return 0; }
     if (deadline_expired(until, timeout_ms, err, err_cap)) return 0;
 
+    // If interactive was omitted (-1) on a diff snapshot, inherit the tab's prior interactive mode
+    // so diffing against an interactive baseline never explodes into the full DOM tree!
+    int eff_interactive = (interactive >= 0) ? (interactive ? 1 : 0)
+                                             : (diff ? t->last_snap_interactive : 0);
+
     BwFrameTarget ft;
     if (!resolve_frame_target(s, t, frame_spec, -1, &ft, rem_timeout_ms(until, timeout_ms), err, err_cap)) return 0;
     if (t->closed) { snprintf(err, err_cap, "Tab was closed"); return 0; }
@@ -4525,7 +4583,7 @@ static int tab_capture_snapshot(BwSession *s, BwTab *t,
     // Ultra-fast in-page ARIA snapshot (15x faster than Accessibility.getFullAXTree & Playwright!)
     // Skips hidden subtrees in O(1), pierces open Shadow DOM & same-origin iframes in 1 RTT,
     // and stitches visible cross-origin iframes/OOPIFs atomically with unified @eN refs!
-    const char *snap_expr = interactive
+    const char *snap_expr = eff_interactive
         ? "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(true,0,0):{__needRt:true}"
         : "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(false,0,0):{__needRt:true}";
     BwJson *sr = frame_rt_eval_ensure(s, t, &ft, snap_expr, 0, rem_timeout_ms(until, timeout_ms), err, err_cap);
@@ -4603,7 +4661,7 @@ static int tab_capture_snapshot(BwSession *s, BwTab *t,
                 char oexpr[160];
                 snprintf(oexpr, sizeof(oexpr),
                          "globalThis.__bw_rt_v3?globalThis.__bw_rt_v3.snap(%s,%lld,%d):{__needRt:true}",
-                         interactive ? "true" : "false", (long long)total_refs, interactive ? 0 : 2);
+                         eff_interactive ? "true" : "false", (long long)total_refs, eff_interactive ? 0 : 2);
                 BwJson *osr = frame_rt_eval_ensure(s, t, &cft, oexpr, 0, rem_timeout_ms(until, timeout_ms), oerr, sizeof(oerr));
                 if (!osr) continue;
                 // If an OOPIF detached mid-snap, drop its stale output cleanly!
@@ -4620,7 +4678,7 @@ static int tab_capture_snapshot(BwSession *s, BwTab *t,
                                    : (frames[i].url[0] ? frames[i].url : frames[i].id);
                 if (olen > 0) {
                     if (combined.len > 0) bw_buf_putc(&combined, '\n');
-                    bw_buf_puts(&combined, interactive ? "- iframe " : "  - iframe ");
+                    bw_buf_puts(&combined, eff_interactive ? "- iframe " : "  - iframe ");
                     bw_buf_put_json_cstr(&combined, olabel);
                     bw_buf_puts(&combined, " [cross-origin frame=");
                     bw_buf_put_i64(&combined, frames[i].index);
@@ -4714,6 +4772,7 @@ static int tab_capture_snapshot(BwSession *s, BwTab *t,
     if (t->has_snap) bw_aria_free(&t->last_snap);
     t->last_snap = curr;
     t->has_snap = 1;
+    t->last_snap_interactive = eff_interactive;
     free(t->ref_ranges);
     t->ref_ranges = local_ranges;
     t->ref_range_count = local_range_count;
@@ -4721,6 +4780,7 @@ static int tab_capture_snapshot(BwSession *s, BwTab *t,
 
     if (out_is_diff) *out_is_diff = is_diff;
     if (out_changed) *out_changed = changed;
+    if (out_interactive) *out_interactive = eff_interactive;
     if (out_refs_count) *out_refs_count = (int64_t)t->last_snap.ref_count;
     return 1;
 }
@@ -4731,16 +4791,17 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
     if (!s) return 0;
     int timeout_ms = opt_timeout_eng(e, params);
     int diff = bw_json_bool(bw_json_get(params, "diff"), 0);
-    int interactive = bw_json_bool(bw_json_get(params, "interactive"), 0);
+    const BwJson *iv = bw_json_get(params, "interactive");
+    int interactive = (iv && iv->type == BW_J_BOOL) ? (iv->u.b ? 1 : 0) : -1;
     const char *frame_spec = bw_json_str(bw_json_get(params, "frame"), NULL);
 
     BwBuf text;
     bw_buf_init(&text, 4096);
-    int is_diff = 0, changed = 1;
+    int is_diff = 0, changed = 1, eff_inter = 0;
     int64_t refs_cnt = 0;
     char title[2048] = {0};
     if (!tab_capture_snapshot(s, t, diff, interactive, frame_spec, timeout_ms,
-                              &text, &is_diff, &changed, &refs_cnt, title, sizeof(title), err, err_cap)) {
+                              &text, &is_diff, &changed, &eff_inter, &refs_cnt, title, sizeof(title), err, err_cap)) {
         bw_buf_free(&text);
         tab_unref(t);
         return 0;
@@ -4758,6 +4819,8 @@ static int do_snapshot(BwEngine *e, const BwJson *params, BwBuf *out, char *err,
     bw_buf_puts(out, is_diff ? "true" : "false");
     bw_buf_puts(out, ",\"changed\":");
     bw_buf_puts(out, changed ? "true" : "false");
+    bw_buf_puts(out, ",\"interactive\":");
+    bw_buf_puts(out, eff_inter ? "true" : "false");
     bw_buf_puts(out, ",\"refsCount\":");
     bw_buf_put_i64(out, refs_cnt);
     bw_buf_putc(out, '}');
@@ -5049,8 +5112,9 @@ static int do_click(BwEngine *e, const BwJson *params, BwBuf *out, int *out_has_
         return 0;
     }
     int ok = dispatch_mouse_click_xy(s, t, x, y, rem_timeout_ms(until, timeout_ms), err, err_cap);
-    if (ok && want_snap) {
-        ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+    if (ok) {
+        if (want_snap) ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+        else write_action_ok_json(s, t, out, out_has_result);
     }
     tab_unref(t);
     return ok;
@@ -5080,6 +5144,8 @@ static int do_hover(BwEngine *e, const BwJson *params, BwBuf *out, int *out_has_
     int ok = 1;
     if (want_snap) {
         ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+    } else {
+        write_action_ok_json(s, t, out, out_has_result);
     }
     tab_unref(t);
     return ok;
@@ -5129,8 +5195,9 @@ static int do_fill(BwEngine *e, const BwJson *params, BwBuf *out, int *out_has_r
     } else {
         ok = tab_press_chord_sid(s, t, ft.session_id, "Delete", rem_timeout_ms(until, timeout_ms), err, err_cap);
     }
-    if (ok && want_snap) {
-        ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+    if (ok) {
+        if (want_snap) ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+        else write_action_ok_json(s, t, out, out_has_result);
     }
     tab_unref(t);
     return ok;
@@ -5160,8 +5227,9 @@ static int do_type(BwEngine *e, const BwJson *params, BwBuf *out, int *out_has_r
     bw_json_free(r);
     int ok = !deadline_expired(until, timeout_ms, err, err_cap) &&
              tab_type_text_pipelined_sid(s, t, ft.session_id, text, rem_timeout_ms(until, timeout_ms), err, err_cap);
-    if (ok && want_snap) {
-        ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+    if (ok) {
+        if (want_snap) ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+        else write_action_ok_json(s, t, out, out_has_result);
     }
     tab_unref(t);
     return ok;
@@ -5193,8 +5261,9 @@ static int do_press(BwEngine *e, const BwJson *params, BwBuf *out, int *out_has_
     }
     int ok = !deadline_expired(until, timeout_ms, err, err_cap) &&
              tab_press_chord_sid(s, t, ft.session_id, key, rem_timeout_ms(until, timeout_ms), err, err_cap);
-    if (ok && want_snap) {
-        ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+    if (ok) {
+        if (want_snap) ok = write_action_fused_snap(s, t, want_diff, want_inter, until, timeout_ms, out, out_has_result, err, err_cap);
+        else write_action_ok_json(s, t, out, out_has_result);
     }
     tab_unref(t);
     return ok;
@@ -5250,19 +5319,26 @@ static int do_select(BwEngine *e, const BwJson *params, BwBuf *out, char *err, s
 
     BwBuf stext;
     bw_buf_init(&stext, 4096);
-    int is_diff = 0, changed = 1;
+    int is_diff = 0, changed = 1, eff_inter = 0;
     int64_t refs_cnt = 0;
+    char title[2048] = {0};
     int ok = tab_capture_snapshot(s, t, want_diff, want_inter, NULL, rem_timeout_ms(until, timeout_ms),
-                                  &stext, &is_diff, &changed, &refs_cnt, NULL, 0, err, err_cap);
+                                  &stext, &is_diff, &changed, &eff_inter, &refs_cnt, title, sizeof(title), err, err_cap);
     if (ok) {
         bw_buf_puts(out, "{\"selected\":");
         bw_buf_append(out, sel_buf.data, sel_buf.len);
+        bw_buf_puts(out, ",\"url\":");
+        bw_buf_put_json_cstr(out, t->url);
+        bw_buf_puts(out, ",\"title\":");
+        bw_buf_put_json_cstr(out, title);
         bw_buf_puts(out, ",\"snapshot\":");
         bw_buf_put_json_str(out, stext.data, stext.len);
         bw_buf_puts(out, ",\"snapshotIsDiff\":");
         bw_buf_puts(out, is_diff ? "true" : "false");
         bw_buf_puts(out, ",\"snapshotChanged\":");
         bw_buf_puts(out, changed ? "true" : "false");
+        bw_buf_puts(out, ",\"interactive\":");
+        bw_buf_puts(out, eff_inter ? "true" : "false");
         bw_buf_puts(out, ",\"refsCount\":");
         bw_buf_put_i64(out, refs_cnt);
         bw_buf_putc(out, '}');

@@ -47,7 +47,7 @@ class BrowserSession {
 
   state(page) {
     if (!this.snapshots.has(page)) {
-      const state = { cdp: undefined, lastSnapshotLines: undefined, refs: new Map() };
+      const state = { cdp: undefined, lastSnapshotLines: undefined, lastSnapshotInteractive: false, refs: new Map() };
       this.snapshots.set(page, state);
       page.on('framenavigated', (frame) => {
         if (frame !== page.mainFrame()) return;
@@ -143,9 +143,12 @@ export class SessionManager {
   async #launchBrowser(options) {
     const playwright = loadPeer('playwright', { optional: true });
     if (!playwright) return { browser: await launchDirectSession(options) };
-    if (this.#profileDir && options.cdpUrl === undefined) {
+    if (options.cdpUrl === undefined) {
       const { executablePath, engine } = await discoverBrowser(options);
-      if (engine === 'chromium') {
+      if (engine === 'blood') {
+        return { browser: await launchDirectSession({ ...options, executablePath, engine }) };
+      }
+      if (this.#profileDir && engine === 'chromium') {
         const { context, remove } = await launchTrackedChromium(playwright.chromium, executablePath, options, this.#profileDir);
         return { browser: context.browser(), context, remove };
       }
@@ -169,10 +172,23 @@ export class SessionManager {
     try {
       signal?.throwIfAborted();
       if (queue.closed) throw new Error('Session closed: ' + session);
-      const context = trackedContext ?? await browser.newContext();
+      const isExternalCdp = options.cdpUrl !== undefined;
+      const context = trackedContext ?? (isExternalCdp
+        ? (typeof browser.defaultContext === 'function'
+          ? await browser.defaultContext()
+          : (browser.contexts?.()[0] ?? await browser.newContext()))
+        : await browser.newContext());
       signal?.throwIfAborted();
       if (queue.closed) throw new Error('Session closed: ' + session);
       const current = new BrowserSession(context, options, close);
+      if (isExternalCdp) {
+        const existing = context.pages();
+        const blank = existing.find(p => {
+          const u = p.url?.() ?? '';
+          return u === '' || u === 'about:blank' || u === 'chrome://newtab/' || u === 'edge://newtab/';
+        });
+        current.activePage = blank ?? await context.newPage();
+      }
       this.#sessions.set(session, current);
       browser.once('disconnected', () => {
         current.lifetime.abort();
@@ -187,7 +203,8 @@ export class SessionManager {
   }
 
   open({ session = 'default', url, engine, executablePath, cdpUrl, headless, lowMemory, timeout, waitUntil, signal }) {
-    const options = { engine, executablePath, cdpUrl, headless, lowMemory, timeout };
+    const resolvedCdpUrl = cdpUrl ?? (process.env.BLOODWRIGHT_CDP_URL || undefined);
+    const options = { engine, executablePath, cdpUrl: resolvedCdpUrl, headless, lowMemory, timeout };
     return this.#run(session, async (queue) => {
       let current = this.#sessions.get(session);
       if (!current || selectionOptions.some(key => options[key] !== undefined && options[key] !== current.launchOptions[key])) {
@@ -202,21 +219,25 @@ export class SessionManager {
       const page = current.page() ?? (current.activePage = await current.context.newPage());
       const state = current.state(page);
       state.lastSnapshotLines = undefined;
+      state.lastSnapshotInteractive = false;
       state.refs.clear();
       await page.goto(url, { timeout, waitUntil });
       return { session, ...await current.info(page) };
     }, signal);
   }
 
-  snapshot({ session = 'default', diff = false, interactive = false, signal } = {}) {
+  snapshot({ session = 'default', diff = false, interactive, signal } = {}) {
     return this.#withPage(session, async (current, page) => {
       const state = current.state(page);
+      const effInteractive = interactive !== undefined
+        ? Boolean(interactive)
+        : (diff ? state.lastSnapshotInteractive : false);
       const cdp = await current.cdp(page);
       const [{ nodes }, frameTreeResp] = await Promise.all([
         cdp.send('Accessibility.getFullAXTree'),
         cdp.send('Page.getFrameTree').catch(() => null),
       ]);
-      const snapshot = formatAriaTree(nodes, { interactive });
+      const snapshot = formatAriaTree(nodes, { interactive: effInteractive });
       const childFrameIds = [];
       const walkFrames = (node, rootId) => {
         if (!node || childFrameIds.length >= 16) return;
@@ -234,8 +255,8 @@ export class SessionManager {
         for (const subTree of subTrees) {
           if (!subTree?.nodes?.length) continue;
           const sub = formatAriaTree(subTree.nodes, {
-            interactive,
-            baseDepth: interactive ? 0 : 1,
+            interactive: effInteractive,
+            baseDepth: effInteractive ? 0 : 1,
             refStart: snapshot.refs.size + 1,
           });
           if (sub.lines.length > 0) {
@@ -250,12 +271,17 @@ export class SessionManager {
         ? diffSnapshots(state.lastSnapshotLines, snapshot.lines)
         : { text: snapshot.text, changed: true };
       state.lastSnapshotLines = snapshot.lines;
+      state.lastSnapshotInteractive = effInteractive;
       state.refs = snapshot.refs;
       const rootNode = nodes.find(n => n.role?.value === 'RootWebArea');
       const title = rootNode?.name?.value ?? await page.title();
       const url = page.url();
-      return { session, url, title, text, isDiff, changed, refsCount: snapshot.refs.size };
+      return { session, url, title, text, isDiff, changed, interactive: effInteractive, refsCount: snapshot.refs.size };
     }, signal);
+  }
+
+  currentUrl(session = 'default') {
+    return this.#sessions.get(session)?.page()?.url();
   }
 
   #target(name, target, operation, signal) {

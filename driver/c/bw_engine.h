@@ -92,6 +92,7 @@ typedef struct {
     int64_t         main_context_id;
     BwAriaSnapshot  last_snap;
     int             has_snap;
+    int             last_snap_interactive;
     // Cross-origin iframes (OOPIFs) auto-attached via Target.setAutoAttach (0 bytes until first OOPIF)
     BwOopif        *oopifs;
     size_t          oopif_count;

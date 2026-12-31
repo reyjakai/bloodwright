@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/reyjakai/bloodwright/releases/tag/v0.11.0"><img alt="Release: v0.11.0" src="https://img.shields.io/github/v/release/reyjakai/bloodwright?color=ef4444&label=release&style=flat-square"></a>
+  <a href="https://github.com/reyjakai/bloodwright/releases/tag/v0.12.0"><img alt="Release: v0.12.0" src="https://img.shields.io/github/v/release/reyjakai/bloodwright?color=ef4444&label=release&style=flat-square"></a>
   <a href="https://github.com/reyjakai/bloodwright/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/reyjakai/bloodwright/ci.yml?branch=main&style=flat-square&label=CI"></a>
   <a href="https://github.com/reyjakai/bloodwright/releases/latest"><img alt="Downloads" src="https://img.shields.io/github/downloads/reyjakai/bloodwright/total?style=flat-square&color=38bdf8"></a>
   <img alt="Native binary: 1.36 MB Blood + C" src="https://img.shields.io/badge/binary-1.36%20MB%20Blood%20%2B%20C-dc2626?style=flat-square">
@@ -36,6 +36,7 @@ Standard MCP browser servers (`@playwright/mcp`, Node.js wrappers) pay a massive
 
 **Bloodwright `v0.11.0`** combines a single **1.36 MB standalone native Blood + C executable** (16-worker multi-threaded daemon + 2-slot pre-warmed standby `BwSharedBrowserPool` + bounded background profile cleanup + SWAR 64-bit JSON/Base64 + 8-worker MCP server) with an **8.24&times; faster sub-second parallel E2E runner**:
 
+- **MCP Agent UX &amp; Shared-Session Attach** (`v0.12.0`) — `browser_screenshot` inside `browser_batch` emits MCP image content blocks instead of raw base64 inside JSON text; `snapshot: "diff"` inherits prior `interactive: true` mode; unified structured JSON envelopes (`url`, `title`, `snapshot`, `snapshotIsDiff`, `snapshotChanged`, `interactive`, `refsCount`) across `browser_open`, `browser_snapshot`, and fused actions plus `{ok, url}` on non-snapshot actions; actionable argument hints (`selector` &rarr; `"target"`, allowed arg lists &amp; enum hints); workspace-contained `file://` URLs inside `BLOODWRIGHT_MCP_OUTPUT_DIR` / working directory; and default-context external browser attach (`cdpUrl: "auto"`, `--cdp-url auto`, `BLOODWRIGHT_CDP_URL`, or `config.json`) sharing the user's signed-in cookies/tabs without clobbering existing tabs.
 - **Single-Syscall 1-Packet RFC 6455 &amp; Pipe CDP Batching** (`v0.11.0`) — `encodeWsTextBatch` and `CDPClient.sendBatch` coalesce `DirectPage.#attach`, `Mouse.click`, `Mouse.downUp`, `DirectPage.press`, `Page.resetForRecycle`, and motion-tracker setup into a single allocated buffer, a single CSPRNG mask call, and a single `socket.write()` syscall.
 - **Opt-In `--in-process` Concurrent E2E Scheduler &amp; Warm Persistent `--daemon` Test Runner** (`v0.11.0`) — keeps default `fork()` process isolation while adding `bloodwright test --workers 4 --in-process` (1 V8 isolate + 1 multiplexed WS + shared Chrome: **`0.63 s` cold / 5.55&times; faster / &minus;53.2% RAM on Windows**, **`1.00 s` cold / 4.22&times; faster / &minus;50.1% RAM on Linux**) and `bloodwright test --workers 4 --daemon` (warm persistent Node + Chrome + pre-warmed `BrowserContext`/`Page` standby slots, `?bw_run=N` ESM cache-busting, 256-bit token auth, idle auto-exit: **`0.42 s` warm / 8.24&times; on Windows**, **`0.76 s` warm / 5.53&times; on Linux**, and **Official Microsoft Playwright TodoMVC 24 TS specs in `0.85 s` — 3.84&times; faster, only sub-second runner!**).
 - **2-Slot Pre-Warmed Standby Tabs inside `BwSharedBrowser` (`--keep-warm`) + Cross-Context Target Isolation** (`v0.11.0`) — default mode stays strictly cold (0 idle Chrome processes after `close`), while opt-in `--keep-warm` maintains 2 pre-attached isolated `BrowserContext` standby tabs with eager background refill and a `pending_browser_ctx` guard preventing cross-context target bleed under parallel bursts: **Chrome 161 cold-equivalent drops to `32.5 ms` Win (29.8&times; vs Playwright) / `80.5 ms` Linux (13.9&times;), form submit `54.4 ms` (23.3&times;), 200-row table `50.2 ms` (17.5&times;), and 5 parallel reads in `321.9 ms` Win (3.96&times;) / `506.9 ms` Linux (2.93&times;) with 0 errors and &minus;38.7% RSS**.
@@ -53,19 +54,19 @@ Standard MCP browser servers (`@playwright/mcp`, Node.js wrappers) pay a massive
 
 ### Prebuilt Native Binaries (Recommended — Zero Dependencies)
 
-Download from **[GitHub Releases (`v0.11.0`)](https://github.com/reyjakai/bloodwright/releases/tag/v0.11.0)**:
+Download from **[GitHub Releases (`v0.12.0`)](https://github.com/reyjakai/bloodwright/releases/tag/v0.12.0)**:
 
 | Platform | Binary | Size | Download |
 | :--- | :--- | ---: | :--- |
-| **Windows x64** | `bloodwright.exe` | 1.36 MiB | [Download `bloodwright.exe`](https://github.com/reyjakai/bloodwright/releases/download/v0.11.0/bloodwright.exe) |
-| **Linux x64** | `bloodwright-linux-x86_64` | 1.35 MiB | [Download `bloodwright-linux-x86_64`](https://github.com/reyjakai/bloodwright/releases/download/v0.11.0/bloodwright-linux-x86_64) |
-| **Checksums** | `SHA256SUMS.txt` | — | [View `SHA256SUMS.txt`](https://github.com/reyjakai/bloodwright/releases/download/v0.11.0/SHA256SUMS.txt) |
+| **Windows x64** | `bloodwright.exe` | 1.32 MiB | [Download `bloodwright.exe`](https://github.com/reyjakai/bloodwright/releases/download/v0.12.0/bloodwright.exe) |
+| **Linux x64** | `bloodwright-linux-x86_64` | 1.35 MiB | [Download `bloodwright-linux-x86_64`](https://github.com/reyjakai/bloodwright/releases/download/v0.12.0/bloodwright-linux-x86_64) |
+| **Checksums** | `SHA256SUMS.txt` | — | [View `SHA256SUMS.txt`](https://github.com/reyjakai/bloodwright/releases/download/v0.12.0/SHA256SUMS.txt) |
 
 **Linux x64 quick install:**
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL https://github.com/reyjakai/bloodwright/releases/download/v0.11.0/bloodwright-linux-x86_64 -o ~/.local/bin/bloodwright
+curl -fsSL https://github.com/reyjakai/bloodwright/releases/download/v0.12.0/bloodwright-linux-x86_64 -o ~/.local/bin/bloodwright
 chmod +x ~/.local/bin/bloodwright
 bloodwright --version
 ```
@@ -74,7 +75,7 @@ bloodwright --version
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.local\bin" | Out-Null
-Invoke-WebRequest https://github.com/reyjakai/bloodwright/releases/download/v0.11.0/bloodwright.exe -OutFile "$env:USERPROFILE\.local\bin\bloodwright.exe"
+Invoke-WebRequest https://github.com/reyjakai/bloodwright/releases/download/v0.12.0/bloodwright.exe -OutFile "$env:USERPROFILE\.local\bin\bloodwright.exe"
 & "$env:USERPROFILE\.local\bin\bloodwright.exe" --version
 ```
 
@@ -245,7 +246,20 @@ For persistent sign-in sessions (e.g., Microsoft 365 / SSO):
 }
 ```
 
-*(Note: `--warm` is automatically disabled whenever a persistent `--profile` is active.)*
+Or attach directly to your running signed-in Chrome / Edge / Brave (after enabling `chrome://inspect/#remote-debugging` or launching with `--remote-debugging-port=9222`) using `--cdp-url auto`, `BLOODWRIGHT_CDP_URL=auto`, or per-call `cdpUrl: "auto"` on `browser_open` — shares the browser's default profile/cookies without overwriting your open tabs:
+
+```json
+{
+  "mcpServers": {
+    "bloodwright": {
+      "command": "bloodwright",
+      "args": ["mcp", "--cdp-url", "auto"]
+    }
+  }
+}
+```
+
+*(Note: `--warm` is automatically disabled whenever a persistent `--profile` or `--cdp-url` is active.)*
 
 ### CLI Quickstart
 

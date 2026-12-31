@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import manifest from './package.json' with { type: 'json' };
 import { SessionManager } from './session.js';
 
@@ -8,7 +9,7 @@ const maxLineBytes = 1_048_576;
 const maxBatchSize = 32;
 const maxInFlight = 16;
 const string = { type: 'string', maxLength: 65_536 };
-const url = { ...string, maxLength: 8_192, description: 'URL to open (http:, https:, or about:blank).' };
+const url = { ...string, maxLength: 8_192, description: 'URL to open (http:, https:, about:blank, or file: inside BLOODWRIGHT_MCP_OUTPUT_DIR / working directory).' };
 const path = { ...string, maxLength: 4_096, description: 'Output file path inside BLOODWRIGHT_MCP_OUTPUT_DIR (or current working directory). Omit to return an inline PNG image.' };
 const boolean = { type: 'boolean' };
 const index = { type: 'integer', minimum: 0, description: 'Zero-based tab index.' };
@@ -37,14 +38,14 @@ const tools = [
     engine: { ...string, enum: ['auto', 'blood', 'chromium'], description: 'Browser engine to launch (auto, blood, or chromium).' },
     waitUntil: { ...string, enum: ['load', 'domcontentloaded', 'commit'], description: 'Navigation lifecycle event to wait for before returning.' },
     executablePath: { ...string, maxLength: 4_096, description: 'Explicit path to a browser executable.' },
-    cdpUrl: { ...string, maxLength: 8_192, description: 'Existing Chrome DevTools Protocol HTTP or WebSocket endpoint URL to attach to.' },
+    cdpUrl: { ...string, maxLength: 8_192, description: 'Existing Chrome DevTools Protocol HTTP or WebSocket endpoint URL to attach to, or "auto" to attach to a running local Chrome/Edge/Brave with remote debugging enabled.' },
     headless: { ...boolean, description: 'Run the browser without a visible window (default true).' },
     lowMemory: { ...boolean, description: 'Enable low-memory browser flags (default true).' },
     timeout,
   }, ['url']),
-  tool('snapshot', 'snapshot', 'Read an ARIA snapshot. Use refs such as @e1 in later actions.', {
-    diff: { ...boolean, description: 'Return only changes since the last snapshot of this tab.' },
-    interactive: { ...boolean, description: 'Show only interactive elements.' },
+  tool('snapshot', 'snapshot', 'Read an ARIA snapshot as structured JSON ({session, url, title, snapshot, snapshotIsDiff, snapshotChanged, interactive, refsCount}). Use refs such as @e1 in later actions.', {
+    diff: { ...boolean, description: 'Return only changes since the last snapshot of this tab (inherits previous interactive mode if interactive is omitted).' },
+    interactive: { ...boolean, description: 'Show only interactive elements (for diff: true, inherits the previous snapshot\'s interactive mode if omitted).' },
   }),
   tool('click', 'click', 'Click an element.', { target: selector }, ['target']),
   tool('fill', 'fill', 'Replace the value of an input.', { target: selector, value: { ...string, description: 'Value to set on the input, textarea, or editable element.' } }, ['target', 'value']),
@@ -86,14 +87,42 @@ function matches(value, schema) {
   return typeof value === schema.type && (!schema.enum || schema.enum.includes(value));
 }
 
-function validateUrl(value, field, allowUnsafeUrls) {
+function isSafeFileUrl(parsed, root) {
+  if (!root || (parsed.hostname !== '' && parsed.hostname.toLowerCase() !== 'localhost')) return false;
+  let fsPath;
+  try {
+    fsPath = fileURLToPath(parsed);
+  } catch {
+    return false;
+  }
+  try {
+    screenshotPath(fsPath, root);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateUrl(value, field, allowUnsafeUrls, outputDir) {
+  const isCdp = field === 'cdpUrl';
+  if (isCdp && value === 'auto') return;
   const parsed = URL.parse(value);
   if (!parsed) throw new Error('Invalid URL for tool argument: ' + field);
   if (allowUnsafeUrls || parsed.protocol === 'http:' || parsed.protocol === 'https:') return;
-  const isCdp = field === 'cdpUrl';
-  if (isCdp ? parsed.protocol === 'ws:' || parsed.protocol === 'wss:' : parsed.href === 'about:blank') return;
-  const schemes = isCdp ? 'http:, https:, ws:, or wss:' : 'http:, https:, or about:blank';
-  throw new Error('URL scheme not allowed for ' + field + ': use ' + schemes);
+  if (isCdp) {
+    if (parsed.protocol === 'ws:' || parsed.protocol === 'wss:') return;
+    throw new Error('URL scheme not allowed for ' + field + ': use http:, https:, ws:, wss:, or \'auto\'');
+  }
+  if (parsed.href === 'about:blank') return;
+  if (parsed.protocol === 'file:') {
+    if (isSafeFileUrl(parsed, outputDir)) return;
+    throw new Error(
+      'URL scheme not allowed for ' + field +
+      ': file:// URLs are only allowed for files inside the MCP output directory ' +
+      '(set BLOODWRIGHT_MCP_OUTPUT_DIR or BLOODWRIGHT_MCP_ALLOW_UNSAFE_URLS=1); otherwise use http:, https:, or about:blank',
+    );
+  }
+  throw new Error('URL scheme not allowed for ' + field + ': use http:, https:, about:blank, or file: inside the MCP output directory');
 }
 
 function inside(root, path) {
@@ -128,15 +157,42 @@ function screenshotPath(path, root) {
   return output;
 }
 
+const argAliases = {
+  selector: 'target', ref: 'target', element: 'target', locator: 'target', css: 'target',
+  text: 'value', value: 'text',
+  script: 'expression', code: 'expression', fn: 'expression', function: 'expression', js: 'expression',
+  file: 'path', filename: 'path', output: 'path', outputPath: 'path',
+  full_page: 'fullPage', tab: 'index', tabIndex: 'index',
+  ms: 'target', duration: 'target', delay: 'target',
+  cdp_url: 'cdpUrl', wsEndpoint: 'cdpUrl', browserURL: 'cdpUrl',
+  wait_until: 'waitUntil',
+};
+
+function describeExpectedType(prop) {
+  if (prop.anyOf) return 'selector/ref string or non-negative integer ms';
+  if (prop.enum) return 'one of: ' + prop.enum.join(', ');
+  if (prop.type === 'string') return prop.maxLength !== undefined ? `string, max ${prop.maxLength} chars` : 'string';
+  if (prop.type === 'integer') return 'non-negative integer';
+  return prop.type;
+}
+
 function validateArguments(args, schema) {
   if (!isRecord(args)) throw new Error('Tool arguments must be an object');
+  const allowed = Object.keys(schema.properties).join(', ');
+  for (const [key, value] of Object.entries(args)) {
+    if (!Object.hasOwn(schema.properties, key)) {
+      const candidate = argAliases[key];
+      const hint = candidate && Object.hasOwn(schema.properties, candidate)
+        ? `did you mean "${candidate}"? Allowed arguments: ${allowed}`
+        : `allowed arguments: ${allowed}`;
+      throw new Error(`Invalid tool argument: ${key} (${hint})`);
+    }
+    if (!matches(value, schema.properties[key])) {
+      throw new Error(`Invalid tool argument: ${key} (expected ${describeExpectedType(schema.properties[key])})`);
+    }
+  }
   for (const key of schema.required ?? []) {
     if (!Object.hasOwn(args, key)) throw new Error('Missing required tool argument: ' + key);
-  }
-  for (const [key, value] of Object.entries(args)) {
-    if (!Object.hasOwn(schema.properties, key) || !matches(value, schema.properties[key])) {
-      throw new Error('Invalid tool argument: ' + key);
-    }
   }
 }
 
@@ -163,22 +219,38 @@ async function callTool(manager, defaults, policy, params) {
     const { method, definition } = entry;
     const args = (params.arguments === undefined || params.arguments === null) ? {} : params.arguments;
     validateArguments(args, definition.inputSchema);
-    if (args.url !== undefined) validateUrl(args.url, 'url', policy.allowUnsafeUrls);
-    if (args.cdpUrl !== undefined) validateUrl(args.cdpUrl, 'cdpUrl', policy.allowUnsafeUrls);
+    if (args.url !== undefined) validateUrl(args.url, 'url', policy.allowUnsafeUrls, policy.outputDir);
+    if (args.cdpUrl !== undefined) validateUrl(args.cdpUrl, 'cdpUrl', policy.allowUnsafeUrls, policy.outputDir);
     const options = { session: defaults.defaultSession, timeout: defaults.defaultTimeout, ...args };
     if (args.path !== undefined) options.path = screenshotPath(args.path, policy.outputDir);
     if (method === 'open') {
       options.engine ??= defaults.defaultEngine;
       options.headless ??= defaults.defaultHeadless;
-      options.cdpUrl ??= defaults.defaultCdpUrl;
+      options.cdpUrl ??= defaults.defaultCdpUrl ?? (process.env.BLOODWRIGHT_CDP_URL || undefined);
     }
     const result = await manager[method](options);
-    if (method === 'snapshot' || method === 'text') return textResult(result.text);
+    if (method === 'text') return textResult(result.text);
+    if (method === 'snapshot') {
+      return textResult(serialize({
+        session: result.session ?? options.session ?? 'default',
+        url: result.url ?? '',
+        title: result.title ?? '',
+        snapshot: result.text ?? '',
+        snapshotIsDiff: Boolean(result.isDiff),
+        snapshotChanged: result.changed ?? true,
+        interactive: Boolean(result.interactive),
+        refsCount: result.refsCount ?? 0,
+      }));
+    }
     if (method === 'screenshot') {
       if (result.base64 !== undefined) {
         return { content: [{ type: 'image', mimeType: 'image/png', data: result.base64 }] };
       }
       return textResult('Saved screenshot to ' + result.path);
+    }
+    if (result === undefined && (method === 'click' || method === 'fill' || method === 'type' || method === 'press' || method === 'hover')) {
+      const currentUrl = typeof manager.currentUrl === 'function' ? manager.currentUrl(options.session ?? 'default') : undefined;
+      return textResult(serialize({ ok: true, ...(currentUrl !== undefined ? { url: currentUrl } : {}) }));
     }
     return textResult(result === undefined ? 'OK' : serialize(result));
   } catch (error) {

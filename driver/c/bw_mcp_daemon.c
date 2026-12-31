@@ -86,7 +86,7 @@ static void bw_cv_wait_ms(bw_cond_t *c, bw_mutex_t *m, int ms) {
 }
 #endif
 
-#define BW_APP_VERSION "0.11.0"
+#define BW_APP_VERSION "0.12.0"
 #define BW_MAX_LINE_BYTES 1048576
 #define BW_MAX_BATCH_SIZE 32
 #define BW_MAX_IN_FLIGHT  16
@@ -131,23 +131,23 @@ static int parse_keep_alive_ms_env(int default_ms) {
 static const char *MCP_TOOLS_LIST_JSON =
 "{\"tools\":["
 "{\"name\":\"browser_open\",\"description\":\"Open a URL in a new or existing browser session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"url\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"URL to open (http:, https:, or about:blank).\"},"
+  "\"url\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"URL to open (http:, https:, about:blank, or file: inside BLOODWRIGHT_MCP_OUTPUT_DIR / working directory).\"},"
   "\"engine\":{\"type\":\"string\",\"maxLength\":65536,\"enum\":[\"auto\",\"blood\",\"chromium\"],\"description\":\"Browser engine to launch (auto, blood, or chromium).\"},"
   "\"waitUntil\":{\"type\":\"string\",\"maxLength\":65536,\"enum\":[\"load\",\"domcontentloaded\",\"commit\"],\"description\":\"Navigation lifecycle event to wait for before returning.\"},"
   "\"executablePath\":{\"type\":\"string\",\"maxLength\":4096,\"description\":\"Explicit path to a browser executable.\"},"
-  "\"cdpUrl\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"Existing Chrome DevTools Protocol HTTP or WebSocket endpoint URL to attach to.\"},"
+  "\"cdpUrl\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"Existing Chrome DevTools Protocol HTTP or WebSocket endpoint URL to attach to, or 'auto' to attach to a running local Chrome/Edge/Brave with remote debugging enabled (shares signed-in session/cookies).\"},"
   "\"headless\":{\"type\":\"boolean\",\"description\":\"Run the browser without a visible window (default true).\"},"
   "\"lowMemory\":{\"type\":\"boolean\",\"description\":\"Enable low-memory browser flags (default true).\"},"
   "\"blockAssets\":{\"type\":\"boolean\",\"description\":\"Block images, fonts, media, and common analytics/trackers natively in CDP for maximum page-load speed (default false).\"},"
   "\"timeout\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647,\"description\":\"Milliseconds; 0 disables the timeout.\"},"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') in the same round-trip.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements (for 'diff', inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"url\"],\"additionalProperties\":false}},"
 
-"{\"name\":\"browser_snapshot\",\"description\":\"Read an ARIA snapshot (including cross-origin iframes with unified @eN refs). Use refs such as @e1 in later actions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"diff\":{\"type\":\"boolean\",\"description\":\"Return only changes since the last snapshot of this tab.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"Show only interactive elements.\"},"
+"{\"name\":\"browser_snapshot\",\"description\":\"Read an ARIA snapshot (including cross-origin iframes with unified @eN refs) as structured JSON ({session, url, title, snapshot, snapshotIsDiff, snapshotChanged, interactive, refsCount}). Use refs such as @e1 in later actions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+  "\"diff\":{\"type\":\"boolean\",\"description\":\"Return only changes since the last snapshot of this tab (inherits previous interactive mode if interactive is omitted).\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"Show only interactive elements (for diff: true, inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
@@ -159,7 +159,7 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"x\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport X coordinate in CSS pixels (use together with y for coordinate click).\"},"
   "\"y\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport Y coordinate in CSS pixels (use together with x for coordinate click).\"},"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after clicking.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements (for 'diff', inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -168,7 +168,7 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"value\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Value to set on the input, textarea, or editable element.\"},"
   "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after filling.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements (for 'diff', inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"value\"],\"additionalProperties\":false}},"
 
@@ -177,7 +177,7 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"text\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Text to type sequentially into the target element.\"},"
   "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after typing.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements (for 'diff', inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"text\"],\"additionalProperties\":false}},"
 
@@ -186,7 +186,7 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"target\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"A snapshot ref such as @e1, or a Playwright selector.\"},"
   "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after pressing.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements (for 'diff', inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"key\"],\"additionalProperties\":false}},"
 
@@ -197,7 +197,7 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"x\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport X coordinate in CSS pixels (use together with y).\"},"
   "\"y\":{\"type\":\"number\",\"minimum\":-100000,\"maximum\":100000,\"description\":\"Viewport Y coordinate in CSS pixels (use together with x).\"},"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after hovering.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements (for 'diff', inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -206,7 +206,7 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"value\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Option value attribute or visible label to select.\"},"
   "\"frame\":{\"type\":\"string\",\"maxLength\":2048,\"description\":\"Optional frame index, id, name, URL substring, or iframe CSS selector.\"},"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after selecting.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements (for 'diff', inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"value\"],\"additionalProperties\":false}},"
 
@@ -238,7 +238,7 @@ static const char *MCP_TOOLS_LIST_JSON =
 "},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_new_tab\",\"description\":\"Open and activate a new tab.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
-  "\"url\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"Optional URL to open in the new tab.\"},"
+  "\"url\":{\"type\":\"string\",\"maxLength\":8192,\"description\":\"Optional URL to open in the new tab (http:, https:, about:blank, or file: inside BLOODWRIGHT_MCP_OUTPUT_DIR / working directory).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -254,19 +254,19 @@ static const char *MCP_TOOLS_LIST_JSON =
 
 "{\"name\":\"browser_back\",\"description\":\"Navigate back in the active tab.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after navigating back.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements (for 'diff', inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_forward\",\"description\":\"Navigate forward in the active tab.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after navigating forward.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements (for 'diff', inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
 "{\"name\":\"browser_reload\",\"description\":\"Reload the active tab.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"snapshot\":{\"type\":\"string\",\"maxLength\":16,\"enum\":[\"full\",\"diff\"],\"description\":\"Optionally capture and return a fused ARIA snapshot ('full' or 'diff') after reloading.\"},"
-  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements.\"},"
+  "\"interactive\":{\"type\":\"boolean\",\"description\":\"When snapshot is set, include only interactive elements (for 'diff', inherits the previous snapshot's interactive mode if omitted).\"},"
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"additionalProperties\":false}},"
 
@@ -324,7 +324,7 @@ static const char *MCP_TOOLS_LIST_JSON =
   "\"session\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Named browser session.\"}"
 "},\"required\":[\"target\",\"files\"],\"additionalProperties\":false}},"
 
-"{\"name\":\"browser_batch\",\"description\":\"Execute up to 64 browser tool steps sequentially in a single MCP round-trip with full argument and security validation.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+"{\"name\":\"browser_batch\",\"description\":\"Execute up to 64 browser tool steps sequentially in a single MCP round-trip with full argument and security validation. Inline browser_screenshot steps (without path) are returned as separate MCP image content blocks instead of raw base64 inside the JSON text payload.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
   "\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"description\":\"Ordered list of {tool, arguments} steps to execute.\",\"items\":{\"type\":\"object\",\"properties\":{"
     "\"tool\":{\"type\":\"string\",\"maxLength\":64,\"description\":\"MCP tool name (e.g. browser_open, browser_click, browser_snapshot). Nested browser_batch is forbidden.\"},"
     "\"arguments\":{\"type\":\"object\",\"description\":\"Arguments object for the tool.\"}"
@@ -346,10 +346,86 @@ static int str_ieq_prefix(const char *s, const char *prefix) {
     return 1;
 }
 
-static int validate_mcp_url(const char *val, size_t val_len, const char *field, int allow_unsafe, char *err, size_t err_cap) {
+static int validate_screenshot_path(const char *raw_path, size_t raw_len, const char *root_dir,
+                                    char *out_path, size_t out_cap, char *err, size_t err_cap);
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// Allows file:///... and file://localhost/... URLs ONLY when their decoded, canonicalized
+// filesystem path resolves strictly inside the allowed MCP output directory (no traversal,
+// no symlinks/junctions escaping root, no UNC hosts, no directories).
+static int validate_file_url_inside_root(const char *val, const char *root_dir) {
+    if (!val || !root_dir || !root_dir[0]) return 0;
+    if (!str_ieq_prefix(val, "file://")) return 0;
+    const char *p = val + 7;
+    if (*p == '/') {
+        // file:///... (empty host)
+    } else if (str_ieq_prefix(p, "localhost/")) {
+        p += 9; // points to '/'
+    } else {
+        return 0; // reject remote / UNC / non-localhost host
+    }
+    // Truncate at optional ?query or #fragment
+    const char *end = p;
+    while (*end && *end != '?' && *end != '#') end++;
+
+    char decoded[4096];
+    size_t dlen = 0;
+    for (const char *s = p; s < end; s++) {
+        unsigned char ch;
+        if (*s == '%') {
+            if (s + 2 >= end) return 0;
+            int hi = hex_val(s[1]), lo = hex_val(s[2]);
+            if (hi < 0 || lo < 0) return 0;
+            ch = (unsigned char)((hi << 4) | lo);
+            s += 2;
+        } else {
+            ch = (unsigned char)*s;
+        }
+        if (ch < 0x20 || ch == 0x7f) return 0; // reject NUL and control chars
+        if (dlen + 1 >= sizeof(decoded)) return 0;
+        decoded[dlen++] = (char)ch;
+    }
+    decoded[dlen] = '\0';
+    if (dlen == 0) return 0;
+
+    char fs_path[4096];
+#ifdef _WIN32
+    // Expect /C:/... on Windows; reject UNC //host/... or drive-less paths
+    if (dlen < 4 || decoded[0] != '/' || !isalpha((unsigned char)decoded[1]) ||
+        decoded[2] != ':' || (decoded[3] != '/' && decoded[3] != '\\')) {
+        return 0;
+    }
+    size_t flen = dlen - 1;
+    for (size_t i = 0; i < flen; i++) {
+        char c = decoded[i + 1];
+        fs_path[i] = (c == '/') ? '\\' : c;
+    }
+    fs_path[flen] = '\0';
+#else
+    if (decoded[0] != '/') return 0;
+    memcpy(fs_path, decoded, dlen + 1);
+    size_t flen = dlen;
+#endif
+    char safe_out[4096] = {0};
+    char dummy[256] = {0};
+    return validate_screenshot_path(fs_path, flen, root_dir, safe_out, sizeof(safe_out), dummy, sizeof(dummy));
+}
+
+static int validate_mcp_url(const char *val, size_t val_len, const char *field,
+                            int allow_unsafe, const char *output_dir, char *err, size_t err_cap) {
     if (!val || val_len == 0 || !val[0] || memchr(val, '\0', val_len) != NULL) {
         snprintf(err, err_cap, "Invalid URL for tool argument: %s", field);
         return 0;
+    }
+    int is_cdp = (strcmp(field, "cdpUrl") == 0);
+    if (is_cdp && strcmp(val, "auto") == 0) {
+        return 1;
     }
     // Reject any whitespace or ASCII control characters anywhere in URL
     for (const unsigned char *p = (const unsigned char *)val; *p; p++) {
@@ -371,6 +447,7 @@ static int validate_mcp_url(const char *val, size_t val_len, const char *field, 
     }
     int is_http = str_ieq_prefix(val, "http://") || str_ieq_prefix(val, "https://");
     int is_ws   = str_ieq_prefix(val, "ws://") || str_ieq_prefix(val, "wss://");
+    int is_file = str_ieq_prefix(val, "file:");
     if (is_http || is_ws) {
         const char *auth = strstr(val, "://") + 3;
         const char *auth_end = auth;
@@ -430,14 +507,21 @@ static int validate_mcp_url(const char *val, size_t val_len, const char *field, 
     }
     if (allow_unsafe) return 1;
     if (is_http) return 1;
-    int is_cdp = (strcmp(field, "cdpUrl") == 0);
     if (is_cdp) {
         if (is_ws) return 1;
-        snprintf(err, err_cap, "URL scheme not allowed for %s: use http:, https:, ws:, or wss:", field);
+        snprintf(err, err_cap, "URL scheme not allowed for %s: use http:, https:, ws:, wss:, or 'auto'", field);
         return 0;
     }
     if (strcmp(val, "about:blank") == 0) return 1;
-    snprintf(err, err_cap, "URL scheme not allowed for %s: use http:, https:, or about:blank", field);
+    if (is_file) {
+        if (validate_file_url_inside_root(val, output_dir)) return 1;
+        snprintf(err, err_cap,
+                 "URL scheme not allowed for %s: file:// URLs are only allowed for files inside the MCP output directory "
+                 "(set BLOODWRIGHT_MCP_OUTPUT_DIR or BLOODWRIGHT_MCP_ALLOW_UNSAFE_URLS=1); otherwise use http:, https:, or about:blank",
+                 field);
+        return 0;
+    }
+    snprintf(err, err_cap, "URL scheme not allowed for %s: use http:, https:, about:blank, or file: inside the MCP output directory", field);
     return 0;
 }
 
@@ -915,6 +999,54 @@ static int obj_has_duplicate_keys(const BwJson *obj) {
     return 0;
 }
 
+static int spec_has_rule(const ToolSpec *spec, const char *name) {
+    for (int i = 0; spec->rules[i].name; i++) {
+        if (strcmp(spec->rules[i].name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static const char *hint_for_unknown_arg(const ToolSpec *spec, const char *key) {
+    if ((strcmp(key, "selector") == 0 || strcmp(key, "ref") == 0 || strcmp(key, "element") == 0 ||
+         strcmp(key, "locator") == 0 || strcmp(key, "css") == 0) && spec_has_rule(spec, "target")) {
+        return "target";
+    }
+    if (strcmp(key, "text") == 0 && spec_has_rule(spec, "value")) return "value";
+    if (strcmp(key, "value") == 0 && spec_has_rule(spec, "text")) return "text";
+    if ((strcmp(key, "script") == 0 || strcmp(key, "code") == 0 || strcmp(key, "fn") == 0 ||
+         strcmp(key, "function") == 0 || strcmp(key, "js") == 0) && spec_has_rule(spec, "expression")) {
+        return "expression";
+    }
+    if ((strcmp(key, "file") == 0 || strcmp(key, "filename") == 0 || strcmp(key, "output") == 0 ||
+         strcmp(key, "outputPath") == 0)) {
+        if (spec_has_rule(spec, "path")) return "path";
+        if (spec_has_rule(spec, "files")) return "files";
+    }
+    if (strcmp(key, "full_page") == 0 && spec_has_rule(spec, "fullPage")) return "fullPage";
+    if ((strcmp(key, "tab") == 0 || strcmp(key, "tabIndex") == 0) && spec_has_rule(spec, "index")) return "index";
+    if ((strcmp(key, "ms") == 0 || strcmp(key, "duration") == 0 || strcmp(key, "delay") == 0) &&
+        strcmp(spec->method, "wait") == 0) {
+        return "target";
+    }
+    if ((strcmp(key, "cdp_url") == 0 || strcmp(key, "wsEndpoint") == 0 || strcmp(key, "browserURL") == 0) &&
+        spec_has_rule(spec, "cdpUrl")) {
+        return "cdpUrl";
+    }
+    if (strcmp(key, "wait_until") == 0 && spec_has_rule(spec, "waitUntil")) return "waitUntil";
+    if ((strcmp(key, "pattern") == 0 || strcmp(key, "url") == 0) && spec_has_rule(spec, "urlPattern")) return "urlPattern";
+    return NULL;
+}
+
+static void format_allowed_args(const ToolSpec *spec, char *buf, size_t cap) {
+    size_t pos = 0;
+    buf[0] = '\0';
+    for (int i = 0; spec->rules[i].name; i++) {
+        int n = snprintf(buf + pos, cap - pos, "%s%s", i > 0 ? ", " : "", spec->rules[i].name);
+        if (n <= 0 || pos + (size_t)n >= cap) break;
+        pos += (size_t)n;
+    }
+}
+
 static int validate_tool_args(const ToolSpec *spec, const BwJson *args, char *err, size_t err_cap) {
     if (!args || args->type != BW_J_OBJ) {
         snprintf(err, err_cap, "Tool arguments must be an object");
@@ -924,12 +1056,6 @@ static int validate_tool_args(const ToolSpec *spec, const BwJson *args, char *er
         snprintf(err, err_cap, "Duplicate tool argument keys are not allowed");
         return 0;
     }
-    for (int i = 0; spec->rules[i].name; i++) {
-        if (spec->rules[i].required && !bw_json_has(args, spec->rules[i].name)) {
-            snprintf(err, err_cap, "Missing required tool argument: %s", spec->rules[i].name);
-            return 0;
-        }
-    }
     for (size_t k = 0; k < args->u.obj.len; k++) {
         const char *key = args->u.obj.pairs[k].key;
         const BwJson *val = args->u.obj.pairs[k].val;
@@ -938,7 +1064,21 @@ static int validate_tool_args(const ToolSpec *spec, const BwJson *args, char *er
             if (strcmp(spec->rules[i].name, key) == 0) { rule = &spec->rules[i]; break; }
         }
         if (!rule) {
-            snprintf(err, err_cap, "Invalid tool argument: %s", key);
+            char allowed[512];
+            format_allowed_args(spec, allowed, sizeof(allowed));
+            if (strcmp(key, "profile") == 0 && strcmp(spec->method, "open") == 0) {
+                snprintf(err, err_cap,
+                         "Invalid tool argument: profile (cannot be set per tool call; start the MCP server with --profile <name|dir>, BLOODWRIGHT_PROFILE, or use cdpUrl: \"auto\". Allowed arguments: %s)",
+                         allowed);
+            } else {
+                const char *hint = hint_for_unknown_arg(spec, key);
+                if (hint) {
+                    snprintf(err, err_cap, "Invalid tool argument: %s (did you mean \"%s\"? Allowed arguments: %s)",
+                             key, hint, allowed);
+                } else {
+                    snprintf(err, err_cap, "Invalid tool argument: %s (allowed arguments: %s)", key, allowed);
+                }
+            }
             return 0;
         }
         int ok = 0;
@@ -967,7 +1107,29 @@ static int validate_tool_args(const ToolSpec *spec, const BwJson *args, char *er
             }
         }
         if (!ok) {
-            snprintf(err, err_cap, "Invalid tool argument: %s", key);
+            if (rule->kind == T_STR && rule->enum_vals) {
+                snprintf(err, err_cap, "Invalid tool argument: %s (expected one of: %s)", key, rule->enum_vals);
+            } else if (rule->kind == T_STR) {
+                snprintf(err, err_cap, "Invalid tool argument: %s (expected string, max %zu chars)", key, rule->max_len);
+            } else if (rule->kind == T_BOOL) {
+                snprintf(err, err_cap, "Invalid tool argument: %s (expected boolean)", key);
+            } else if (rule->kind == T_INT) {
+                snprintf(err, err_cap, "Invalid tool argument: %s (expected non-negative integer)", key);
+            } else if (rule->kind == T_NUM) {
+                snprintf(err, err_cap, "Invalid tool argument: %s (expected finite number in -100000..100000)", key);
+            } else if (rule->kind == T_WAIT_TARGET) {
+                snprintf(err, err_cap, "Invalid tool argument: %s (expected selector/ref string or non-negative integer ms)", key);
+            } else if (rule->kind == T_STR_ARR) {
+                snprintf(err, err_cap, "Invalid tool argument: %s (expected array of 0..64 non-empty file path strings)", key);
+            } else {
+                snprintf(err, err_cap, "Invalid tool argument: %s", key);
+            }
+            return 0;
+        }
+    }
+    for (int i = 0; spec->rules[i].name; i++) {
+        if (spec->rules[i].required && !bw_json_has(args, spec->rules[i].name)) {
+            snprintf(err, err_cap, "Missing required tool argument: %s", spec->rules[i].name);
             return 0;
         }
     }
@@ -1081,12 +1243,12 @@ static int build_validated_mcp_params(const ToolSpec *spec, const BwJson *raw_ar
 
     const BwJson *url_v = bw_json_get(raw_args, "url");
     if (url_v && url_v->type == BW_J_STR &&
-        !validate_mcp_url(url_v->u.str.s, url_v->u.str.len, "url", cfg->allow_unsafe_urls, err, err_cap)) {
+        !validate_mcp_url(url_v->u.str.s, url_v->u.str.len, "url", cfg->allow_unsafe_urls, cfg->output_dir, err, err_cap)) {
         return 0;
     }
     const BwJson *cdp_v = bw_json_get(raw_args, "cdpUrl");
     if (cdp_v && cdp_v->type == BW_J_STR &&
-        !validate_mcp_url(cdp_v->u.str.s, cdp_v->u.str.len, "cdpUrl", cfg->allow_unsafe_urls, err, err_cap)) {
+        !validate_mcp_url(cdp_v->u.str.s, cdp_v->u.str.len, "cdpUrl", cfg->allow_unsafe_urls, cfg->output_dir, err, err_cap)) {
         return 0;
     }
 
@@ -1217,6 +1379,47 @@ static int build_validated_mcp_params(const ToolSpec *spec, const BwJson *raw_ar
     return 1;
 }
 
+// Formats engine do_snapshot JSON into the canonical MCP snapshot envelope matching
+// browser_open / browser_click fused snapshots:
+// {session, url, title, snapshot, snapshotIsDiff, snapshotChanged, interactive, refsCount}
+static void write_mcp_snapshot_envelope(const BwJson *rj, BwBuf *out) {
+    const BwJson *sess = bw_json_get(rj, "session");
+    const BwJson *url  = bw_json_get(rj, "url");
+    const BwJson *tit  = bw_json_get(rj, "title");
+    const BwJson *txt  = bw_json_get(rj, "text");
+    int is_diff        = bw_json_bool(bw_json_get(rj, "isDiff"), 0);
+    int changed        = bw_json_bool(bw_json_get(rj, "changed"), 1);
+    int interactive    = bw_json_bool(bw_json_get(rj, "interactive"), 0);
+    int64_t refs_cnt   = bw_json_i64(bw_json_get(rj, "refsCount"), 0);
+
+    bw_buf_puts(out, "{\"session\":");
+    bw_buf_put_json_cstr(out, (sess && sess->type == BW_J_STR) ? sess->u.str.s : "default");
+    bw_buf_puts(out, ",\"url\":");
+    bw_buf_put_json_cstr(out, (url && url->type == BW_J_STR) ? url->u.str.s : "");
+    bw_buf_puts(out, ",\"title\":");
+    bw_buf_put_json_cstr(out, (tit && tit->type == BW_J_STR) ? tit->u.str.s : "");
+    bw_buf_puts(out, ",\"snapshot\":");
+    if (txt && txt->type == BW_J_STR) bw_buf_put_json_str(out, txt->u.str.s, txt->u.str.len);
+    else bw_buf_puts(out, "\"\"");
+    bw_buf_puts(out, ",\"snapshotIsDiff\":");
+    bw_buf_puts(out, is_diff ? "true" : "false");
+    bw_buf_puts(out, ",\"snapshotChanged\":");
+    bw_buf_puts(out, changed ? "true" : "false");
+    bw_buf_puts(out, ",\"interactive\":");
+    bw_buf_puts(out, interactive ? "true" : "false");
+    bw_buf_puts(out, ",\"refsCount\":");
+    bw_buf_put_i64(out, refs_cnt);
+    bw_buf_putc(out, '}');
+}
+
+static size_t base64_decoded_size(const char *s, size_t len) {
+    if (!s || len == 0) return 0;
+    size_t pad = 0;
+    if (len >= 1 && s[len - 1] == '=') pad++;
+    if (len >= 2 && s[len - 2] == '=') pad++;
+    return (len / 4) * 3 >= pad ? ((len / 4) * 3 - pad) : 0;
+}
+
 static int handle_mcp_batch(BwEngine *eng, const McpConfig *cfg, const BwJson *id,
                             const BwJson *raw_args, BwBuf *out) {
     if (!raw_args || raw_args->type != BW_J_OBJ) {
@@ -1237,17 +1440,21 @@ static int handle_mcp_batch(BwEngine *eng, const McpConfig *cfg, const BwJson *i
             }
         } else if (strcmp(key, "stopOnError") == 0) {
             if (!val || val->type != BW_J_BOOL) {
-                write_mcp_tool_err(out, id, "Invalid tool argument: stopOnError");
+                write_mcp_tool_err(out, id, "Invalid tool argument: stopOnError (expected boolean)");
                 return 1;
             }
         } else if (strcmp(key, "session") == 0) {
             if (!val || val->type != BW_J_STR || val->u.str.len > 256) {
-                write_mcp_tool_err(out, id, "Invalid tool argument: session");
+                write_mcp_tool_err(out, id, "Invalid tool argument: session (expected string, max 256 chars)");
                 return 1;
             }
         } else {
-            char em[256];
-            snprintf(em, sizeof(em), "Invalid tool argument: %s", key);
+            char em[384];
+            if (strcmp(key, "actions") == 0 || strcmp(key, "commands") == 0) {
+                snprintf(em, sizeof(em), "Invalid tool argument: %s (did you mean \"steps\"? Allowed arguments: steps, stopOnError, session)", key);
+            } else {
+                snprintf(em, sizeof(em), "Invalid tool argument: %s (allowed arguments: steps, stopOnError, session)", key);
+            }
             write_mcp_tool_err(out, id, em);
             return 1;
         }
@@ -1282,7 +1489,13 @@ static int handle_mcp_batch(BwEngine *eng, const McpConfig *cfg, const BwJson *i
         for (size_t k = 0; k < st->u.obj.len; k++) {
             const char *sk = st->u.obj.pairs[k].key;
             if (strcmp(sk, "tool") != 0 && strcmp(sk, "arguments") != 0) {
-                snprintf(err, sizeof(err), "Invalid batch step %zu field: %s", i, sk);
+                if (strcmp(sk, "args") == 0 || strcmp(sk, "params") == 0) {
+                    snprintf(err, sizeof(err), "Invalid batch step %zu field: %s (did you mean \"arguments\"? Allowed fields: tool, arguments)", i, sk);
+                } else if (strcmp(sk, "name") == 0 || strcmp(sk, "method") == 0) {
+                    snprintf(err, sizeof(err), "Invalid batch step %zu field: %s (did you mean \"tool\"? Allowed fields: tool, arguments)", i, sk);
+                } else {
+                    snprintf(err, sizeof(err), "Invalid batch step %zu field: %s (allowed fields: tool, arguments)", i, sk);
+                }
                 goto pre_err;
             }
         }
@@ -1322,6 +1535,12 @@ static int handle_mcp_batch(BwEngine *eng, const McpConfig *cfg, const BwJson *i
     bw_buf_init(&res_arr, 2048);
     bw_buf_putc(&res_arr, '[');
 
+    char *batch_imgs[64];
+    size_t batch_img_lens[64];
+    size_t batch_img_count = 0;
+    memset(batch_imgs, 0, sizeof(batch_imgs));
+    memset(batch_img_lens, 0, sizeof(batch_img_lens));
+
     size_t completed = 0;
     int all_ok = 1;
     for (size_t i = 0; i < nsteps; i++) {
@@ -1351,8 +1570,50 @@ static int handle_mcp_batch(BwEngine *eng, const McpConfig *cfg, const BwJson *i
         if (sok) {
             completed++;
             bw_buf_puts(&res_arr, ",\"result\":");
-            if (has_res && step_out.len > 0) bw_buf_append(&res_arr, step_out.data, step_out.len);
-            else bw_buf_puts(&res_arr, "\"OK\"");
+            if (strcmp(step_specs[i]->method, "screenshot") == 0 && has_res && step_out.len > 0) {
+                BwJson *sj = bw_json_parse(step_out.data, step_out.len);
+                const BwJson *b64 = bw_json_get(sj, "base64");
+                const BwJson *aref = bw_json_get(sj, "annotatedRefs");
+                if (b64 && b64->type == BW_J_STR && batch_img_count < 64) {
+                    // Emit inline screenshot as a separate MCP image content block instead of
+                    // dumping hundreds of KB of raw base64 into the JSON text payload!
+                    char *copy = (char *)malloc(b64->u.str.len + 1);
+                    if (copy) {
+                        memcpy(copy, b64->u.str.s, b64->u.str.len);
+                        copy[b64->u.str.len] = '\0';
+                        size_t content_idx = 1 + batch_img_count;
+                        batch_imgs[batch_img_count] = copy;
+                        batch_img_lens[batch_img_count] = b64->u.str.len;
+                        batch_img_count++;
+                        bw_buf_puts(&res_arr, "{\"mimeType\":\"image/png\",\"imageContentIndex\":");
+                        bw_buf_put_i64(&res_arr, (int64_t)content_idx);
+                        bw_buf_puts(&res_arr, ",\"bytes\":");
+                        bw_buf_put_i64(&res_arr, (int64_t)base64_decoded_size(b64->u.str.s, b64->u.str.len));
+                        if (aref && aref->type == BW_J_NUM) {
+                            bw_buf_puts(&res_arr, ",\"annotatedRefs\":");
+                            bw_buf_put_i64(&res_arr, bw_json_i64(aref, 0));
+                        }
+                        bw_buf_putc(&res_arr, '}');
+                    } else {
+                        bw_buf_puts(&res_arr, "{\"mimeType\":\"image/png\",\"error\":\"Out of memory\"}");
+                    }
+                } else {
+                    bw_buf_append(&res_arr, step_out.data, step_out.len);
+                }
+                bw_json_free(sj);
+            } else if (strcmp(step_specs[i]->method, "snapshot") == 0 && has_res && step_out.len > 0) {
+                BwJson *sj = bw_json_parse(step_out.data, step_out.len);
+                if (sj) {
+                    write_mcp_snapshot_envelope(sj, &res_arr);
+                    bw_json_free(sj);
+                } else {
+                    bw_buf_append(&res_arr, step_out.data, step_out.len);
+                }
+            } else if (has_res && step_out.len > 0) {
+                bw_buf_append(&res_arr, step_out.data, step_out.len);
+            } else {
+                bw_buf_puts(&res_arr, "\"OK\"");
+            }
         } else {
             all_ok = 0;
             bw_buf_puts(&res_arr, ",\"error\":");
@@ -1383,7 +1644,14 @@ static int handle_mcp_batch(BwEngine *eng, const McpConfig *cfg, const BwJson *i
     bw_json_serialize(id, out);
     bw_buf_puts(out, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
     bw_buf_put_json_str(out, payload.data, payload.len);
-    bw_buf_puts(out, all_ok ? "}]}}" : "}],\"isError\":true}}");
+    bw_buf_putc(out, '}');
+    for (size_t k = 0; k < batch_img_count; k++) {
+        bw_buf_puts(out, ",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":");
+        bw_buf_put_json_str(out, batch_imgs[k], batch_img_lens[k]);
+        bw_buf_putc(out, '}');
+        free(batch_imgs[k]);
+    }
+    bw_buf_puts(out, all_ok ? "]}}" : "],\"isError\":true}}");
     bw_buf_free(&payload);
     return 1;
 
@@ -1509,7 +1777,18 @@ static int handle_mcp_request(BwEngine *eng, const McpConfig *cfg, const BwJson 
     bw_json_serialize(id, out);
     bw_buf_puts(out, ",\"result\":{\"content\":[");
 
-    if (strcmp(spec->method, "snapshot") == 0 || strcmp(spec->method, "text") == 0) {
+    if (strcmp(spec->method, "snapshot") == 0) {
+        BwJson *rj = bw_json_parse(res_json.data, res_json.len);
+        BwBuf env;
+        bw_buf_init(&env, res_json.len + 128);
+        if (rj) write_mcp_snapshot_envelope(rj, &env);
+        else bw_buf_append(&env, res_json.data, res_json.len);
+        bw_buf_puts(out, "{\"type\":\"text\",\"text\":");
+        bw_buf_put_json_str(out, env.data, env.len);
+        bw_buf_putc(out, '}');
+        bw_buf_free(&env);
+        bw_json_free(rj);
+    } else if (strcmp(spec->method, "text") == 0) {
         BwJson *rj = bw_json_parse(res_json.data, res_json.len);
         const BwJson *tv = bw_json_get(rj, "text");
         bw_buf_puts(out, "{\"type\":\"text\",\"text\":");
@@ -2077,9 +2356,15 @@ int32_t bw_run_mcp(const uint8_t *session, size_t session_len,
 
     const char *env_warm = getenv("BLOODWRIGHT_WARM");
     const char *env_prof = getenv("BLOODWRIGHT_PROFILE");
+    const char *env_cdp  = getenv("BLOODWRIGHT_CDP_URL");
     BwUserConfig mcp_ucfg;
     bw_load_user_config(&mcp_ucfg);
     rt->user_cfg = mcp_ucfg;
+    if (!rt->cfg.def_cdp_url[0] && env_cdp && env_cdp[0]) {
+        snprintf(rt->cfg.def_cdp_url, sizeof(rt->cfg.def_cdp_url), "%s", env_cdp);
+    } else if (!rt->cfg.def_cdp_url[0] && mcp_ucfg.cdp_url[0]) {
+        snprintf(rt->cfg.def_cdp_url, sizeof(rt->cfg.def_cdp_url), "%s", mcp_ucfg.cdp_url);
+    }
     if (!rt->cfg.def_profile[0] && env_prof && env_prof[0]) {
         snprintf(rt->cfg.def_profile, sizeof(rt->cfg.def_profile), "%s", env_prof);
     } else if (!rt->cfg.def_profile[0] && mcp_ucfg.profile[0]) {

@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { access, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { createConnection } from 'node:net';
+import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadPeer } from './playwright-peer.js';
@@ -378,7 +379,8 @@ async function launchLocal(options, pipeTransport, signal) {
     if (advertised) announce();
   });
   let cleanup;
-  function close() {
+  const gracefulClose = browser.engine === 'blood' && windows && !pipeTransport;
+  function close(graceful = false) {
     return cleanup ??= (async () => {
       try {
         if (pipeTransport) for (const stream of pipes) stream.destroy();
@@ -392,12 +394,14 @@ async function launchLocal(options, pipeTransport, signal) {
           }
         } else {
           for (const stream of pipes) stream.destroy();
-          signalProcess(child, 'SIGTERM');
-          if (!await exitsWithin(exited, 4000)) signalProcess(child, 'SIGKILL');
+          if (!graceful || !await exitsWithin(exited, 60)) {
+            signalProcess(child, 'SIGTERM');
+            if (!await exitsWithin(exited, 4000)) signalProcess(child, 'SIGKILL');
+          }
         }
         if (!await exitsWithin(exited, 4000)) throw new Error('Browser did not exit');
       } finally {
-        await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 10 });
+        await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 5 });
       }
     })();
   }
@@ -407,28 +411,33 @@ async function launchLocal(options, pipeTransport, signal) {
       await once(child, 'spawn');
       signal?.throwIfAborted();
       const [pipeIn, pipeOut] = pipes;
-      return { pid: child.pid, pipeIn, pipeOut, close, startupPage };
+      return { pid: child.pid, pipeIn, pipeOut, close, startupPage, gracefulClose: false };
     }
+    let nextPortCheck = 0;
     while (performance.now() < deadline) {
       signal?.throwIfAborted();
       if (spawnError) throw spawnError;
       if (child.exitCode !== null || child.signalCode !== null) {
         throw new Error('Browser exited before its DevTools endpoint was ready');
       }
-      if (advertised) return { endpoint: advertised, pid: child.pid, close, startupPage };
-      const activePort = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(error => {
-        if (error.code !== 'ENOENT' && error.code !== 'EBUSY' && error.code !== 'EACCES' && error.code !== 'EPERM') {
-          throw error;
-        }
-        return '';
-      });
-      const [port, path = ''] = activePort.trim().split(/\r?\n/);
-      const endpoint = localEndpoint(port, path) ?? advertised;
-      if (endpoint) return { endpoint, pid: child.pid, close, startupPage };
+      if (advertised) return { endpoint: advertised, pid: child.pid, close, startupPage, gracefulClose };
+      const now = performance.now();
+      if (now >= nextPortCheck) {
+        nextPortCheck = now + 25;
+        const activePort = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(error => {
+          if (error.code !== 'ENOENT' && error.code !== 'EBUSY' && error.code !== 'EACCES' && error.code !== 'EPERM') {
+            throw error;
+          }
+          return '';
+        });
+        const [port, path = ''] = activePort.trim().split(/\r?\n/);
+        const endpoint = localEndpoint(port, path) ?? advertised;
+        if (endpoint) return { endpoint, pid: child.pid, close, startupPage, gracefulClose };
+      }
       const poll = new AbortController();
       await Promise.race([
         announced,
-        delay(Math.max(0, Math.min(2, deadline - performance.now())), undefined, { signal: poll.signal }),
+        delay(Math.max(0, Math.min(25, deadline - performance.now())), undefined, { signal: poll.signal }),
       ]);
       poll.abort();
     }
@@ -437,4 +446,68 @@ async function launchLocal(options, pipeTransport, signal) {
     await close();
     throw error;
   }
+}
+
+function tcpListening(port, timeoutMs = 150) {
+  return new Promise((done) => {
+    const socket = createConnection({ host: '127.0.0.1', port });
+    const finish = (ok) => {
+      clearTimeout(timer);
+      socket.destroy();
+      done(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
+async function probeDevToolsPortFile(filePath) {
+  const raw = await readFile(filePath, 'utf8').catch(() => '');
+  if (!raw) return undefined;
+  const [portStr = '', wsPath = ''] = raw.trim().split(/\r?\n/);
+  const port = Number(portStr.trim());
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+  if (!await tcpListening(port, 150)) return undefined;
+  const trimmedPath = wsPath.trim();
+  if (trimmedPath.startsWith('/devtools/')) return `ws://127.0.0.1:${port}${trimmedPath}`;
+  return `http://127.0.0.1:${port}`;
+}
+
+export async function resolveAutoCdpUrl(env = process.env) {
+  const candidates = [];
+  if (env.BLOODWRIGHT_DEVTOOLS_PORT_FILE) candidates.push(env.BLOODWRIGHT_DEVTOOLS_PORT_FILE);
+  if (process.platform === 'win32' && env.LOCALAPPDATA) {
+    candidates.push(
+      join(env.LOCALAPPDATA, 'Google', 'Chrome', 'User Data', 'DevToolsActivePort'),
+      join(env.LOCALAPPDATA, 'Microsoft', 'Edge', 'User Data', 'DevToolsActivePort'),
+      join(env.LOCALAPPDATA, 'BraveSoftware', 'Brave-Browser', 'User Data', 'DevToolsActivePort'),
+      join(env.LOCALAPPDATA, 'Chromium', 'User Data', 'DevToolsActivePort'),
+    );
+  } else if (process.platform === 'darwin') {
+    const home = env.HOME || homedir();
+    candidates.push(
+      join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'DevToolsActivePort'),
+      join(home, 'Library', 'Application Support', 'Microsoft Edge', 'DevToolsActivePort'),
+      join(home, 'Library', 'Application Support', 'BraveSoftware', 'Brave-Browser', 'DevToolsActivePort'),
+      join(home, 'Library', 'Application Support', 'Chromium', 'DevToolsActivePort'),
+    );
+  } else {
+    const base = env.XDG_CONFIG_HOME || join(env.HOME || homedir(), '.config');
+    candidates.push(
+      join(base, 'google-chrome', 'DevToolsActivePort'),
+      join(base, 'chromium', 'DevToolsActivePort'),
+      join(base, 'microsoft-edge', 'DevToolsActivePort'),
+      join(base, 'BraveSoftware', 'Brave-Browser', 'DevToolsActivePort'),
+    );
+  }
+  for (const file of candidates) {
+    const endpoint = await probeDevToolsPortFile(file);
+    if (endpoint) return endpoint;
+  }
+  if (await tcpListening(9222, 200)) return 'http://127.0.0.1:9222';
+  throw new Error(
+    'No running local browser with remote debugging found (checked Chrome/Edge/Brave DevToolsActivePort and 127.0.0.1:9222). ' +
+    'Enable remote debugging in chrome://inspect/#remote-debugging, launch Chrome with --remote-debugging-port=9222, or start bloodwright mcp with --profile <name>.',
+  );
 }

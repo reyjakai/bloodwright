@@ -98,6 +98,7 @@ typedef struct {
     char browser_path[4096];
     char profile[1024];
     char engine[32];
+    char cdp_url[8192];
     int  has_headed;
     int  headed;
     int  has_timeout;
@@ -127,11 +128,12 @@ int bw_cdp_launch(BwCdp *c,
                   int timeout_ms,
                   char *err_buf, size_t err_cap);
 
-// Launch a shared headless Chromium host process that exposes a loopback WebSocket endpoint
-// for multiple concurrent BwSession clients (each connecting its own WS + BrowserContext).
-// Pool teardown shuts down the process group cleanly once all sessions release it.
+// Launch a shared headless Chromium or Blood Browser host process that exposes a loopback
+// WebSocket endpoint for multiple concurrent BwSession clients (each connecting its own WS +
+// BrowserContext). Pool teardown shuts down the process group cleanly once all sessions release it.
 int bw_cdp_launch_shared_host(BwCdp *host,
                               const char *exe,
+                              int is_blood,
                               int low_memory,
                               const char *profile_root,
                               int timeout_ms,

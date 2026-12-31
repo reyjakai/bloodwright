@@ -344,12 +344,16 @@ async function serveTestDaemon(dir) {
     }
     if (warmHost) await closeWarmHost(warmHost);
     const discovered = await discoverBrowser(options);
-    if (discovered.engine === 'blood') return null;
+    const isBlood = discovered.engine === 'blood';
     const launchTimeout = cdpTimeout === 0 ? 0 : Math.max(cdpTimeout, 30_000);
     const launched = await launchBrowser({
       ...options,
       executablePath: discovered.executablePath,
       engine: discovered.engine,
+      args: isBlood ? [...(options.args ?? []), '--no-startup-window'] : options.args,
+      env: isBlood && process.platform === 'linux'
+        ? { BLOOD_BROWSER_PAGE_FORK: '1', ...(options.env ?? {}) }
+        : options.env,
       timeout: launchTimeout,
     });
     let client;
@@ -571,8 +575,7 @@ async function serveTestDaemon(dir) {
         const inProcess = params.inProcess !== undefined
           ? Boolean(params.inProcess)
           : (!params.threads && !params.isolateBrowsers);
-        const canUseWarmHost = !params.isolateBrowsers && !params.cdpUrl && params.transport !== 'pipe'
-          && params.engine !== 'blood' && !/(?:^|[\\/])blood-browser(?:\.exe)?$/i.test(params.executablePath ?? '');
+        const canUseWarmHost = !params.isolateBrowsers && !params.cdpUrl && params.transport !== 'pipe';
         let host = null;
         if (canUseWarmHost && inProcess) {
           host = await ensureWarmHost({

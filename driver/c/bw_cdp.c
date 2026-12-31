@@ -574,6 +574,8 @@ void bw_load_user_config(BwUserConfig *out) {
     if (pr && pr[0]) snprintf(out->profile, sizeof(out->profile), "%s", pr);
     const char *eng = bw_json_str(bw_json_get(j, "engine"), NULL);
     if (eng && eng[0]) snprintf(out->engine, sizeof(out->engine), "%s", eng);
+    const char *cu = bw_json_str(bw_json_get(j, "cdpUrl"), NULL);
+    if (cu && cu[0]) snprintf(out->cdp_url, sizeof(out->cdp_url), "%s", cu);
     if (bw_json_has(j, "headed")) {
         out->has_headed = 1;
         out->headed = bw_json_bool(bw_json_get(j, "headed"), 0);
@@ -2275,8 +2277,8 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
         c->owns_profile = 1;
     }
 
-    int use_pipe = (!is_blood && !host_only_ws);
-    int need_stderr_ws = (is_blood || host_only_ws);
+    int use_pipe = !host_only_ws;
+    int need_stderr_ws = host_only_ws;
     int p_to_browser[2] = {-1, -1};
     int p_from_browser[2] = {-1, -1};
     int p_err[2] = {-1, -1};
@@ -2313,8 +2315,12 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
     argv[argc++] = exe;
     if (is_blood) {
         if (headless) argv[argc++] = "--headless";
-        argv[argc++] = "--remote-debugging-address=127.0.0.1";
-        argv[argc++] = "--remote-debugging-port=0";
+        if (host_only_ws) {
+            argv[argc++] = "--remote-debugging-address=127.0.0.1";
+            argv[argc++] = "--remote-debugging-port=0";
+        } else {
+            argv[argc++] = "--remote-debugging-pipe";
+        }
         argv[argc++] = ud_arg;
         if (env_truthy("BLOODWRIGHT_NO_SANDBOX")) argv[argc++] = "--no-sandbox";
         argv[argc++] = "--no-startup-window";
@@ -2566,6 +2572,126 @@ static int launch_local_browser(BwCdp *c, const char *exe, int is_blood,
 #endif
 }
 
+static int probe_devtools_port_file(const char *fpath, char *out_ws, size_t out_cap) {
+    if (!fpath || !fpath[0]) return 0;
+    FILE *f = fopen(fpath, "rb");
+    if (!f) return 0;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) return 0;
+    buf[n] = '\0';
+    char *nl = strchr(buf, '\n');
+    char *line1 = buf;
+    char *line2 = NULL;
+    if (nl) {
+        *nl = '\0';
+        line2 = nl + 1;
+        char *nl2 = strchr(line2, '\n');
+        if (nl2) *nl2 = '\0';
+    }
+    // Trim CR/whitespace from line1 and line2
+    size_t l1 = strlen(line1);
+    while (l1 > 0 && (line1[l1 - 1] == '\r' || line1[l1 - 1] == ' ' || line1[l1 - 1] == '\t')) line1[--l1] = '\0';
+    while (*line1 == ' ' || *line1 == '\t') line1++;
+    if (!*line1) return 0;
+    long port = 0;
+    for (const char *p = line1; *p; p++) {
+        if (!isdigit((unsigned char)*p)) return 0;
+        port = port * 10 + (*p - '0');
+        if (port > 65535) return 0;
+    }
+    if (port < 1 || port > 65535) return 0;
+
+    // Verify loopback port is actively listening before returning (skips stale DevToolsActivePort files)
+    bw_sock_t probe = tcp_connect_host("127.0.0.1", (int)port, 150);
+    if (probe == BW_BAD_SOCK) return 0;
+    sock_close(probe);
+
+    if (line2) {
+        size_t l2 = strlen(line2);
+        while (l2 > 0 && (line2[l2 - 1] == '\r' || line2[l2 - 1] == ' ' || line2[l2 - 1] == '\t')) line2[--l2] = '\0';
+        while (*line2 == ' ' || *line2 == '\t') line2++;
+        if (strncmp(line2, "/devtools/", 10) == 0) {
+            int wn = snprintf(out_ws, out_cap, "ws://127.0.0.1:%ld%s", port, line2);
+            return (wn > 0 && (size_t)wn < out_cap) ? 1 : 0;
+        }
+    }
+    char http_u[64], dummy[128];
+    snprintf(http_u, sizeof(http_u), "http://127.0.0.1:%ld", port);
+    return resolve_http_cdp_url(http_u, out_ws, out_cap, 300, dummy, sizeof(dummy));
+}
+
+static int resolve_auto_cdp_url(char *out_ws, size_t out_cap, char *err_buf, size_t err_cap) {
+    // 1. Explicit server-side override for custom browser profiles / testing
+    const char *env_file = getenv("BLOODWRIGHT_DEVTOOLS_PORT_FILE");
+    if (env_file && env_file[0] && probe_devtools_port_file(env_file, out_ws, out_cap)) {
+        return 1;
+    }
+    // 2. Standard Chrome / Edge / Brave / Chromium DevToolsActivePort files
+    //    (works with Chrome 136+ chrome://inspect/#remote-debugging and --remote-debugging-port)
+    char cand[4096];
+#ifdef _WIN32
+    const char *la = getenv("LOCALAPPDATA");
+    if (la && la[0]) {
+        static const char *WIN_DIRS[] = {
+            "Google\\Chrome\\User Data\\DevToolsActivePort",
+            "Microsoft\\Edge\\User Data\\DevToolsActivePort",
+            "BraveSoftware\\Brave-Browser\\User Data\\DevToolsActivePort",
+            "Chromium\\User Data\\DevToolsActivePort",
+            NULL
+        };
+        for (int i = 0; WIN_DIRS[i]; i++) {
+            snprintf(cand, sizeof(cand), "%s\\%s", la, WIN_DIRS[i]);
+            if (probe_devtools_port_file(cand, out_ws, out_cap)) return 1;
+        }
+    }
+#elif defined(__APPLE__)
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        static const char *MAC_DIRS[] = {
+            "Library/Application Support/Google/Chrome/DevToolsActivePort",
+            "Library/Application Support/Microsoft Edge/DevToolsActivePort",
+            "Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort",
+            "Library/Application Support/Chromium/DevToolsActivePort",
+            NULL
+        };
+        for (int i = 0; MAC_DIRS[i]; i++) {
+            snprintf(cand, sizeof(cand), "%s/%s", home, MAC_DIRS[i]);
+            if (probe_devtools_port_file(cand, out_ws, out_cap)) return 1;
+        }
+    }
+#else
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    char cfg_base[2048] = {0};
+    if (xdg && xdg[0]) snprintf(cfg_base, sizeof(cfg_base), "%s", xdg);
+    else if (home && home[0]) snprintf(cfg_base, sizeof(cfg_base), "%s/.config", home);
+    if (cfg_base[0]) {
+        static const char *LINUX_DIRS[] = {
+            "google-chrome/DevToolsActivePort",
+            "chromium/DevToolsActivePort",
+            "microsoft-edge/DevToolsActivePort",
+            "BraveSoftware/Brave-Browser/DevToolsActivePort",
+            NULL
+        };
+        for (int i = 0; LINUX_DIRS[i]; i++) {
+            snprintf(cand, sizeof(cand), "%s/%s", cfg_base, LINUX_DIRS[i]);
+            if (probe_devtools_port_file(cand, out_ws, out_cap)) return 1;
+        }
+    }
+#endif
+    // 3. Conventional --remote-debugging-port=9222 loopback endpoint
+    char dummy[128];
+    if (resolve_http_cdp_url("http://127.0.0.1:9222", out_ws, out_cap, 250, dummy, sizeof(dummy))) {
+        return 1;
+    }
+    snprintf(err_buf, err_cap,
+             "No running local browser with remote debugging found (checked Chrome/Edge/Brave DevToolsActivePort and 127.0.0.1:9222). "
+             "Enable remote debugging in chrome://inspect/#remote-debugging, launch Chrome with --remote-debugging-port=9222, or start bloodwright mcp with --profile <name>.");
+    return 0;
+}
+
 int bw_cdp_launch(BwCdp *c,
                   const char *engine,
                   const char *exec_override,
@@ -2590,7 +2716,11 @@ int bw_cdp_launch(BwCdp *c,
 
     if (cdp_url && cdp_url[0]) {
         char ws_url[8192];
-        if (strncmp(cdp_url, "http://", 7) == 0 || strncmp(cdp_url, "https://", 8) == 0) {
+        if (strcmp(cdp_url, "auto") == 0) {
+            if (!resolve_auto_cdp_url(ws_url, sizeof(ws_url), err_buf, err_cap)) {
+                return 0;
+            }
+        } else if (strncmp(cdp_url, "http://", 7) == 0 || strncmp(cdp_url, "https://", 8) == 0) {
             if (!resolve_http_cdp_url(cdp_url, ws_url, sizeof(ws_url),
                                       timeout_ms > 0 ? timeout_ms : 10000, err_buf, err_cap)) {
                 return 0;
@@ -2619,6 +2749,7 @@ int bw_cdp_launch(BwCdp *c,
 
 int bw_cdp_launch_shared_host(BwCdp *host,
                               const char *exe,
+                              int is_blood,
                               int low_memory,
                               const char *profile_root,
                               int timeout_ms,
@@ -2635,7 +2766,7 @@ int bw_cdp_launch_shared_host(BwCdp *host,
     host->next_id = 1;
     if (out_ws_url && ws_cap) out_ws_url[0] = '\0';
     if (err_buf && err_cap) err_buf[0] = '\0';
-    return launch_local_browser(host, exe, 0, 1, low_memory,
+    return launch_local_browser(host, exe, is_blood, 1, low_memory,
                                 profile_root, NULL, NULL,
                                 1, out_ws_url, ws_cap, timeout_ms, err_buf, err_cap);
 }
@@ -2913,8 +3044,16 @@ void bw_cdp_close(BwCdp *c) {
     bw_buf_reset(&c->tx_batch);
     // CRITICAL: Only send Browser.close if WE spawned the browser!
     // Never terminate an external user browser attached via cdpUrl!
+    // On Windows, ephemeral browsers bound to a Kill-On-Close Job Object skip the 60ms graceful
+    // Browser.close wait so TerminateJobObject tears down front + all workers in 1 syscall (<5ms);
+    // persistent user profiles (!owns_profile) keep the full graceful Browser.close flush window.
     int sent_browser_close = 0;
-    if (c->owns_process && c->connected && !c->disconnected) {
+#ifdef _WIN32
+    int skip_graceful = (c->owns_process && c->owns_profile && c->job_handle && c->job_assigned);
+#else
+    int skip_graceful = 0;
+#endif
+    if (c->owns_process && c->connected && !c->disconnected && !skip_graceful) {
         char dummy[64];
         int64_t bid = bw_cdp_send_async(c, NULL, "Browser.close", "{}", dummy, sizeof(dummy));
         if (bid > 0) { bw_cdp_forget_id(c, bid); sent_browser_close = 1; }

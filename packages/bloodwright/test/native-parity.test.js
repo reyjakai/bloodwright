@@ -5,8 +5,9 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { launchBrowser } from '../launcher.js';
 
 const execFileAsync = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -16,6 +17,27 @@ const nativeBin = process.platform === 'win32'
   : join(repoRoot, 'driver', 'bloodwright');
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function assertActionOk(res) {
+  assert.equal(res.isError, undefined, res.content?.[0]?.text);
+  const parsed = JSON.parse(res.content[0].text);
+  assert.equal(parsed.ok, true);
+  assert.equal(typeof parsed.url, 'string');
+  return parsed;
+}
+
+function parseSnap(res) {
+  assert.equal(res.isError, undefined, res.content?.[0]?.text);
+  const parsed = JSON.parse(res.content[0].text);
+  assert.equal(typeof parsed.url, 'string');
+  assert.equal(typeof parsed.title, 'string');
+  assert.equal(typeof parsed.snapshot, 'string');
+  assert.equal(typeof parsed.snapshotIsDiff, 'boolean');
+  assert.equal(typeof parsed.snapshotChanged, 'boolean');
+  assert.equal(typeof parsed.interactive, 'boolean');
+  assert.equal(typeof parsed.refsCount, 'number');
+  return parsed;
+}
 
 function startMcp(env = {}, extraArgs = []) {
   const child = spawn(nativeBin, ['mcp', ...extraArgs], {
@@ -249,17 +271,20 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const openRes = await mcp.callTool('browser_open', { url: srv.url + '/' });
       assert.equal(JSON.parse(openRes.content[0].text).title, 'Parity Fixture');
 
-      const snap1 = await mcp.callTool('browser_snapshot', {});
-      assert.match(snap1.content[0].text, /RootWebArea "Parity Fixture"/);
-      assert.match(snap1.content[0].text, /button "Submit Order" \[ref=e\d+\]/);
+      const snap1 = parseSnap(await mcp.callTool('browser_snapshot', {}));
+      assert.equal(snap1.snapshotIsDiff, false);
+      assert.match(snap1.snapshot, /RootWebArea "Parity Fixture"/);
+      assert.match(snap1.snapshot, /button "Submit Order" \[ref=e\d+\]/);
 
-      const diffSame = await mcp.callTool('browser_snapshot', { diff: true });
-      assert.equal(diffSame.content[0].text, '(no changes)');
+      const diffSame = parseSnap(await mcp.callTool('browser_snapshot', { diff: true }));
+      assert.equal(diffSame.snapshotIsDiff, true);
+      assert.equal(diffSame.snapshotChanged, false);
+      assert.equal(diffSame.snapshot, '(no changes)');
 
       // 3. Fill via @ref, select via CSS, reject disabled option, click via Playwright selectors
-      const nameRef = snap1.content[0].text.match(/textbox "Full Name"[^\n]*\[ref=(e\d+)\]/)?.[1];
+      const nameRef = snap1.snapshot.match(/textbox "Full Name"[^\n]*\[ref=(e\d+)\]/)?.[1];
       assert.ok(nameRef, 'Full Name textbox ref found');
-      assert.equal((await mcp.callTool('browser_fill', { target: '@' + nameRef, value: 'Ada' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_fill', { target: '@' + nameRef, value: 'Ada' }));
 
       const selOk = await mcp.callTool('browser_select', { target: '#plan', value: 'pro' });
       assert.deepEqual(JSON.parse(selOk.content[0].text), ['pro']);
@@ -267,13 +292,13 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.equal(selDisabled.isError, true);
 
       // Playwright selector parity: >> chaining + :has-text + role= + text= + xpath=
-      assert.equal((await mcp.callTool('browser_click', { target: '#panel >> button:has-text("Submit Order")' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#panel >> button:has-text("Submit Order")' }));
       assert.equal((await mcp.callTool('browser_text', { target: '#out' })).content[0].text, 'clicked:Ada:pro');
 
-      assert.equal((await mcp.callTool('browser_click', { target: 'role=button[name="Save Draft"]' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: 'role=button[name="Save Draft"]' }));
       assert.equal((await mcp.callTool('browser_text', { target: '#out' })).content[0].text, 'saved');
 
-      assert.equal((await mcp.callTool('browser_hover', { target: 'text="Hover Me"' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_hover', { target: 'text="Hover Me"' }));
       assert.equal((await mcp.callTool('browser_text', { target: '#out' })).content[0].text, 'hovered');
 
       // Occluded button rejected & names the intercepting element, and strict multi-match rejected
@@ -286,11 +311,13 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.match(dup.content[0].text, /multiple elements/i);
 
       // 4. Snapshot diff after mutation
-      const diffChanged = await mcp.callTool('browser_snapshot', { diff: true });
-      assert.match(diffChanged.content[0].text, /^\+/m);
+      const diffChanged = parseSnap(await mcp.callTool('browser_snapshot', { diff: true }));
+      assert.equal(diffChanged.snapshotIsDiff, true);
+      assert.equal(diffChanged.snapshotChanged, true);
+      assert.match(diffChanged.snapshot, /^\+/m);
 
       // 5. Type (pipelined key events + emoji) & press chords
-      assert.equal((await mcp.callTool('browser_type', { target: '#typer', text: 'Hi!😀' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_type', { target: '#typer', text: 'Hi!😀' }));
       const typedVal = JSON.parse((await mcp.callTool('browser_eval', { expression: 'document.getElementById("typer").value' })).content[0].text).value;
       assert.equal(typedVal, 'Hi!😀');
       const keysLog = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__keys' })).content[0].text).value;
@@ -298,17 +325,17 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.equal(keysLog[0].code, 'KeyH');
       assert.equal(keysLog[2].code, 'Digit1');
 
-      assert.equal((await mcp.callTool('browser_press', { target: '#typer', key: 'Control+a' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_press', { key: 'Backspace' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_press', { target: '#typer', key: 'Control+a' }));
+      assertActionOk(await mcp.callTool('browser_press', { key: 'Backspace' }));
       const afterBs = JSON.parse((await mcp.callTool('browser_eval', { expression: 'document.getElementById("typer").value' })).content[0].text).value;
       assert.equal(afterBs, '');
 
       // 6. JS dialog auto-dismiss does not hang
-      assert.equal((await mcp.callTool('browser_click', { target: 'xpath=//button[@id="dialog-btn"]' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: 'xpath=//button[@id="dialog-btn"]' }));
       assert.equal((await mcp.callTool('browser_text', { target: '#out' })).content[0].text, 'after-alert');
 
       // 7. Wait for delayed element + wait ms
-      assert.equal((await mcp.callTool('browser_click', { target: '#delay-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#delay-btn' }));
       assert.equal((await mcp.callTool('browser_wait', { target: '#late', timeout: 5000 })).content[0].text, 'OK');
       assert.equal((await mcp.callTool('browser_text', { target: '#late' })).content[0].text, 'Appeared!');
       assert.equal((await mcp.callTool('browser_wait', { target: 25 })).content[0].text, 'OK');
@@ -440,8 +467,8 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       await mcp.callTool('browser_open', { url: base + '/' });
 
       // 1. NBSP-only paragraph matches JS snapshot.js (no stray "\u00a0")
-      const snap = await mcp.callTool('browser_snapshot', {});
-      assert.doesNotMatch(snap.content[0].text, /\\u00a0|\u00a0/);
+      const snap = parseSnap(await mcp.callTool('browser_snapshot', {}));
+      assert.doesNotMatch(snap.snapshot, /\\u00a0|\u00a0/);
 
       // 2. Single-execution eval on circular/BigInt + eval('-0') -> 0 + eval('undefined') -> {}
       const evOnce = JSON.parse((await mcp.callTool('browser_eval', {
@@ -458,7 +485,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
 
       // 3. Expanded Playwright selectors
       assert.equal((await mcp.callTool('browser_text', { target: 'role=button[name="save changes"i]' })).content[0].text, 'Save Changes');
-      assert.equal((await mcp.callTool('browser_click', { target: 'role=radio[name="Option One"]' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: 'role=radio[name="Option One"]' }));
       assert.equal((await mcp.callTool('browser_wait', { target: 'role=img[name="Company Logo"]' })).content[0].text, 'OK');
       assert.equal((await mcp.callTool('browser_text', { target: 'button:has-text(Save Changes)' })).content[0].text, 'Save Changes');
       assert.equal((await mcp.callTool('browser_wait', { target: 'text=Go Now' })).content[0].text, 'OK');
@@ -601,7 +628,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       // 1. Copilot/VS Code MCP protocol negotiation + schema completeness + arguments:null
       const i1 = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
       assert.equal(i1.result.protocolVersion, '2025-11-25');
-      assert.equal(i1.result.serverInfo.version, '0.11.0');
+      assert.equal(i1.result.serverInfo.version, '0.12.0');
       const i2 = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
       assert.equal(i2.result.protocolVersion, '2025-06-18');
       const i3 = await mcp.rpc('initialize', { protocolVersion: '2099-01-01' });
@@ -624,38 +651,38 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.ok(longOpen.url.includes(longQ), '5000-char query string must not be truncated');
 
       // 3. Open Shadow DOM piercing: plain CSS, data-testid=, role=, and snapshot @ref
-      assert.equal((await mcp.callTool('browser_click', { target: '#sh-btn' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_click', { target: 'data-testid=sh-cta' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_click', { target: 'role=button[name="Shadow Click"]' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#sh-btn' }));
+      assertActionOk(await mcp.callTool('browser_click', { target: 'data-testid=sh-cta' }));
+      assertActionOk(await mcp.callTool('browser_click', { target: 'role=button[name="Shadow Click"]' }));
 
       // 4. Same-origin iframe: ARIA snapshot includes child iframe + click via @ref AND enter-frame
-      const snap = await mcp.callTool('browser_snapshot', {});
-      assert.match(snap.content[0].text, /button "Iframe Action" \[ref=e\d+\]/);
-      const ifRef = snap.content[0].text.match(/button "Iframe Action" \[ref=(e\d+)\]/)?.[1];
+      const snap = parseSnap(await mcp.callTool('browser_snapshot', {}));
+      assert.match(snap.snapshot, /button "Iframe Action" \[ref=e\d+\]/);
+      const ifRef = snap.snapshot.match(/button "Iframe Action" \[ref=(e\d+)\]/)?.[1];
       assert.ok(ifRef, 'Child iframe button ref present in snapshot');
-      assert.equal((await mcp.callTool('browser_click', { target: '@' + ifRef })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_click', { target: 'iframe#child >> internal:control=enter-frame >> #if-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '@' + ifRef }));
+      assertActionOk(await mcp.callTool('browser_click', { target: 'iframe#child >> internal:control=enter-frame >> #if-btn' }));
 
       // 5. Sticky header scroll-into-view (block: 'center') click
-      assert.equal((await mcp.callTool('browser_click', { target: '#below-fold' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#below-fold' }));
 
       // 6. Exact Playwright role=, regex text=, data-testid=, id=, :visible
-      assert.equal((await mcp.callTool('browser_click', { target: 'role=button[name="Save"]' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: 'role=button[name="Save"]' }));
       assert.equal((await mcp.callTool('browser_text', { target: 'role=button[name="save"i]' })).content[0].text, 'Save');
-      assert.equal((await mcp.callTool('browser_click', { target: 'role=button[name=/save\\s+as/i]' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: 'role=button[name=/save\\s+as/i]' }));
       assert.equal((await mcp.callTool('browser_wait', { target: 'role=checkbox[checked=true]' })).content[0].text, 'OK');
       const badRole = await mcp.callTool('browser_click', { target: 'role=button[name="Save" exact=true]' });
       assert.equal(badRole.isError, true);
-      assert.equal((await mcp.callTool('browser_click', { target: 'data-testid=hero-cta' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: 'data-testid=hero-cta' }));
       assert.equal((await mcp.callTool('browser_text', { target: 'id=cta-btn' })).content[0].text, 'Launch Now');
-      assert.equal((await mcp.callTool('browser_click', { target: '.vis-btn:visible' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '.vis-btn:visible' }));
       assert.equal((await mcp.callTool('browser_text', { target: 'text=/Launch\\s+Now/i' })).content[0].text, 'Launch Now');
 
       // 7. Transient overlay auto-wait vs permanently obscured timeout
       await mcp.callTool('browser_eval', {
         expression: 'setTimeout(() => document.getElementById("transient-cover").remove(), 140)',
       });
-      assert.equal((await mcp.callTool('browser_click', { target: '#transient-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#transient-btn' }));
       const permOcc = await mcp.callTool('browser_click', { target: '#perm-btn' });
       assert.equal(permOcc.isError, true);
       assert.match(permOcc.content[0].text, /intercepted by <div#perm-cover>/i);
@@ -664,14 +691,14 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       await mcp.callTool('browser_eval', {
         expression: 'setTimeout(() => { document.getElementById("ro-in").readOnly = false; }, 120)',
       });
-      assert.equal((await mcp.callTool('browser_fill', { target: '#ro-in', value: 'unlocked' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_fill', { target: '#date-in', value: '2026-12-29' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_fill', { target: '#color-in', value: '#ff3366' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_fill', { target: '#range-in', value: '75' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_fill', { target: '#num-in', value: '42.5' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_fill', { target: '#ro-in', value: 'unlocked' }));
+      assertActionOk(await mcp.callTool('browser_fill', { target: '#date-in', value: '2026-12-29' }));
+      assertActionOk(await mcp.callTool('browser_fill', { target: '#color-in', value: '#ff3366' }));
+      assertActionOk(await mcp.callTool('browser_fill', { target: '#range-in', value: '75' }));
+      assertActionOk(await mcp.callTool('browser_fill', { target: '#num-in', value: '42.5' }));
       const badNum = await mcp.callTool('browser_fill', { target: '#num-in', value: 'not-a-num' });
       assert.equal(badNum.isError, true);
-      assert.equal((await mcp.callTool('browser_fill', { target: '#clr-in', value: '' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_fill', { target: '#clr-in', value: '' }));
       const formVals = JSON.parse((await mcp.callTool('browser_eval', {
         expression: '({ ro: document.getElementById("ro-in").value, d: document.getElementById("date-in").value, c: document.getElementById("color-in").value, r: document.getElementById("range-in").value, n: document.getElementById("num-in").value, clr: document.getElementById("clr-in").value })',
       })).content[0].text).value;
@@ -685,14 +712,14 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.deepEqual(JSON.parse(selDyn.content[0].text), ['b']);
 
       // 10. Type literal '\t' + physical KeyboardEvent.code keys
-      assert.equal((await mcp.callTool('browser_type', { target: '#tab-ta', text: 'a\tb' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_type', { target: '#tab-ta', text: 'a\tb' }));
       const taVal = JSON.parse((await mcp.callTool('browser_eval', { expression: 'document.getElementById("tab-ta").value' })).content[0].text).value;
       assert.equal(taVal, 'a\tb');
-      assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'KeyA' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Shift+KeyA' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Digit5' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Shift+Digit1' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_press', { target: '#code-in', key: 'Numpad1' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_press', { target: '#code-in', key: 'KeyA' }));
+      assertActionOk(await mcp.callTool('browser_press', { target: '#code-in', key: 'Shift+KeyA' }));
+      assertActionOk(await mcp.callTool('browser_press', { target: '#code-in', key: 'Digit5' }));
+      assertActionOk(await mcp.callTool('browser_press', { target: '#code-in', key: 'Shift+Digit1' }));
+      assertActionOk(await mcp.callTool('browser_press', { target: '#code-in', key: 'Numpad1' }));
       const cEvs = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__codeEvents' })).content[0].text).value;
       assert.deepEqual(cEvs.map(e => [e.key, e.code]), [['a', 'KeyA'], ['A', 'KeyA'], ['5', 'Digit5'], ['!', 'Digit1'], ['End', 'Numpad1']]);
 
@@ -821,7 +848,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const mcp = startMcp({ BLOODWRIGHT_MCP_OUTPUT_DIR: outDir, BLOODWRIGHT_WARM: '1' });
       try {
         const init = await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
-        assert.equal(init.result.serverInfo.version, '0.11.0');
+        assert.equal(init.result.serverInfo.version, '0.12.0');
         // Allow standby Chromium to finish pre-warming
         await new Promise(r => setTimeout(r, 600));
 
@@ -1107,9 +1134,8 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
 
         // Unified snapshot automatically includes visible cross-origin OOPIF with unified @eN refs,
         // and MUST NOT leak hidden display:none cross-origin iframes!
-        const snap = await mcp.callTool('browser_snapshot', {});
-        assert.equal(snap.isError, undefined, snap.content[0].text);
-        const snapTxt = snap.content[0].text;
+        const snap = parseSnap(await mcp.callTool('browser_snapshot', {}));
+        const snapTxt = snap.snapshot;
         assert.match(snapTxt, /iframe .* \[cross-origin frame=/);
         assert.match(snapTxt, /textbox "Doc Title" \[ref=(e\d+)\]/);
         assert.match(snapTxt, /button "Save Doc" \[ref=(e\d+)\]/);
@@ -1117,18 +1143,17 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
         assert.ok(!snapTxt.includes('/vis-hidden-secret'), 'Hidden visibility:hidden cross-origin iframe must not leak into unified snapshot');
 
         // Explicit frame-scoped snapshot
-        const frameSnap = await mcp.callTool('browser_snapshot', { frame: 'WacFrame_Word_0' });
-        assert.equal(frameSnap.isError, undefined, frameSnap.content[0].text);
-        assert.match(frameSnap.content[0].text, /button "Save Doc" \[ref=(e\d+)\]/);
+        const frameSnap = parseSnap(await mcp.callTool('browser_snapshot', { frame: 'WacFrame_Word_0' }));
+        assert.match(frameSnap.snapshot, /button "Save Doc" \[ref=(e\d+)\]/);
 
         // Re-take unified snapshot so @ooInputRef/@ooSaveRef are fresh in current ref ranges
-        const snapFresh = await mcp.callTool('browser_snapshot', {});
-        const snapFreshTxt = snapFresh.content[0].text;
+        const snapFresh = parseSnap(await mcp.callTool('browser_snapshot', {}));
+        const snapFreshTxt = snapFresh.snapshot;
         const ooInputRef = snapFreshTxt.match(/textbox "Doc Title"[^\n]*\[ref=(e\d+)\]/)?.[1];
         const ooSaveRef = snapFreshTxt.match(/button "Save Doc"[^\n]*\[ref=(e\d+)\]/)?.[1];
         assert.ok(ooInputRef && ooSaveRef, 'OOPIF refs must be present in unified snapshot');
 
-        assert.equal((await mcp.callTool('browser_fill', { target: '@' + ooInputRef, value: 'Quarterly Report' })).content[0].text, 'OK');
+        assertActionOk(await mcp.callTool('browser_fill', { target: '@' + ooInputRef, value: 'Quarterly Report' }));
         assert.deepEqual(JSON.parse((await mcp.callTool('browser_select', { target: '#oo-font', value: 'aptos', frame: 'WacFrame_Word_0' })).content[0].text), ['aptos']);
 
         // Cross-origin iframe occlusion check: host overlay over iframe must report exact host blocker & support force:true!
@@ -1141,7 +1166,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
 
         // Transient host overlay auto-wait: disappears after 150ms -> cross-origin click auto-waits and succeeds!
         await mcp.callTool('browser_eval', { expression: 'setTimeout(() => { document.getElementById("oo-shield").style.display = "none"; }, 150); 1' });
-        assert.equal((await mcp.callTool('browser_click', { target: '@' + ooSaveRef })).content[0].text, 'OK');
+        assertActionOk(await mcp.callTool('browser_click', { target: '@' + ooSaveRef }));
 
         // Verify OOPIF state via frame-targeted text + eval (by name, URL substring, and CSS selector!)
         const ooText = await mcp.callTool('browser_text', { target: '#oo-status', frame: 'localhost' });
@@ -1207,10 +1232,10 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
         const dFrames = JSON.parse((await mcp.callTool('browser_frames', {})).content[0].text);
         const df = dFrames.frames.find(f => f.url.startsWith('data:'));
         assert.ok(df && df.crossOrigin === true, `Expected data: iframe to have crossOrigin:true, got ${JSON.stringify(dFrames.frames)}`);
-        const dSnap = (await mcp.callTool('browser_snapshot', {})).content[0].text;
+        const dSnap = parseSnap(await mcp.callTool('browser_snapshot', {})).snapshot;
         assert.match(dSnap, /button "DataBtn" \[ref=(e\d+)\]/);
         const dBtnRef = dSnap.match(/button "DataBtn"[^\n]*\[ref=(e\d+)\]/)?.[1];
-        assert.equal((await mcp.callTool('browser_click', { target: '@' + dBtnRef })).content[0].text, 'OK');
+        assertActionOk(await mcp.callTool('browser_click', { target: '@' + dBtnRef }));
         const dEval = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.k', frame: String(df.index) })).content[0].text);
         assert.equal(dEval.value, 42);
 
@@ -1566,25 +1591,25 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
 
       // 7. All 5 animation stability stress tests + same-origin iframe under fixed header + overflow force + far scroll
       await mcp.callTool('browser_eval', { expression: 'window.scrollTo(0, 300); 1' });
-      assert.equal((await mcp.callTool('browser_click', { target: 'iframe#sticky-if >> internal:control=enter-frame >> #if-top-btn' })).content[0].text, 'OK');
-      assert.equal((await mcp.callTool('browser_click', { target: '#ov-force-btn', force: true })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: 'iframe#sticky-if >> internal:control=enter-frame >> #if-top-btn' }));
+      assertActionOk(await mcp.callTool('browser_click', { target: '#ov-force-btn', force: true }));
 
       await mcp.callTool('browser_eval', { expression: 'window.startKf()' });
-      assert.equal((await mcp.callTool('browser_click', { target: '#kf-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#kf-btn' }));
 
       await mcp.callTool('browser_eval', { expression: 'window.startTr()' });
-      assert.equal((await mcp.callTool('browser_click', { target: '#tr-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#tr-btn' }));
 
       await mcp.callTool('browser_eval', { expression: 'window.startRaf()' });
-      assert.equal((await mcp.callTool('browser_click', { target: '#raf-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#raf-btn' }));
 
       await mcp.callTool('browser_eval', { expression: 'window.startAnc()' });
-      assert.equal((await mcp.callTool('browser_click', { target: '#anc-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#anc-btn' }));
 
       await mcp.callTool('browser_eval', { expression: 'window.startSib()' });
-      assert.equal((await mcp.callTool('browser_click', { target: '#sib-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#sib-btn' }));
 
-      assert.equal((await mcp.callTool('browser_click', { target: '#far-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#far-btn' }));
 
       const hits = JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__hits' })).content[0].text).value;
       assert.equal(hits.length, 8);
@@ -1597,7 +1622,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
 
       // 8. Zero-alloc CDP TX/RX burst stress: 200-char pipelined type
       const longMsg = 'The quick brown fox jumps over the lazy dog 0123456789! '.repeat(4).slice(0, 200);
-      assert.equal((await mcp.callTool('browser_type', { target: '#burst-ta', text: longMsg })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_type', { target: '#burst-ta', text: longMsg }));
       const gotVal = JSON.parse((await mcp.callTool('browser_eval', { expression: 'document.getElementById("burst-ta").value' })).content[0].text).value;
       assert.equal(gotVal, longMsg);
 
@@ -1687,11 +1712,11 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       assert.deepEqual(leaked, []);
 
       // 2. Fast static click + chained setTimeout(12ms) animation safety!
-      assert.equal((await mcp.callTool('browser_click', { target: '#static-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#static-btn' }));
       assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__staticClicks' })).content[0].text).value, 1);
 
       await mcp.callTool('browser_eval', { expression: 'window.__startChainedTimeout()' });
-      assert.equal((await mcp.callTool('browser_click', { target: '#timeout-anim' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#timeout-anim' }));
       assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__toSettled' })).content[0].text).value, true);
 
       // 3. browser_route: pure abort (Network.setBlockedURLs) + fulfill JSON mock + LIFO over blockAssets + CRLF/bounds security
@@ -1740,7 +1765,7 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       const cfgDlg = JSON.parse((await mcp.callTool('browser_dialog', { action: 'configure', accept: true, promptText: 'Ada' })).content[0].text);
       assert.equal(cfgDlg.policy.custom, true);
       assert.equal(cfgDlg.policy.accept, true);
-      assert.equal((await mcp.callTool('browser_click', { target: '#alert-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#alert-btn' }));
       const dlgRes = JSON.parse((await mcp.callTool('browser_eval', { expression: '({ c: window.__confirmRes, p: window.__promptRes })' })).content[0].text).value;
       assert.deepEqual(dlgRes, { c: true, p: 'Ada' });
       const dlgList = JSON.parse((await mcp.callTool('browser_dialog', { action: 'list', clear: true })).content[0].text);
@@ -1805,22 +1830,22 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
         window.__rafCount = 0;
         window.requestAnimationFrame = function(cb) { window.__rafCount++; return nativeRaf.call(window, cb); };
       })()` });
-      const snapV7 = (await mcp.callTool('browser_snapshot', {})).content[0].text;
+      const snapV7 = parseSnap(await mcp.callTool('browser_snapshot', {})).snapshot;
       assert.match(snapV7, /button "External Label"/);
       assert.match(snapV7, /button "Shadow Labeled"/);
-      assert.equal((await mcp.callTool('browser_click', { target: '#sh-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#sh-btn' }));
       assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__shClicked' })).content[0].text).value, true);
-      assert.equal((await mcp.callTool('browser_click', { target: '#xr-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#xr-btn' }));
       assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__xrClicked' })).content[0].text).value, true);
       const hasDirectShadow = JSON.parse((await mcp.callTool('browser_eval', { expression: 'Boolean(document.getElementById("direct-sethtml-host")?.shadowRoot)' })).content[0].text).value;
       if (hasDirectShadow) {
-        assert.equal((await mcp.callTool('browser_click', { target: '#direct-decl-btn' })).content[0].text, 'OK');
+        assertActionOk(await mcp.callTool('browser_click', { target: '#direct-decl-btn' }));
         assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__directDeclClicked' })).content[0].text).value, true);
       }
       // Typing long string in narrow <input> triggers internal scroll WITHOUT tripping 2-rAF wait on #static-btn
       await mcp.callTool('browser_type', { target: '#narrow-in', text: 'abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz' });
       await mcp.callTool('browser_eval', { expression: 'window.__rafCount = 0' });
-      assert.equal((await mcp.callTool('browser_click', { target: '#static-btn' })).content[0].text, 'OK');
+      assertActionOk(await mcp.callTool('browser_click', { target: '#static-btn' }));
       assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__staticClicks' })).content[0].text).value, 2);
       assert.equal(JSON.parse((await mcp.callTool('browser_eval', { expression: 'window.__rafCount' })).content[0].text).value, 0);
 
@@ -2210,6 +2235,174 @@ describe('Native Bloodwright Binary — Full Parity & Security', () => {
       await cliRun(['daemon', 'stop']).catch(() => {});
       await new Promise(r => srv.close(r));
       await rm(ddir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('exercises v0.12.0 T3 feedback fixes: batch image blocks, sticky interactive diff, unified envelopes, arg hints, workspace file:// URLs, and shared-session cdpUrl attach + auto discovery', async () => {
+    const outDir = await mkdtemp(join(tmpdir(), 'bw-v0120-out-'));
+    const srv = createServer((req, res) => {
+      if (req.url === '/page2') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><head><title>Second Page</title></head><body><h1>Page Two</h1><p>Lots of non-interactive text</p><button id="p2-btn">Continue</button></body></html>');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>v0.12.0 Interactive</title></head><body>
+        <h1>Welcome Banner</h1>
+        <p>Paragraph one of static copy.</p>
+        <p>Paragraph two of static copy.</p>
+        <div id="status">idle</div>
+        <button id="toggle-btn" onclick="this.textContent='Activated'; document.getElementById('status').textContent='done'">Activate</button>
+        <a id="go-p2" href="/page2" style="display:none">Go P2</a>
+      </body></html>`);
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const qaHtml = join(outDir, 'qa_board.html');
+    await writeFile(qaHtml, '<!doctype html><html><head><title>Local QA Board</title></head><body><h1>QA Board Ready</h1><button id="ok">Pass</button></body></html>');
+    const portFile = join(outDir, 'DevToolsActivePort');
+
+    let extBrowser;
+    try {
+      const mcp = startMcp({
+        BLOODWRIGHT_MCP_OUTPUT_DIR: outDir,
+        BLOODWRIGHT_DEVTOOLS_PORT_FILE: portFile,
+      }, ['--engine', 'chromium', '--timeout', '5000']);
+      try {
+        await mcp.rpc('initialize', { protocolVersion: '2025-11-25' });
+
+        // 1. Argument error hints (selector -> target, allowed arguments, enum values, batch step fields)
+        const selClickErr = await mcp.callTool('browser_click', { selector: '#toggle-btn' });
+        assert.equal(selClickErr.isError, true);
+        assert.match(selClickErr.content[0].text, /Invalid tool argument: selector.*did you mean "target"\?.*Allowed arguments:/);
+        const selTextErr = await mcp.callTool('browser_text', { selector: '#status' });
+        assert.equal(selTextErr.isError, true);
+        assert.match(selTextErr.content[0].text, /Invalid tool argument: selector.*did you mean "target"\?/);
+        const badBatchField = await mcp.callTool('browser_batch', {
+          steps: [{ tool: 'browser_tabs', args: {} }],
+        });
+        assert.equal(badBatchField.isError, true);
+        assert.match(badBatchField.content[0].text, /did you mean "arguments"\?/);
+
+        // 2. Sticky interactive: true across snapshot: "diff" (does NOT dump full DOM or renumber @e1 -> @e3!)
+        const opened = JSON.parse((await mcp.callTool('browser_open', {
+          url: base + '/', snapshot: 'full', interactive: true,
+        })).content[0].text);
+        assert.equal(opened.interactive, true);
+        assert.equal(opened.refsCount, 1);
+        assert.match(opened.snapshot, /button "Activate" \[ref=e1\]/);
+        assert.ok(!opened.snapshot.includes('Paragraph one'), 'Interactive snapshot must omit static paragraphs');
+
+        const clickedDiff = JSON.parse((await mcp.callTool('browser_click', {
+          target: '@e1', snapshot: 'diff',
+        })).content[0].text);
+        assert.equal(clickedDiff.ok, true);
+        assert.equal(clickedDiff.url, base + '/');
+        assert.equal(clickedDiff.title, 'v0.12.0 Interactive');
+        assert.equal(clickedDiff.interactive, true, 'snapshot: "diff" must inherit prior interactive: true');
+        assert.equal(clickedDiff.snapshotIsDiff, true);
+        assert.equal(clickedDiff.refsCount, 1);
+        assert.match(clickedDiff.snapshot, /\+ - button "Activated" \[ref=e1\]/);
+        assert.ok(!clickedDiff.snapshot.includes('Paragraph one'), 'Diff must NOT dump full non-interactive DOM');
+
+        // 3. Consistent JSON envelopes: browser_click without snapshot returns {ok, url}, and browser_snapshot(diff:true) after navigation returns JSON with url/title/snapshotIsDiff:false!
+        const plainClick = assertActionOk(await mcp.callTool('browser_click', { target: '@e1' }));
+        assert.equal(plainClick.url, base + '/');
+
+        // Trigger navigation to /page2 via JS so browser_snapshot({ diff: true }) runs post-navigation
+        await mcp.callTool('browser_eval', { expression: 'window.location.href = "/page2"; 1' });
+        await mcp.callTool('browser_wait', { target: '#p2-btn' });
+        const postNavSnap = parseSnap(await mcp.callTool('browser_snapshot', { diff: true }));
+        assert.equal(postNavSnap.url, base + '/page2');
+        assert.equal(postNavSnap.title, 'Second Page');
+        assert.equal(postNavSnap.snapshotIsDiff, false, 'Post-navigation diff falls back to full snapshot and reports snapshotIsDiff: false');
+        assert.equal(postNavSnap.interactive, true, 'Post-navigation diff preserves interactive mode');
+        assert.match(postNavSnap.snapshot, /button "Continue" \[ref=e1\]/);
+        assert.ok(!postNavSnap.snapshot.includes('Lots of non-interactive text'));
+
+        // 4. browser_screenshot without path inside browser_batch emits an MCP image content block instead of raw base64 inside text!
+        const batchShot = await mcp.callTool('browser_batch', {
+          steps: [
+            { tool: 'browser_screenshot', arguments: {} },
+            { tool: 'browser_snapshot', arguments: {} },
+          ],
+        });
+        assert.equal(batchShot.isError, undefined, batchShot.content[0].text);
+        assert.equal(batchShot.content.length, 2, 'Expected [text, image] content blocks for inline screenshot in batch');
+        assert.equal(batchShot.content[0].type, 'text');
+        assert.ok(batchShot.content[0].text.length < 4096, `Batch JSON text should stay tiny, got ${batchShot.content[0].text.length} bytes`);
+        assert.equal(batchShot.content[1].type, 'image');
+        assert.equal(batchShot.content[1].mimeType, 'image/png');
+        assert.deepEqual(Buffer.from(batchShot.content[1].data, 'base64').subarray(0, 8), PNG_SIG);
+        const batchBody = JSON.parse(batchShot.content[0].text);
+        assert.equal(batchBody.ok, true);
+        assert.equal(batchBody.results[0].result.imageContentIndex, 1);
+        assert.equal(batchBody.results[0].result.mimeType, 'image/png');
+        assert.equal(batchBody.results[0].result.base64, undefined, 'Raw base64 must NOT appear in batch JSON text');
+        assert.ok(batchBody.results[0].result.bytes > 100);
+        // Batch browser_snapshot also uses normalized MCP envelope
+        assert.equal(batchBody.results[1].result.url, base + '/page2');
+        assert.equal(typeof batchBody.results[1].result.snapshot, 'string');
+        assert.equal(typeof batchBody.results[1].result.snapshotIsDiff, 'boolean');
+
+        // 5. Workspace-contained file:// URL works for local QA assets, while out-of-workspace file:// is still blocked!
+        const localFileUrl = pathToFileURL(qaHtml).href;
+        const localOpen = JSON.parse((await mcp.callTool('browser_open', {
+          url: localFileUrl, snapshot: 'full',
+        })).content[0].text);
+        assert.equal(localOpen.title, 'Local QA Board');
+        assert.match(localOpen.snapshot, /QA Board Ready/);
+        const outsideFileReject = await mcp.callTool('browser_open', { url: 'file:///etc/passwd' });
+        assert.equal(outsideFileReject.isError, true);
+        assert.match(outsideFileReject.content[0].text, /URL scheme not allowed.*MCP output directory/);
+
+        await mcp.callTool('browser_close', {});
+
+        // 6. Shared signed-in session over cdpUrl + cdpUrl: "auto" discovery (uses default BrowserContext, preserves existing tabs!)
+        extBrowser = await launchBrowser({
+          engine: 'chromium',
+          executablePath: process.env.BLOODWRIGHT_TEST_CHROME,
+          headless: true,
+        });
+        const ep = new URL(extBrowser.endpoint);
+        await writeFile(portFile, `${ep.port}\n${ep.pathname}\n`);
+
+        // Seed a "signed-in" cookie & existing tab in the external browser via explicit cdpUrl
+        const seedOpen = JSON.parse((await mcp.callTool('browser_open', {
+          session: 'seed', url: base + '/', cdpUrl: extBrowser.endpoint,
+        })).content[0].text);
+        assert.equal(seedOpen.title, 'v0.12.0 Interactive');
+        await mcp.callTool('browser_eval', {
+          session: 'seed',
+          expression: 'document.cookie = "steam_auth=signed_in_ok; path=/"; localStorage.setItem("acct", "partner42"); 1',
+        });
+        await mcp.callTool('browser_close', { session: 'seed' });
+
+        // Now attach a NEW session using cdpUrl: "auto" — must share the signed-in cookie & localStorage AND not clobber the existing tab!
+        const autoOpen = JSON.parse((await mcp.callTool('browser_open', {
+          session: 'attached', url: base + '/page2', cdpUrl: 'auto',
+        })).content[0].text);
+        assert.equal(autoOpen.title, 'Second Page');
+        const sharedState = JSON.parse((await mcp.callTool('browser_eval', {
+          session: 'attached',
+          expression: '({ cookie: document.cookie, acct: localStorage.getItem("acct") })',
+        })).content[0].text).value;
+        assert.match(sharedState.cookie, /steam_auth=signed_in_ok/, 'External cdpUrl attach must share default BrowserContext cookies!');
+        assert.equal(sharedState.acct, 'partner42', 'External cdpUrl attach must share default BrowserContext localStorage!');
+
+        // Existing tab from seed must still be intact alongside our new tab
+        const attachedTabs = JSON.parse((await mcp.callTool('browser_tabs', { session: 'attached' })).content[0].text).tabs;
+        assert.ok(attachedTabs.some(t => t.url === base + '/'), 'Attaching via cdpUrl must preserve existing user tabs');
+        assert.ok(attachedTabs.some(t => t.url === base + '/page2'), 'New attached tab must be present');
+
+        await mcp.callTool('browser_close', { session: 'attached' });
+      } finally {
+        await mcp.stop();
+      }
+    } finally {
+      if (extBrowser) await extBrowser.close().catch(() => {});
+      await new Promise(r => srv.close(r));
+      await rm(outDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 });

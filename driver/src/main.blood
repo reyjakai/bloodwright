@@ -41,7 +41,7 @@ pub shareable extern service BwIpc {
     fn run_daemon(daemon_dir: [u8], idle_timeout_ms: i32, warm: i32) -> i32 = "bw_run_daemon"
 }
 
-const APP_VERSION: str = "0.11.0"
+const APP_VERSION: str = "0.12.0"
 
 @derive(std.Json)
 priv struct Version {
@@ -873,6 +873,8 @@ priv fn format_human(method: str, resp: str) -> str {
             }
             return out
         }
+    } else if method == "click" || method == "hover" || method == "fill" || method == "type" || method == "press" {
+        return "ok"
     } else if method == "daemonStop" {
         return "Daemon stopped"
     } else {

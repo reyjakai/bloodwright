@@ -43,9 +43,8 @@ class DirectContext {
   }
 
   async newPage() {
-    const { targetId } = await this.client.send('Target.createTarget', {
-      url: 'about:blank', browserContextId: this.id,
-    });
+    const params = this.id !== undefined ? { url: 'about:blank', browserContextId: this.id } : { url: 'about:blank' };
+    const { targetId } = await this.client.send('Target.createTarget', params);
     return this.add(targetId);
   }
 
@@ -54,8 +53,12 @@ class DirectContext {
   }
 }
 
-export async function launchDirectSession(options) {
-  const client = await launchDirect(options);
+export async function launchDirectSession(options = {}) {
+  const launchOpts = (options.engine === 'blood' && options.cdpUrl === undefined && options.ignoreDefaultArgs !== true
+    && !(options.args ?? []).includes('--no-startup-window'))
+    ? { ...options, args: [...(options.args ?? []), '--no-startup-window'] }
+    : options;
+  const client = await launchDirect(launchOpts);
   const browser = new EventEmitter();
   let context;
   client.once('disconnect', () => {
@@ -63,10 +66,16 @@ export async function launchDirectSession(options) {
     browser.emit('disconnected');
   });
   client.on('event', ({ method, params }) => {
-    if (method === 'Target.targetCreated' && context && params.targetInfo.browserContextId === context.id
+    if (method === 'Target.targetCreated' && context
+        && (context.id === undefined || params.targetInfo.browserContextId === context.id)
         && params.targetInfo.type === 'page') context.add(params.targetInfo.targetId);
     if (method === 'Target.targetDestroyed') context?.remove(params.targetId);
   });
+  browser.defaultContext = async () => {
+    context = new DirectContext(client, undefined);
+    await client.send('Target.setDiscoverTargets', { discover: true });
+    return context;
+  };
   browser.newContext = async () => {
     const { browserContextId } = await client.send('Target.createBrowserContext', { disposeOnDetach: true });
     context = new DirectContext(client, browserContextId);
